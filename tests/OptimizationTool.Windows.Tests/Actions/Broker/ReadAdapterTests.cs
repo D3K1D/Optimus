@@ -14,7 +14,6 @@ public sealed class ReadAdapterTests
     {
         /// <summary>Rows per class name (the word after FROM); a ReadWmiException to throw instead.</summary>
         public readonly Dictionary<string, object> Classes = new(StringComparer.Ordinal);
-        public Func<string, string, IReadOnlyDictionary<string, object?>, IReadOnlyDictionary<string, object?>>? OnCall;
         public readonly List<string> Queries = [];
         public readonly List<string> Calls = [];
 
@@ -31,8 +30,7 @@ public sealed class ReadAdapterTests
         public IReadOnlyDictionary<string, object?> Call(string ns, string className, string keyProperty, string keyValue, string method, IReadOnlyDictionary<string, object?> args, IReadOnlyList<string> outProps)
         {
             Calls.Add(method);
-            Assert.Contains(method, WindowsReadWmi.AllowedMethods[className]);
-            return OnCall?.Invoke(keyValue, method, args) ?? throw new ReadWmiException(ReadWmiError.Other, "0x80004005");
+            throw new InvalidOperationException("No WMI method is allowed (m9 §21.11 item 6).");
         }
     }
 
@@ -117,170 +115,10 @@ public sealed class ReadAdapterTests
 
     private static (string, string?) Pair(AdminReadOutput o) => (o.State, o.Code);
 
-    // ---------------------------------------------------------------- security.encryption
-
-    private static FakeWmi Volumes()
-    {
-        var w = new FakeWmi();
-        w.Classes["Win32_EncryptableVolume"] = new List<Dictionary<string, object?>>
-        {
-            new() { ["DeviceID"] = @"\\?\Volume{c}\", ["DriveLetter"] = "C:", ["ProtectionStatus"] = 1u, ["ConversionStatus"] = 1u, ["EncryptionMethod"] = 6u },
-            new() { ["DeviceID"] = @"\\?\Volume{d}\", ["DriveLetter"] = "D:", ["ProtectionStatus"] = 0u, ["ConversionStatus"] = 0u, ["EncryptionMethod"] = 0u },
-            new() { ["DeviceID"] = @"\\?\Volume{r}\", ["DriveLetter"] = null, ["ProtectionStatus"] = 0u, ["ConversionStatus"] = 0u, ["EncryptionMethod"] = 0u },
-        };
-        w.OnCall = (volume, method, args) => method switch
-        {
-            "GetConversionStatus" => new Dictionary<string, object?> { ["ReturnValue"] = 0u, ["ConversionStatus"] = volume.Contains("{c}") ? 1u : 0u, ["EncryptionPercentage"] = volume.Contains("{c}") ? 100u : 0u },
-            "GetKeyProtectors" => new Dictionary<string, object?> { ["ReturnValue"] = 0u, ["VolumeKeyProtectorID"] = volume.Contains("{c}") ? new object[] { "{AAAA-1111}", "{BBBB-2222}", "{CCCC-3333}" } : Array.Empty<object>() },
-            _ => new Dictionary<string, object?> { ["ReturnValue"] = 0u, ["KeyProtectorType"] = args["VolumeKeyProtectorID"] switch { "{AAAA-1111}" => 1u, "{BBBB-2222}" => 3u, _ => 1u } },
-        };
-        return w;
-    }
-
-    [Fact]
-    public void Encryption_lists_lettered_volumes_with_protector_types_never_ids()
-    {
-        var w = Volumes();
-        var o = new EncryptionRead(w).Read(new AdminReadInput(null, Now), CancellationToken.None);
-        Assert.Equal(("ok", 2, 2, true), (o.State, o.Items.Count, o.Total, o.Complete));
-        Fits(AdminChecks.Encryption, o);
-        var c = o.Items[0];
-        Assert.Equal(("C:", "on", "fully_encrypted", 100L, "xts_aes_128"), (c["drive"]!.GetValue<string>(), c["protection"]!.GetValue<string>(),
-            c["conversion"]!.GetValue<string>(), c["percent"]!.GetValue<long>(), c["method"]!.GetValue<string>()));
-        Assert.Equal(["tpm", "recovery_password"], c["protectorTypes"]!.AsArray().Select(x => x!.GetValue<string>()));
-        var all = string.Join("", o.Items.Select(i => i.ToJsonString()));
-        Assert.DoesNotContain("AAAA", all, StringComparison.Ordinal);
-        Assert.DoesNotContain("Volume{", all, StringComparison.Ordinal);
-        Assert.Equal(("D:", "off"), (o.Items[1]["drive"]!.GetValue<string>(), o.Items[1]["protection"]!.GetValue<string>()));
-    }
-
-    [Fact]
-    public void Encryption_missing_class_is_unsupported_and_a_failed_method_is_incomplete()
-    {
-        Assert.Equal(("unsupported", "bitlocker_unavailable"), Pair(new EncryptionRead(new FakeWmi()).Read(new AdminReadInput(null, Now), CancellationToken.None)));
-        var denied = new FakeWmi();
-        denied.Classes["Win32_EncryptableVolume"] = new ReadWmiException(ReadWmiError.AccessDenied, "0x80041003");
-        Assert.Equal(("failed", "access_denied"), Pair(new EncryptionRead(denied).Read(new AdminReadInput(null, Now), CancellationToken.None)));
-        var empty = new FakeWmi();
-        empty.Classes["Win32_EncryptableVolume"] = new List<Dictionary<string, object?>>();
-        var none = new EncryptionRead(empty).Read(new AdminReadInput(null, Now), CancellationToken.None);
-        Assert.Equal(("ok", 0, true), (none.State, none.Items.Count, none.Complete));
-        var w = Volumes();
-        w.OnCall = (_, _, _) => throw new ReadWmiException(ReadWmiError.AccessDenied, "0x80041003");
-        var partial = new EncryptionRead(w).Read(new AdminReadInput(null, Now), CancellationToken.None);
-        Assert.Equal(("ok", false), (partial.State, partial.Complete));
-        Assert.Null(partial.Items[0]["percent"]);
-        Assert.Empty(partial.Items[0]["protectorTypes"]!.AsArray());
-        Fits(AdminChecks.Encryption, partial);
-    }
-
-    // ---------------------------------------------------------------- storage.health
-
-    private static FakeWmi Disks()
-    {
-        var w = new FakeWmi();
-        w.Classes["MSFT_PhysicalDisk"] = new List<Dictionary<string, object?>>
-        {
-            new() { ["DeviceId"] = "1", ["FriendlyName"] = "USB Stick", ["Model"] = "Stick", ["SerialNumber"] = "SER-123" },
-            new() { ["DeviceId"] = "0", ["FriendlyName"] = @"C:\Users\someone renamed this", ["Model"] = "Fast NVMe 1TB", ["SerialNumber"] = "SER-456" },
-        };
-        w.Classes["MSFT_StorageReliabilityCounter"] = new List<Dictionary<string, object?>>
-        {
-            new() { ["DeviceId"] = "0", ["Temperature"] = (ushort)41, ["Wear"] = (byte)3, ["ReadErrorsTotal"] = null, ["WriteErrorsTotal"] = 0UL, ["PowerOnHours"] = 1200u },
-        };
-        return w;
-    }
-
-    [Fact]
-    public void Storage_health_joins_counters_to_disks_and_says_when_a_disk_has_none()
-    {
-        var w = Disks();
-        var o = new StorageHealthRead(w).Read(new AdminReadInput(null, Now), CancellationToken.None);
-        Assert.Equal(("ok", 2, false), (o.State, o.Items.Count, o.Complete)); // the USB disk has no counters
-        Fits(AdminChecks.StorageHealth, o);
-        var nvme = o.Items[0];
-        Assert.Equal((0L, "Fast NVMe 1TB", true, 41L, 3L), (nvme["disk"]!.GetValue<long>(), nvme["model"]!.GetValue<string>(), nvme["counters"]!.GetValue<bool>(),
-            nvme["temperatureC"]!.GetValue<long>(), nvme["wearPercent"]!.GetValue<long>()));
-        Assert.Null(nvme["readErrors"]); // not reported stays null, never 0
-        Assert.Equal(0L, nvme["writeErrors"]!.GetValue<long>());
-        var usb = o.Items[1];
-        Assert.False(usb["counters"]!.GetValue<bool>());
-        Assert.Null(usb["temperatureC"]);
-        Assert.DoesNotContain("SER-", string.Join("", o.Items.Select(i => i.ToJsonString())), StringComparison.Ordinal);
-        Assert.DoesNotContain(w.Queries, q => q.Contains("Serial", StringComparison.OrdinalIgnoreCase));
-    }
-
-    [Fact]
-    public void Storage_health_denied_counters_fail_and_a_missing_class_is_unsupported()
-    {
-        var w = Disks();
-        w.Classes["MSFT_StorageReliabilityCounter"] = new ReadWmiException(ReadWmiError.AccessDenied, "0x80041003");
-        Assert.Equal(("failed", "access_denied"), Pair(new StorageHealthRead(w).Read(new AdminReadInput(null, Now), CancellationToken.None)));
-        Assert.Equal(("unsupported", "storage_unavailable"), Pair(new StorageHealthRead(new FakeWmi()).Read(new AdminReadInput(null, Now), CancellationToken.None)));
-        var empty = new FakeWmi();
-        empty.Classes["MSFT_PhysicalDisk"] = new List<Dictionary<string, object?>>();
-        empty.Classes["MSFT_StorageReliabilityCounter"] = new List<Dictionary<string, object?>>();
-        var none = new StorageHealthRead(empty).Read(new AdminReadInput(null, Now), CancellationToken.None);
-        Assert.Equal(("ok", 0, true), (none.State, none.Items.Count, none.Complete));
-    }
-
-    [Fact]
-    public void Storage_health_names_the_disk_from_Model_only_never_the_editable_FriendlyName()
-    {
-        var w = Disks();
-        var o = new StorageHealthRead(w).Read(new AdminReadInput(null, Now), CancellationToken.None);
-        Assert.Equal("Fast NVMe 1TB", o.Items[0]["model"]!.GetValue<string>());
-        Assert.DoesNotContain("someone", string.Join("", o.Items.Select(i => i.ToJsonString())), StringComparison.Ordinal);
-        Assert.DoesNotContain(w.Queries, q => q.Contains("FriendlyName", StringComparison.Ordinal));
-    }
 
     // ---------------------------------------------------------------- review item 6: every query and array cap reaches coverage
 
     private static List<Dictionary<string, object?>> Rows(int n, Func<int, Dictionary<string, object?>> make) => [.. Enumerable.Range(0, n).Select(make)];
-
-    [Theory]
-    [InlineData(64, true)]
-    [InlineData(65, false)]
-    public void Encryption_volume_rows_at_the_cap(int rows, bool complete)
-    {
-        var w = new FakeWmi { OnCall = (_, m, _) => m == "GetKeyProtectors"
-            ? new Dictionary<string, object?> { ["ReturnValue"] = 0u, ["VolumeKeyProtectorID"] = Array.Empty<object>() }
-            : new Dictionary<string, object?> { ["ReturnValue"] = 0u, ["ConversionStatus"] = 0u, ["EncryptionPercentage"] = 0u } };
-        // Only the first is lettered; the rest have no letter (filtered AFTER the cap: their count still matters).
-        w.Classes["Win32_EncryptableVolume"] = Rows(rows, i => new() { ["DeviceID"] = $"v{i}", ["DriveLetter"] = i == 0 ? "C:" : null, ["ProtectionStatus"] = 0u, ["ConversionStatus"] = 0u, ["EncryptionMethod"] = 0u });
-        var o = new EncryptionRead(w).Read(new AdminReadInput(null, Now), CancellationToken.None);
-        Assert.Equal((1, complete), (o.Items.Count, o.Complete));
-    }
-
-    [Theory]
-    [InlineData(16, true)]
-    [InlineData(17, false)]
-    public void Encryption_protector_ids_at_the_cap(int ids, bool complete)
-    {
-        var w = Volumes();
-        w.Classes["Win32_EncryptableVolume"] = new List<Dictionary<string, object?>> { new() { ["DeviceID"] = @"\\?\Volume{c}\", ["DriveLetter"] = "C:", ["ProtectionStatus"] = 1u, ["ConversionStatus"] = 1u, ["EncryptionMethod"] = 6u } };
-        var inner = w.OnCall!;
-        w.OnCall = (v, m, a) => m == "GetKeyProtectors"
-            ? new Dictionary<string, object?> { ["ReturnValue"] = 0u, ["VolumeKeyProtectorID"] = Enumerable.Range(0, ids).Select(i => (object)$"{{ID-{i}}}").ToArray() }
-            : inner(v, m, a);
-        var o = new EncryptionRead(w).Read(new AdminReadInput(null, Now), CancellationToken.None);
-        Assert.Equal(complete, o.Complete);
-        Assert.Equal(16, w.Calls.Count(c => c == "GetKeyProtectorType")); // never more than the cap looked at
-    }
-
-    [Theory]
-    [InlineData(64, 64, true)]
-    [InlineData(65, 64, false)]
-    [InlineData(64, 65, false)]
-    public void Storage_rows_at_the_cap(int disks, int counters, bool complete)
-    {
-        var w = new FakeWmi();
-        // Disks 0..n-1 but only disk 0 is real (listed once), the rest are unnumbered rows; every counter row is for disk 0.
-        w.Classes["MSFT_PhysicalDisk"] = Rows(disks, i => new() { ["DeviceId"] = i == 0 ? "0" : "x", ["Model"] = "Disk" });
-        w.Classes["MSFT_StorageReliabilityCounter"] = Rows(counters, _ => new() { ["DeviceId"] = "0", ["Temperature"] = 40 });
-        var o = new StorageHealthRead(w).Read(new AdminReadInput(null, Now), CancellationToken.None);
-        Assert.Equal((1, complete), (o.Items.Count, o.Complete));
-    }
 
     [Theory]
     [InlineData(1000, true)]
@@ -298,11 +136,13 @@ public sealed class ReadAdapterTests
     }
 
     [Fact]
-    public void Only_bitlocker_getters_are_allowed_methods()
+    public void No_wmi_method_is_allowed_since_encryption_became_a_command_entry()
     {
-        Assert.Equal(["Win32_EncryptableVolume"], WindowsReadWmi.AllowedMethods.Keys);
-        Assert.Equal(["GetConversionStatus", "GetKeyProtectors", "GetKeyProtectorType"], WindowsReadWmi.AllowedMethods["Win32_EncryptableVolume"]);
+        // m9 §21.11 item 6: the BitLocker getters were the only methods; drive encryption is Get-BitLockerVolume now.
+        Assert.Empty(WindowsReadWmi.AllowedMethods);
+        Assert.Equal([new DefenderHistoryRead(new FakeWmi()).Id], BrokerReads.Create(new FakeWmi()).Select(a => a.Id));
         using var real = new WindowsReadWmi();
+        Assert.Throws<InvalidOperationException>(() => real.Call("x", "Win32_EncryptableVolume", "DeviceID", "v", "GetKeyProtectors", new Dictionary<string, object?>(), []));
         Assert.Throws<InvalidOperationException>(() => real.Call("x", "Win32_EncryptableVolume", "DeviceID", "v", "Encrypt", new Dictionary<string, object?>(), []));
         Assert.Throws<InvalidOperationException>(() => real.Call("x", "Win32_Process", "Handle", "1", "Create", new Dictionary<string, object?>(), []));
     }

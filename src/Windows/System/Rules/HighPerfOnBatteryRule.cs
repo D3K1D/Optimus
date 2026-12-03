@@ -11,6 +11,8 @@ internal sealed class HighPerfOnBatteryRule : IRule
     public static global::System.Text.Json.Nodes.JsonObject ActionParameters() => new() { ["personality"] = "balanced" };
 
     public string Id => "power.high_perf_on_battery";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Linked(ActionId);
     public string Version => "1.0.0";
     public string Category => "performance";
     public IReadOnlyList<string> Inputs { get; } = ["win.system.power"];

@@ -8,7 +8,8 @@ namespace OptimizationTool.Windows.Inventory;
 /// win.inventory.programs (m9 §6.10): installed programs from the uninstall keys (HKLM 64- and 32-bit views, HKCU) and
 /// Store/MSIX packages, each with name, publisher and version. Same reader as win.apps.installed (its seam): system
 /// components and updates (SystemComponent, ParentKeyName, KB entries, update release types) are skipped; framework,
-/// resource and Windows-signed packages are not read. Uninstall strings and install folders are never read.
+/// resource and Windows-signed packages are not read. The shared reader also reads the uninstall command and install
+/// folder (m9 §20.7, for program.uninstall's local-only evidence); this inventory never puts them in an item.
 /// </summary>
 internal sealed class ProgramsInventoryCollector(Func<CancellationToken, RawApps>? read = null, IReadOnlyList<LocalIdentity>? identities = null)
     : InventoryCollector<RawApps>(read ?? AppsReader.Read, identities)

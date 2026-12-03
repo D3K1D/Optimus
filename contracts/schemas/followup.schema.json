@@ -20,7 +20,7 @@
         "properties": {
           "cardId": { "type": "string", "pattern": "^card-" },
           "findingId": { "type": ["string", "null"], "pattern": "^fnd-", "description": "null for an AI card (m5) without a finding." },
-          "status": { "enum": ["ignored", "snoozed", "later", "intended", "declined", "done", "verified", "restored"], "description": "later: put off in this report (restorable; a new scan builds a fresh deck)." },
+          "status": { "enum": ["ignored", "snoozed", "later", "intended", "resolved", "declined", "done", "verified", "restored"], "description": "later: put off in this report (restorable; a new scan builds a fresh deck). resolved (m9 §20.4): the user accepted the AI's conclusion that nothing needs fixing; a cross-scan disposition (Restore: finding.clearDisposition)." },
           "title": { "type": "string" },
           "operationId": { "type": ["string", "null"], "pattern": "^op-", "description": "M4: the verified change behind this decision." },
           "undo": { "oneOf": [{ "type": "null" }, { "type": "object", "required": ["available"], "properties": { "available": { "type": "boolean" } } }] }
@@ -31,7 +31,7 @@
   "$defs": {
     "card": {
       "type": "object",
-      "required": ["id", "findingId", "category", "title", "text", "evidenceIds", "options", "guide", "preview", "actionId", "settingsUri", "reply"],
+      "required": ["id", "findingId", "category", "title", "text", "evidenceIds", "options", "guide", "preview", "actionId", "settingsUri", "reply", "question", "resolvable"],
       "properties": {
         "id": { "type": "string", "pattern": "^card-[0-9a-f]{16}$" },
         "findingId": { "type": ["string", "null"], "pattern": "^fnd-", "description": "null for an AI card (m5) without a finding." },
@@ -40,7 +40,49 @@
         "note": { "type": ["string", "null"], "description": "m5-chat §5: the AI note (note_card), plain untrusted text." },
         "fix": { "oneOf": [{ "type": "null" }, { "$ref": "fix.schema.json#/$defs/cardFix" }], "description": "m9 §17.3: the card's Fix for me state, derived on read (null: none, the card is in its normal state)." },
         "noteBy": { "type": ["string", "null"], "description": "The provider label that wrote the note." },
+        "resolvable": { "type": "boolean", "description": "m9 §20.4: the card offers Resolved: its current fix attempt carries the AI's opinion nothing_to_fix, and its finding is neither a threat nor a security finding of the highest severity (a card without a finding: the opinion is enough). followup.respond option resolved is accepted exactly then. Derived on read." },
+        "question": { "type": "boolean", "description": "m9 §20.3: the card asks the user a question (Yes and No): its text (report cards), or its title or reason (AI-added and check-up cards), ends in a question mark of any script once trailing whitespace, exclamation marks, quotes, closing brackets, format characters and combining marks are skipped. Derived on read." },
         "why": { "type": "string", "description": "AI cards: the add_card why text." },
+        "found": {
+          "description": "m9 §21 phase 6 (Design System Version 100 AIFoundCards): what the AI found (add_card found), plain untrusted text capped by the host; null or absent: none. Sources are resolved on read from Optimus's own copy for the task that added the card: a command (exact text and the filtered output, at most 16 KiB), a diagnostic (its evidence lines) or evidence (evidenceId, Open in report); one that no longer resolves is left out.",
+          "oneOf": [{ "type": "null" }, {
+            "type": "object", "additionalProperties": false,
+            "properties": {
+              "by": { "type": ["string", "null"] },
+              "summary": { "type": "string", "maxLength": 400 },
+              "facts": { "type": "array", "maxItems": 6, "items": { "type": "object", "required": ["label", "value"], "additionalProperties": false,
+                "properties": { "label": { "type": "string", "maxLength": 40 }, "value": { "type": "string", "maxLength": 80 }, "tone": { "enum": ["bad", "good"] } } } },
+              "meter": { "type": "object", "required": ["label", "value", "max"], "additionalProperties": false,
+                "properties": { "label": { "type": "string", "maxLength": 60 }, "value": { "type": "number", "minimum": 0 }, "max": { "type": "number", "exclusiveMinimum": 0 },
+                  "unit": { "type": "string", "maxLength": 12 }, "mark": { "type": "number", "minimum": 0 }, "markLabel": { "type": "string", "maxLength": 60 }, "note": { "type": "string", "maxLength": 120 } } },
+              "eventsTitle": { "type": "string", "maxLength": 40 },
+              "events": { "type": "array", "maxItems": 12, "items": { "type": "object", "required": ["at", "text"], "additionalProperties": false,
+                "properties": { "at": { "type": "string", "maxLength": 24 }, "text": { "type": "string", "maxLength": 120 }, "tone": { "enum": ["bad"] } } } },
+              "sources": { "type": "array", "maxItems": 12, "items": { "type": "object", "required": ["kind", "label"], "additionalProperties": false,
+                "properties": { "kind": { "enum": ["command", "log", "scan", "reading", "file"] }, "label": { "type": "string", "maxLength": 80 },
+                  "command": { "type": "string" }, "output": { "type": "string", "maxLength": 16384 }, "evidenceId": { "type": "string", "pattern": "^ev-" } } } },
+              "next": { "enum": ["explain", "guide", "fix"] }
+            }
+          }]
+        },
+        "explanation": {
+          "description": "m9 §21 phase 6: the AI's explanation on the card (explain_card; a later one replaces it). Plain untrusted text, paragraphs split by a blank line.",
+          "oneOf": [{ "type": "null" }, { "type": "object", "required": ["text", "by", "at"], "additionalProperties": false,
+            "properties": { "text": { "type": "string", "maxLength": 1200 }, "by": { "type": "string" }, "at": { "$ref": "scan.schema.json#/$defs/timestamp" } } }]
+        },
+        "aiGuide": {
+          "description": "m9 §21 phase 6: the AI's how-to guide on the card (guide_card; a later one replaces it and clears recheck). open is a place id from the host's allowlist (a Settings page URI: shell.openSettings; a tool id: shell.openTool). recheck: the AI's opinion after Check again (note_card looks_fixed | still_happening); it changes no status.",
+          "oneOf": [{ "type": "null" }, { "type": "object", "required": ["title", "intro", "steps", "by", "at"], "additionalProperties": false,
+            "properties": {
+              "title": { "type": "string", "maxLength": 80 }, "intro": { "type": "string", "maxLength": 200 },
+              "steps": { "type": "array", "minItems": 1, "maxItems": 8, "items": { "type": "object", "required": ["text"], "additionalProperties": false,
+                "properties": { "text": { "type": "string", "maxLength": 200 }, "detail": { "type": "string", "maxLength": 300 },
+                  "open": { "enum": ["windowsdefender://threat", "windowsdefender://network", "ms-settings:windowsdefender", "ms-settings:startupapps", "ms-settings:powersleep", "ms-settings:storagesense", "ms-settings:appsfeatures", "ms-settings:privacy-feedback", "ms-settings:display-advanced", "ms-settings:display-advancedgraphics", "ms-settings:personalization-start", "ms-settings:windowsupdate-history", "ms-settings:troubleshoot", "device_manager", "event_viewer", "disk_management", "task_manager", "services", "reliability_monitor"] } } } },
+              "by": { "type": "string" }, "at": { "$ref": "scan.schema.json#/$defs/timestamp" },
+              "recheck": { "type": "object", "required": ["outcome", "by", "at"], "additionalProperties": false,
+                "properties": { "outcome": { "enum": ["looks_fixed", "still_happening"] }, "by": { "type": "string" }, "at": { "$ref": "scan.schema.json#/$defs/timestamp" } } }
+            } }]
+        },
         "checkup": {
           "description": "m9 §6.8: present on an AI check-up card (origin ai, findingId null, no action): what kind of reported problem and its numbered sources (opened by sourceId through shell.openSource). Web-derived text.",
           "type": "object",

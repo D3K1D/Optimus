@@ -70,64 +70,113 @@ public sealed class AgentOptions
     /// path for reads, so no administrator check is offered. Tests pass fakes only.
     /// </summary>
     public Actions.IElevatedReads? ElevatedReads { get; init; }
+
+    /// <summary>
+    /// m9 §20.7: the user's own folders, for the storage.folders check and the card tree (storage.tree). Null (the fixture
+    /// source): the check is not offered and the tree answers unavailable. Tests pass fakes only (§0.7).
+    /// </summary>
+    public Storage.IUserFiles? UserFiles { get; init; }
+
+    /// <summary>
+    /// m9 §21 phase 1: starts the per-task command worker for run_command (one at a time per task, started on the first
+    /// command, disposed at the task's end). Null: <see cref="Commands.UnavailableCommandWorkerFactory"/> (every run_command
+    /// answers unavailable). Tests pass fakes only.
+    /// </summary>
+    public Commands.ICommandWorkerFactory? CommandWorkers { get; init; }
+
+    /// <summary>
+    /// m9 §21 phase 1: this PC's own adapter hardware addresses, which command output shows (every other device's address is
+    /// masked). Null or empty: no address is provably this PC's, so every one is masked (fail closed). Tests pass fakes.
+    /// </summary>
+    public Func<IEnumerable<string?>>? OwnMacs { get; init; }
+
+    /// <summary>
+    /// m9 §21 phase 1: the names command output replaces with placeholders, and the domain name among them. Null:
+    /// <see cref="Actions.Scripts.ScrubIdentity.Current"/> and this process's domain. Tests replace it so they never depend on
+    /// the real machine's names.
+    /// </summary>
+    public Func<(Actions.Scripts.ScrubIdentity Identity, string? DomainName)>? CommandIdentity { get; init; }
+
+    /// <summary>
+    /// m9 §21 follow-up: a shorter cap on a headless run's model time than <see cref="AgentService.MaxRunSeconds"/> (time
+    /// spent in run_command is never counted). Null: the default. Tests shorten it.
+    /// </summary>
+    public TimeSpan? HeadlessRunLimit { get; init; }
 }
 
-/// <summary>Task limits (§2; m9 §1.3 adds webLookups, fixSteps and scripts). Defaults are the contract's example values.</summary>
-public sealed record Limits(int DiagnosticCalls = 10, int ResultBytes = 32768, int TotalBytes = 131072, int Turns = 8, int TurnSeconds = 90, int MaxSampleSeconds = 60,
-    int WebLookups = 4, int FixSteps = 6, int Scripts = 3)
+//// <summary>
+/// Task limits (§2; m9 §1.3 adds webLookups and fixSteps). Defaults are the contract's example values. m9 §21.11 item 8: the
+/// script limit is gone (a stored or given <c>limits.scripts</c> is ignored).
+/// </summary>
+public sealed record Limits(int DiagnosticCalls = 10, int ResultBytes = 32768, int TotalBytes = 131072, int Turns = 16, int TurnSeconds = 90, int MaxSampleSeconds = 60,
+    int WebLookups = 4, int FixSteps = 6)
 {
     public JsonObject ToJson() => new()
     {
         ["diagnosticCalls"] = DiagnosticCalls, ["resultBytes"] = ResultBytes, ["totalBytes"] = TotalBytes,
         ["turns"] = Turns, ["turnSeconds"] = TurnSeconds, ["maxSampleSeconds"] = MaxSampleSeconds,
-        ["webLookups"] = WebLookups, ["fixSteps"] = FixSteps, ["scripts"] = Scripts,
+        ["webLookups"] = WebLookups, ["fixSteps"] = FixSteps,
     };
 }
 
 /// <summary>
-/// What a task may do and share (m3 §2 grant, changed by m9 §1.3): diagnostics, names, what it may see (specs, history),
-/// changes (off | ask | fix), scripts, web and the permissions revision it was built from. <see cref="CanRequestChanges"/>
-/// is derived (changes != off) and written for old readers only. m9 §17.1: <see cref="Admin"/> (administrator rights) is
-/// absent = false in a stored grant and in a given one.
+/// What a task may do and share (m3 §2 grant, changed by m9 §1.3 and by the permissions model <c>commands</c>, §21.11 item
+/// 11): diagnostics, names, what it may see (specs, history), <see cref="Checks"/> (read-only commands and diagnostics),
+/// <see cref="Change"/> (changes the user approves: single changes, fixes and scripts), web, administrator rights and the
+/// permissions revision it was built from. <c>canRequestChanges</c> is derived (= change) and written for old readers only.
 /// </summary>
-public sealed record Grant(IReadOnlyList<string> Diagnostics, bool ShareNames, Limits Limits, int IdleExpirySeconds, string Changes = "off",
-    bool SeeSpecs = true, bool SeeHistory = true, bool Scripts = false, bool Web = false, long PermissionsRevision = 0, bool Admin = false)
+public sealed record Grant(IReadOnlyList<string> Diagnostics, bool ShareNames, Limits Limits, int IdleExpirySeconds, bool Change = false,
+    bool SeeSpecs = true, bool SeeHistory = true, bool Web = false, long PermissionsRevision = 0, bool Admin = false, bool Checks = false)
 {
-    public bool CanRequestChanges => Changes != "off";
-
     public JsonObject ToJson() => new()
     {
         ["diagnostics"] = Json.Array(Diagnostics), ["share"] = new JsonObject { ["names"] = ShareNames },
         ["see"] = new JsonObject { ["specs"] = SeeSpecs, ["history"] = SeeHistory },
-        ["changes"] = Changes, ["scripts"] = Scripts, ["web"] = Web, ["admin"] = Admin, ["permissionsRevision"] = PermissionsRevision,
-        ["limits"] = Limits.ToJson(), ["idleExpirySeconds"] = IdleExpirySeconds, ["canRequestChanges"] = CanRequestChanges,
+        ["checks"] = Checks, ["change"] = Change, ["web"] = Web, ["admin"] = Admin, ["permissionsRevision"] = PermissionsRevision,
+        ["limits"] = Limits.ToJson(), ["idleExpirySeconds"] = IdleExpirySeconds, ["canRequestChanges"] = Change,
     };
 
-    /// <summary>A stored grant. Grants stored before m9 have no see/changes/scripts/web: they read as they behaved (see on, changes from canRequestChanges).</summary>
+    /// <summary>
+    /// A stored grant, migrated as it is read (never lowered): without <c>change</c>, the version 1 <c>changes</c> ask or fix
+    /// (else the pre-m9 <c>canRequestChanges</c>) means change on; <c>scripts</c> and <c>limits.scripts</c> are dropped;
+    /// without <c>checks</c>, a grant that lists diagnostics has checks on. Grants stored before m9 read see on.
+    /// <c>checks:false</c> leaves no diagnostic (checks off gates both run_diagnostic and run_command).
+    /// </summary>
     public static Grant FromJson(JsonNode node)
     {
         var d = new Limits();
         int L(string key, int fallback) => node["limits"]?[key] is JsonValue v && v.TryGetValue<int>(out var x) ? x : fallback;
         bool B(JsonNode? n, bool fallback) => n is JsonValue v && v.TryGetValue<bool>(out var b) ? b : fallback;
+        var diagnostics = Json.Strings(node["diagnostics"]);
+        var checks = B(node["checks"], diagnostics.Count > 0);
+        // A grant stored before m9 §21 (no change, or no checks) is mapped as it is read. Debug: every read of such a task does it.
+        if ((node["change"] is not JsonValue || node["checks"] is not JsonValue) && Transport.Logging.AppLog.Current.DevEnabled)
+            Transport.Logging.AppLog.Current.Debug($"agent: legacy grant mapped change={(node["change"] is JsonValue ? "stored" : node["changes"] is JsonValue ? "from_changes" : node["canRequestChanges"] is JsonValue ? "from_canRequestChanges" : "off")} checks={(node["checks"] is JsonValue ? "stored" : "from_diagnostics")}");
         return new Grant(
-            Json.Strings(node["diagnostics"]), B(node["share"]?["names"], false),
+            checks ? diagnostics : [], B(node["share"]?["names"], false),
             new Limits(L("diagnosticCalls", d.DiagnosticCalls), L("resultBytes", d.ResultBytes), L("totalBytes", d.TotalBytes), L("turns", d.Turns),
-                L("turnSeconds", d.TurnSeconds), L("maxSampleSeconds", d.MaxSampleSeconds), L("webLookups", d.WebLookups), L("fixSteps", d.FixSteps), L("scripts", d.Scripts)),
+                L("turnSeconds", d.TurnSeconds), L("maxSampleSeconds", d.MaxSampleSeconds), L("webLookups", d.WebLookups), L("fixSteps", d.FixSteps)),
             node["idleExpirySeconds"]!.GetValue<int>(),
-            ChangesOf(node["changes"], node["canRequestChanges"]) ?? "off",
-            B(node["see"]?["specs"], true), B(node["see"]?["history"], true), B(node["scripts"], false), B(node["web"], false),
-            node["permissionsRevision"] is JsonValue pv && pv.TryGetValue<long>(out var rev) ? rev : 0, B(node["admin"], false));
+            ChangeOf(node["change"], node["changes"], node["canRequestChanges"]) ?? false,
+            B(node["see"]?["specs"], true), B(node["see"]?["history"], true), B(node["web"], false),
+            node["permissionsRevision"] is JsonValue pv && pv.TryGetValue<long>(out var rev) ? rev : 0, B(node["admin"], false), checks);
     }
 
-    /// <summary>Legacy precedence (m9 §1.3): <c>changes</c> wins; without it <c>canRequestChanges:true</c> means ask. Null when neither is usable.</summary>
-    private static string? ChangesOf(JsonNode? changes, JsonNode? canRequestChanges) =>
-        changes is JsonValue cv && cv.TryGetValue<string>(out var c) && Permissions.ChangeLevels.Contains(c) ? c
-        : canRequestChanges is JsonValue bv && bv.TryGetValue<bool>(out var b) ? (b ? "ask" : "off")
+    /// <summary>
+    /// <c>change</c> wins; without it the version 1 <c>changes</c> (ask or fix → on, off → off); without either, the pre-m9
+    /// <c>canRequestChanges</c>. Null when none is usable.
+    /// </summary>
+    private static bool? ChangeOf(JsonNode? change, JsonNode? changes, JsonNode? canRequestChanges) =>
+        change is JsonValue nv && nv.TryGetValue<bool>(out var n) ? n
+        : changes is JsonValue cv && cv.TryGetValue<string>(out var c) && Permissions.LegacyChangeLevels.Contains(c) ? c != "off"
+        : canRequestChanges is JsonValue bv && bv.TryGetValue<bool>(out var b) ? b
         : null;
 
     /// <summary>
-    /// Validates a client-supplied grant; missing limits take defaults; out-of-range values are refused. Fields m9 added
-    /// are optional: see defaults on, changes from the legacy canRequestChanges (else off), scripts and web off.
+    /// Validates a client-supplied grant; missing limits take defaults; out-of-range values are refused. Optional fields: see
+    /// (on), <c>checks</c> (on when diagnostics are listed; false with diagnostics listed is refused), <c>change</c> (else the
+    /// legacy <c>changes</c>, else <c>canRequestChanges</c>, else off), web and admin (off). The version 1 <c>scripts</c> and
+    /// <c>limits.scripts</c> are accepted and ignored (scripts merged into change, m9 §21.11 item 11).
     /// </summary>
     public static Grant Parse(JsonNode? node)
     {
@@ -148,7 +197,7 @@ public sealed record Grant(IReadOnlyList<string> Diagnostics, bool ShareNames, L
             Lim("diagnosticCalls", d.DiagnosticCalls, 0, 50), Lim("resultBytes", d.ResultBytes, 1024, 262144),
             Lim("totalBytes", d.TotalBytes, 1024, 1 << 20), Lim("turns", d.Turns, 1, 20),
             Lim("turnSeconds", d.TurnSeconds, 5, 300), Lim("maxSampleSeconds", d.MaxSampleSeconds, Agent.Diagnostics.MinSampleSeconds, 120),
-            Lim("webLookups", d.WebLookups, 0, 20), Lim("fixSteps", d.FixSteps, 1, 20), Lim("scripts", d.Scripts, 0, 10));
+            Lim("webLookups", d.WebLookups, 0, 20), Lim("fixSteps", d.FixSteps, 1, 20));
         if (limits.TotalBytes < limits.ResultBytes) throw RpcError.Params("grant.limits.totalBytes", "totalBytes must be at least resultBytes.");
         var idle = 900;
         if (g["idleExpirySeconds"] is { } iv)
@@ -158,18 +207,19 @@ public sealed record Grant(IReadOnlyList<string> Diagnostics, bool ShareNames, L
         if (g["see"] is not (null or JsonObject)) throw RpcError.Params("grant.see", "see must be an object.");
         var specs = Flag(g["see"]?["specs"], "grant.see.specs", true);
         var history = Flag(g["see"]?["history"], "grant.see.history", true);
-        if (g["changes"] is { } cn && !(cn is JsonValue cv && cv.TryGetValue<string>(out var cs) && Permissions.ChangeLevels.Contains(cs)))
+        if (g["changes"] is { } cn && !(cn is JsonValue cv && cv.TryGetValue<string>(out var cs) && Permissions.LegacyChangeLevels.Contains(cs)))
             throw RpcError.Params("grant.changes", "changes must be off, ask or fix.");
-        var changes = ChangesOf(g["changes"], g["canRequestChanges"]) ?? "off";
-        var scripts = Flag(g["scripts"], "grant.scripts", false);
-        if (scripts && changes != "fix") throw RpcError.Params("grant.scripts", "scripts needs changes set to fix.");
+        Flag(g["scripts"], "grant.scripts", false); // m9 §21.11 item 11: still a boolean when sent, then dropped
+        var change = g["change"] is { } ch ? Flag(ch, "grant.change", false) : ChangeOf(null, g["changes"], g["canRequestChanges"]) ?? false;
+        var checks = Flag(g["checks"], "grant.checks", diagnostics.Count > 0);
+        if (!checks && diagnostics.Count > 0) throw RpcError.Params("grant.checks", "checks off allows no diagnostics.");
         var web = Flag(g["web"], "grant.web", false);
         var admin = Flag(g["admin"], "grant.admin", false); // m9 §17.1: absent = false (the pairing panel's grant included)
-        return new Grant(diagnostics.Distinct().ToList(), names, limits, idle, changes, specs, history, scripts, web, Admin: admin);
+        return new Grant(diagnostics.Distinct().ToList(), names, limits, idle, change, specs, history, web, Admin: admin, Checks: checks);
     }
 }
 
-/// <summary>
+// <summary>
 /// The agent gateway (contracts/m3-agent.md): tasks and grants, the model-facing tools, the in-app loop, providers,
 /// pairing with native clients and report reviews. Split across AgentService.*.cs by concern.
 /// </summary>
@@ -204,6 +254,9 @@ public sealed partial class AgentService
         public bool Answering;
         public bool Revoked; // the task ended (stop, expiry, recipient change): no answer, whatever the run says
         public string? TurnId; // the turn this run answers (set with the ask, under _gate)
+        public string? StopCode; // m9 §21.11 item 8: runaway protection stopped this run (too_many_commands); under _gate
+        public Action? Stop; // a headless run's kill switch (its guard), set while it runs; under _gate
+        public RunDeadline? Deadline; // a headless run's deadline, paused while a command runs (m9 §21 follow-up); under _gate
         public readonly TaskCompletionSource Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
@@ -270,7 +323,9 @@ public sealed partial class AgentService
             return;
         }
         SetStatus(db, task, "exhausted");
-        AppendMessage(db, taskId, turnId, "I stopped because this task has used all of its turns.");
+        Transport.Logging.AppLog.Current.Warn($"agent: task {taskId} exhausted reason={TooManyCommands} cause=task_turns n={n}", Transport.Logging.ErrorSites.CommandAskStopped);
+        // m9 §21.11 item 8: runaway protection stops the ask (failWord('tooManyCommands')); the task ends exhausted.
+        db.AppendEvent(Stream(taskId), "agent.turn", new JsonObject { ["turnId"] = turnId, ["n"] = n, ["status"] = "failed", ["code"] = TooManyCommands });
     });
 
     /// <summary>
@@ -375,6 +430,7 @@ public sealed partial class AgentService
             reads = [.. _checkStops.Values];
         }
         foreach (var id in ids) CancelTask(id);
+        EndAllCommands(); // m9 §21 phase 1: every task's command worker is stopped and disposed
         foreach (var stop in reads) // m9 §17.2: a running helper session gets stop
             try { stop.Cancel(); } catch (ObjectDisposedException) { }
         StopResearch(); // m9 §6.3: host shutdown cancels a running research run (marked first, then its calls)
@@ -424,6 +480,7 @@ public sealed partial class AgentService
         EndTaskChecks(db, task.Text("taskId"), "task_ended"); // m9 §17.2: open administrator checks are cancelled (a running session gets stop)
         RevokeRun(task.Text("taskId")); // synchronously: an answer finishing right now cannot be published after this
         CancelTask(task.Text("taskId"));
+        EndCommands(task.Text("taskId")); // m9 §21 phase 1: a running command is stopped and the task's worker disposed
         db.Exec("DELETE FROM agent_transcripts WHERE task_id = $t", ("$t", task.Text("taskId"))); // a finished task's history goes with it
         Actions?.CancelTaskPlans(db, task.Text("taskId")); // a plan still waiting for the user dies with its task
         // A native client's pairing ends with its task: the bridge pairs again for the next task.
@@ -475,7 +532,7 @@ public sealed partial class AgentService
         {
             adapter = Adapter(kind) ?? throw RpcError.State("provider_unavailable", "That provider is not available in this build.");
             if (!HasCredential(kind)) throw RpcError.State("provider_not_configured", "Connect that provider first.");
-            if (ToolsDisabled(kind) && explicitGrant is { } g && (g.Diagnostics.Count > 0 || g.CanRequestChanges || g.Scripts || g.Web || g.Admin))
+            if (ToolsDisabled(kind) && explicitGrant is { } g && (g.Diagnostics.Count > 0 || g.Checks || g.Change || g.Web || g.Admin))
                 throw RpcError.State("tools_unavailable", "Report review available: this account cannot use tools, so start without diagnostics.");
         }
         // M5 §3: an MCP kind without a pairing is an in-app (headless) task, allowed while its CLI is connected.
@@ -573,6 +630,7 @@ public sealed partial class AgentService
                 WHERE r.task_id = $t ORDER BY b.rowid
                 """, r => (JsonObject)Json.Parse(r.GetString(0))!, ("$t", taskId)));
             view["evidence"] = Project(db, taskId, released, new ShareOptions(GrantOf(task).ShareNames), new ProjectionStats()).Items;
+            view["commands"] = CommandTrail(db, taskId); // m9 §21 phase 1: the free commands it ran, so a reopened task shows them
             return (JsonNode)view;
         });
     }
@@ -592,7 +650,6 @@ public sealed partial class AgentService
         {
             var task = LoadLive(db, taskId);
             if (task.Text("status") != "active") return;
-            if (TaskRequests(db, taskId, "running").Count > 0) StartCooldown(db); // m9 §17.2: the user stopped checks that were running
             SetStatus(db, task, "stopped");
         });
         CancelTask(taskId);

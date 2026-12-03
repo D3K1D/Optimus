@@ -99,6 +99,24 @@ internal static class SettingsCatalog
             // No Microsoft page documents this value; reviewed from the well-known Explorer behaviour (value 0 = no delay, absent = default).
             "reviewed: HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Serialize StartupDelayInMSec (no Microsoft documentation page)"),
 
+        // m9 §20.2 / §20.12: Start's recently opened items (also Jump Lists and File Explorer). Confirmed by the privacy page
+        // ("33. Recommendations": Start_TrackDocs set to 0).
+        new("start.recent_items", "Recent items in Start", "Shows the files you opened recently in Start, Jump Lists and File Explorer.",
+            "user", "HKCU", 64, Advanced, "Start_TrackDocs", "dword", OnOff(), "on",
+            [Cu_(@"Software\Policies\Microsoft\Windows\Explorer", "HideRecommendedSection"), Lm(@"SOFTWARE\Policies\Microsoft\Windows\Explorer", "HideRecommendedSection")],
+            Windows11, "explorer", [], ["Off: you lose quick access to the files you opened recently"],
+            "https://learn.microsoft.com/en-us/windows/privacy/manage-connections-from-windows-operating-system-components-to-microsoft-services#33-recommendations"),
+
+        // m9 §20.2 / §20.12: Start's recommendations for tips, shortcuts and new apps; the row start.suggestions_on links.
+        // Like startup.app_delay, no Microsoft page documents this value: Microsoft documents the Settings switch and the policy
+        // (HideRecommendedSection), not the value. It is the value the scan's own collector (win.custom.start) reads for this
+        // finding. To be confirmed on the laptop (Settings switch, read back).
+        new("start.recommendations", "Start recommendations", "Shows recommended tips, shortcuts, new apps and more in Start.",
+            "user", "HKCU", 64, Advanced, "Start_IrisRecommendations", "dword", OnOff(), "on",
+            [Cu_(@"Software\Policies\Microsoft\Windows\Explorer", "HideRecommendedSection"), Lm(@"SOFTWARE\Policies\Microsoft\Windows\Explorer", "HideRecommendedSection")],
+            22621, "explorer", [], ["Off: Start no longer suggests tips and new apps"],
+            "reviewed: HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced Start_IrisRecommendations (no Microsoft page documents the value; Microsoft documents the Settings switch and the policy HideRecommendedSection, https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-start#hiderecommendedsection; the value the scan's own collector reads for start.suggestions_on; to be confirmed on the laptop)"),
+
         // ---- machine scope (m9 §3.2, P3b): administrator, through the broker, behind --enable-admin-actions.
         // Left out on purpose: diagnostic data level. Settings stores the user's choice as AllowTelemetry under
         // ...\CurrentVersion\Policies\DataCollection and touches more than one value; that exact write set isn't

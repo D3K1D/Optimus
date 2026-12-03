@@ -15,6 +15,8 @@ public sealed class KernelPowerRule : IRule
     private static readonly HashSet<string> GraphicsStopCodes = ["0x116", "0x117", "0x119", "0x10e", "0x113"];
 
     public string Id => "reliability.kernel_power";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Suggesting(["repair.sfc", "repair.dism_restorehealth"]);
     public string Version => "1.0.0";
     public string Category => "diagnostics";
     public IReadOnlyList<string> Inputs { get; } = ["win.events.system"];

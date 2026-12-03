@@ -11,11 +11,35 @@ namespace OptimizationTool.Tests;
 public sealed class ResearchTraceTests
 {
     /// <summary>The trace's six events: init, assistant WebSearch call, rate_limit_event, user result, assistant answer, result.</summary>
-    private static List<string> Trace() =>
+    internal static List<string> Trace() =>
         File.ReadAllLines(Path.Combine(AppContext.BaseDirectory, "Traces", "claude-research-2.1.318.jsonl")).Where(l => l.Length > 0).ToList();
 
     private const int Init = 0, Call = 1, RateLimit = 2, Result = 3, AnswerText = 4, End = 5;
-    private const string CallId = "toolu_019MSSCzEzHKLiAAhMc3PpFQ";
+    private const string CallId = "toolu_019MSSCzEzHKLiAAhMc3PpFQ", ServerSearchId = "srvtoolu_01NXwKeShRJ7Q2B9MsqnLzQ4";
+
+    /// <summary>
+    /// m9 §20.6: the trace replayed with <paramref name="searches"/> searches. Search 1 is the trace's own; search k (2…)
+    /// repeats its call and result lines with distinct tool_use and server-search ids and distinct URLs
+    /// (<see cref="Derived"/>), every shape kept exactly. Then the trace's answer and result.
+    /// </summary>
+    internal static List<string> Replay(int searches)
+    {
+        var t = Trace();
+        var lines = new List<string> { t[Init], t[Call], t[RateLimit], t[Result] };
+        for (var k = 2; k <= searches; k++)
+            foreach (var line in new[] { t[Call], t[Result] })
+                lines.Add(line.Replace(CallId, Numbered(CallId, k), StringComparison.Ordinal)
+                    .Replace(ServerSearchId, Numbered(ServerSearchId, k), StringComparison.Ordinal)
+                    .Replace("https://", $"https://s{k}.", StringComparison.Ordinal));
+        lines.Add(t[AnswerText]);
+        lines.Add(t[End]);
+        return lines;
+    }
+
+    private static string Numbered(string id, int k) => id[..^2] + k.ToString("D2", System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>The URL search <paramref name="k"/> of <see cref="Replay"/> returns in place of a trace URL.</summary>
+    internal static string Derived(string url, int k) => k == 1 ? url : url.Replace("https://", $"https://s{k}.", StringComparison.Ordinal);
 
     private static ResearchStream Feed(IEnumerable<string> lines, Action? killed = null)
     {
@@ -43,7 +67,7 @@ public sealed class ResearchTraceTests
         return lines;
     }
 
-    private static readonly string[] TraceUrls =
+    internal static readonly string[] TraceUrls =
     [
         "https://steamcommunity.com/groups/homestream/discussions/0/540731691412027904",
         "https://steamcommunity.com/groups/homestream/discussions/1/522730701350243106",
@@ -104,6 +128,51 @@ public sealed class ResearchTraceTests
         Assert.Equal("accept", lines[Result]["tool_result_meta"]![0]!["permission_decision"]!["decision"]!.GetValue<string>());
         Assert.Equal("message", lines[End]["usage"]!["iterations"]![0]!["type"]!.GetValue<string>());
         Assert.NotNull(lines[End]["usage"]!["server_tool_use"]); // a key, not a block
+    }
+
+    // ---------------------------------------------------------------- m9 §20.6: the observed-sources cap
+
+    [Fact]
+    public void SixSearches_AreAllObserved_AndTheCheckupKeepsACitationFromTheLastOne()
+    {
+        var killed = 0;
+        var s = Feed(Replay(6), () => killed++);
+        Assert.Equal(0, killed);
+        Assert.Null(s.Blocked);
+        Assert.Equal(6, s.Searches);
+        Assert.Equal(Enumerable.Range(1, 6).SelectMany(k => TraceUrls.Select(u => Derived(u, k))), s.Observed.Select(o => o.Url));
+        Assert.Equal(120, s.Observed.Count);
+        Assert.Equal(0, s.DroppedOverCap);
+
+        // The check-up's citation check keeps a result citing the last search's Steam Support page (link 14 of 20).
+        var cited = Derived(TraceUrls[13], 6);
+        Assert.Equal("https://s6.help.steampowered.com/faqs/view/2EA8-4D75-DA21-31EB", cited);
+        var answer = $$"""[{"about":"i1","kind":"bug","title":"Remote Play needs its ports open","what":"Open the Remote Play ports.","sources":["{{cited}}"]}]""";
+        var ruled = CheckupPolicy.Apply(answer, [new CheckupEntry("i1", "programs", "Steam", "1.0")], s.Observed, CheckupPolicy.MaxPerArea);
+        Assert.NotNull(ruled);
+        Assert.Equal(0, ruled.Value.Dropped.NoSource);
+        Assert.Equal(cited, Assert.Single(Assert.Single(ruled.Value.Kept).Sources).Url);
+    }
+
+    [Fact]
+    public void TheCap_Is20LinksTimesTheKillLimit_And200WithoutOne()
+    {
+        Assert.Equal(200, ResearchStream.ObservedCapFor(CheckupPolicy.KillAboveSearches));
+        Assert.Equal(200, ResearchStream.ObservedCapFor(0)); // research: no kill limit
+        Assert.Equal(60, ResearchStream.ObservedCapFor(3));
+
+        // Every search the check-up permits fits: 10 searches, 200 sources, nothing dropped.
+        var full = Feed(Replay(10));
+        Assert.Null(full.Blocked);
+        Assert.Equal((200, 0), (full.Observed.Count, full.DroppedOverCap));
+        Assert.Equal(Derived(TraceUrls[19], 10), full.Observed[^1].Url);
+
+        // A call without a kill limit that searches more: the cap holds, later distinct sources are only counted.
+        var over = new ResearchStream();
+        foreach (var l in Replay(11)) over.Feed(l);
+        Assert.Null(over.Blocked);
+        Assert.Equal((200, 20, 11), (over.Observed.Count, over.DroppedOverCap, over.Searches));
+        Assert.DoesNotContain(over.Observed, o => o.Url.StartsWith("https://s11.", StringComparison.Ordinal));
     }
 
     // ---------------------------------------------------------------- tolerated status events

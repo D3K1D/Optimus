@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json.Nodes;
 using OptimizationTool.Engine.Agent;
+using OptimizationTool.Engine.Commands;
 using OptimizationTool.Windows.Actions.Broker;
 using OptimizationTool.Windows.Actions.Broker.Reads;
 
@@ -11,7 +12,7 @@ namespace OptimizationTool.Broker;
 /// heading, the line under it, per check the catalog's label and its one line on what it reads, the closing line, Cancel /
 /// Read. Every word is compiled into the helper; nothing comes from the host (the AI is never named).
 /// </summary>
-public sealed record BrokerReadView(IReadOnlyList<(string Label, string Reads)> Checks)
+public sealed record BrokerReadView(IReadOnlyList<BrokerReadItem> Items)
 {
     public const string TitleBar = "Optimus · Administrator checks";
     public const string Heading = "Read these as administrator?";
@@ -21,25 +22,67 @@ public sealed record BrokerReadView(IReadOnlyList<(string Label, string Reads)> 
     public const string CancelText = BrokerConfirmView.CancelText;
     public const string ReadText = "Read";
 
+    // m9 §21.11 item 6 (design README "Windows dialogs", "Administrator checks", item 0, "With commands").
+    public const string CommandsHeading = "Run these read-only commands as administrator?";
+    public const string CommandsHeadingOne = "Run this read-only command as administrator?";
+    public const string CommandsClosing = "They only read. Nothing on your PC is changed. The results go to Optimus and may be shown to the AI you use.";
+    public const string RunText = "Run";
+    /// <summary>
+    /// Design v108 ("Administrator checks", item 0, "Checks and commands together"): a request that mixes named checks
+    /// (Defender history) and commands, with the commands' closing line and Run. It always lists 2 or more items, so it has
+    /// no singular.
+    /// </summary>
+    public const string MixedHeading = "Read and run these as administrator?";
+
+    /// <summary>The compiled checks shown, in order: their label and their line.</summary>
+    public IReadOnlyList<(string Label, string Reads)> Checks => [.. Items.Where(i => i.Command is null).Select(i => (i.Label!, i.Line))];
+
+    /// <summary>The commands shown, in order, exactly as they run.</summary>
+    public IReadOnlyList<string> Commands => [.. Items.Where(i => i.Command is not null).Select(i => i.Command!)];
+
     /// <summary>From the helper's catalog and each check's RESOLVED window (design v79: the Defender line names its days).</summary>
-    public static BrokerReadView Build(IEnumerable<(AdminCheckDef Def, int? Days)> checks) => new([.. checks.Select(c => (c.Def.Label, AdminChecks.WindowLine(c.Def, c.Days)))]);
+    public static BrokerReadView Build(IEnumerable<(AdminCheckDef Def, int? Days)> checks) =>
+        new([.. checks.Select(c => new BrokerReadItem(c.Def.Label, AdminChecks.WindowLine(c.Def, c.Days), null))]);
 
     /// <summary>Each check at its default window.</summary>
     public static BrokerReadView Build(IEnumerable<AdminCheckDef> defs) => Build(defs.Select(d => (d, AdminChecks.ResolveWindow(d, null).Days)));
 
-    /// <summary>The lines in order: heading (one or several checks), the explanation, per check its label then its line, the closing line.</summary>
+    /// <summary>
+    /// The lines in order: the heading (named checks, commands, or both; one or several), the explanation, per item a check's
+    /// label then its line, or a command's exact text then its reason (an entry's compiled line, or the AI's why); the
+    /// closing line.
+    /// </summary>
     public IReadOnlyList<BrokerLine> Lines()
     {
-        var lines = new List<BrokerLine> { new(BrokerLineKind.Heading, Checks.Count == 1 ? HeadingOne : Heading), new(BrokerLineKind.Explanation, Explanation) };
-        foreach (var (label, reads) in Checks)
+        var commands = Items.Count(i => i.Command is not null);
+        var heading = commands == 0 ? Items.Count == 1 ? HeadingOne : Heading
+            : commands == Items.Count ? Items.Count == 1 ? CommandsHeadingOne : CommandsHeading
+            : MixedHeading;
+        var lines = new List<BrokerLine> { new(BrokerLineKind.Heading, heading), new(BrokerLineKind.Explanation, Explanation) };
+        foreach (var item in Items)
         {
-            lines.Add(new(BrokerLineKind.StepName, label));
-            lines.Add(new(BrokerLineKind.Row, reads));
+            if (item.Command is { } command)
+            {
+                lines.Add(new(BrokerLineKind.Command, command));
+                lines.Add(new(BrokerLineKind.Reason, item.Line));
+                continue;
+            }
+            lines.Add(new(BrokerLineKind.StepName, item.Label!));
+            lines.Add(new(BrokerLineKind.Row, item.Line));
         }
-        lines.Add(new(BrokerLineKind.Notice, Closing));
+        lines.Add(new(BrokerLineKind.Notice, commands == 0 ? Closing : CommandsClosing));
         return lines;
     }
+
+    /// <summary>The window's accept button: Read for named checks only, Run when any command is listed.</summary>
+    public string AcceptText => Items.Any(i => i.Command is not null) ? RunText : ReadText;
 }
+
+/// <summary>
+/// One item of the helper's read window: a compiled check (its label and its line; <see cref="Command"/> null) or a command
+/// (m9 §21.11 item 6): the exact text that runs and its reason in grey (an entry's compiled line, or the AI's why).
+/// </summary>
+public sealed record BrokerReadItem(string? Label, string Line, string? Command);
 
 /// <summary>The helper's read window: true = Read, false = Cancel. Fakes in tests; the real one is never shown by tests.</summary>
 public interface IBrokerReadConfirm
@@ -64,6 +107,28 @@ public sealed record BrokerReadOptions(IReadOnlyList<IAdminReadAdapter> Adapters
 
     /// <summary>Each frame's write is bounded by this (10 s); past it the pipe is abandoned and the session still ends.</summary>
     public TimeSpan WriteTimeout { get; init; } = BrokerReadSession.DefaultWriteTimeout;
+
+    /// <summary>
+    /// m9 §21.11 item 6: the helper's own command worker (part B's locked Windows PowerShell 5.1 worker, started from this
+    /// elevated process), which parses every command item for the classifier and runs it. Null: command items are refused
+    /// (commands_unavailable) and nothing is read.
+    /// </summary>
+    public ICommandWorkerFactory? Commands { get; init; }
+
+    /// <summary>
+    /// §21 review C4: held before the worker starts and until it is gone (the trusted chain its work folders are made in,
+    /// only administrators can write to it); null: nothing to hold. One that can't be held starts no worker (commands_unavailable).
+    /// </summary>
+    public Func<IDisposable>? HoldWorkRoot { get; init; }
+
+    /// <summary>The parse of one command item in the helper's worker, at most (as run_command's).</summary>
+    public TimeSpan ParseTimeout { get; init; } = TimeSpan.FromSeconds(20);
+
+    /// <summary>Starting the helper's worker, at most (its offered check and its session).</summary>
+    public TimeSpan WorkerStartTimeout { get; init; } = AdminReads.WorkerStart;
+
+    /// <summary>The watchdog per command item; null = its own time limit plus AdminReads.WatchdogMargin (tests set a short one).</summary>
+    public TimeSpan? CommandWatchdog { get; init; }
 }
 
 /// <summary>
@@ -99,23 +164,103 @@ internal sealed class BrokerReadSession(BrokerSessionOptions o, BrokerReadOption
         {
             case NonceConsume.Consumed: break;
             case NonceConsume.Replayed: return await Refuse(pipe, req, "replayed").ConfigureAwait(false);
+            case NonceConsume.Busy: return await Refuse(pipe, req, "journal_busy").ConfigureAwait(false);
             default: return await Refuse(pipe, req, "journal_failed").ConfigureAwait(false);
         }
 
-        // Every check from the helper's own catalog and adapters, or the whole request is refused.
-        var plan = new List<(BrokerReadCheck Check, AdminCheckDef Def, IAdminReadAdapter Adapter, int? Days)>();
-        foreach (var c in req.Checks)
+        // Every check from the helper's own catalog and adapters, every command classified again by the helper itself (m9
+        // §21.11 item 6), or the whole request is refused before the window.
+        var plan = new List<PlanItem>();
+        ICommandWorker? worker = null;
+        IDisposable? workRoot = null;
+        var hung = false;
+        try
         {
-            var def = AdminChecks.Find(c.Id);
-            var adapter = r.Adapters.FirstOrDefault(a => a.Id == c.Id);
-            if (def is null || adapter is null) return await Refuse(pipe, req, "check_not_allowed").ConfigureAwait(false);
-            if (adapter.Version != def.Version || c.HandlerVersion != def.Version) return await Refuse(pipe, req, "version_mismatch").ConfigureAwait(false);
-            if (plan.Any(p => p.Def.Id == def.Id)) return await Refuse(pipe, req, "bad_request").ConfigureAwait(false);
-            var (ok, days) = AdminChecks.ResolveWindow(def, c.Window);
-            if (!ok) return await Refuse(pipe, req, "bad_request").ConfigureAwait(false);
-            plan.Add((c, def, adapter, days));
+            foreach (var c in req.Checks)
+            {
+                if (AdminReads.IsCommandItem(c.Id))
+                {
+                    if (AdminReads.ShapeError(c.Id, c.HandlerVersion, c.Window, c.Command, c.Why) is { } shape) return await Refuse(pipe, req, shape).ConfigureAwait(false);
+                    if (plan.Any(p => p.Command == c.Command)) return await Refuse(pipe, req, "bad_request").ConfigureAwait(false);
+                    if (r.Commands is null) return await Refuse(pipe, req, "commands_unavailable").ConfigureAwait(false);
+                    if (worker is null && workRoot is null && r.HoldWorkRoot is { } hold)
+                    {
+                        try { workRoot = hold(); }
+                        catch (Exception) { workRoot = null; }
+                        if (workRoot is null) return await Refuse(pipe, req, "commands_unavailable").ConfigureAwait(false);
+                    }
+                    worker ??= await StartWorkerAsync(r.Commands).ConfigureAwait(false);
+                    if (worker is null) return await Refuse(pipe, req, "commands_unavailable").ConfigureAwait(false);
+                    // The helper's own parse (its elevated worker) and the same classifier and manifest as the host: only a
+                    // read-only verdict is shown, and exactly its spec runs.
+                    if (await ClassifyAsync(worker, c.Command!).ConfigureAwait(false) is not { } spec)
+                        return await Refuse(pipe, req, "command_not_allowed").ConfigureAwait(false);
+                    var entry = AdminReads.Entry(c.Id);
+                    plan.Add(new PlanItem(c, null, null, null, spec, entry?.Label, entry?.Reads ?? c.Why!));
+                    continue;
+                }
+                var def = AdminChecks.Find(c.Id);
+                var adapter = r.Adapters.FirstOrDefault(a => a.Id == c.Id);
+                if (def is null || adapter is null) return await Refuse(pipe, req, "check_not_allowed").ConfigureAwait(false);
+                if (adapter.Version != def.Version || c.HandlerVersion != def.Version) return await Refuse(pipe, req, "version_mismatch").ConfigureAwait(false);
+                if (c.Command is not null || c.Why is not null || plan.Any(p => p.Def?.Id == def.Id)) return await Refuse(pipe, req, "bad_request").ConfigureAwait(false);
+                var (ok, days) = AdminChecks.ResolveWindow(def, c.Window);
+                if (!ok) return await Refuse(pipe, req, "bad_request").ConfigureAwait(false);
+                plan.Add(new PlanItem(c, def, adapter, days, null, def.Label, AdminChecks.WindowLine(def, days)));
+            }
+            var result = await ReadPlanAsync(pipe, req, plan, worker, ct).ConfigureAwait(false);
+            hung = result.Code == "timeout";
+            return result;
         }
+        finally
+        {
+            // A command still running past its watchdog is left to the process's exit (Program exits at once; the job
+            // object's kill-on-close ends the worker with it).
+            if (worker is not null && !hung) await DisposeWorkerAsync(worker).ConfigureAwait(false);
+            if (!hung) workRoot?.Dispose(); // a hung worker keeps it held until the process exits
+        }
+    }
 
+    /// <summary>One item of the helper's plan: a compiled check (Def, Adapter, Days) or a command item (Spec), with what its window shows.</summary>
+    private sealed record PlanItem(BrokerReadCheck Check, AdminCheckDef? Def, IAdminReadAdapter? Adapter, int? Days, CommandSpec? Spec, string? Label, string Line)
+    {
+        public string? Command => Spec is null ? null : Check.Command;
+        public BrokerReadItem View => new(Label, Line, Command);
+        public TimeSpan Watchdog(BrokerReadOptions r) => Spec is null ? r.CheckTimeout : r.CommandWatchdog ?? AdminReads.Watchdog(Spec);
+    }
+
+    private async Task<ICommandWorker?> StartWorkerAsync(ICommandWorkerFactory factory)
+    {
+        try { return await Task.Run(() => factory.Start("admin-read")).WaitAsync(r.WorkerStartTimeout, time).ConfigureAwait(false); }
+        catch (Exception) { return null; } // fail closed: no command is classified or run
+    }
+
+    /// <summary>The command's spec when the helper's own parse and classifier say read-only; null otherwise (fail closed).</summary>
+    private async Task<CommandSpec?> ClassifyAsync(ICommandWorker worker, string text)
+    {
+        if (CommandClassifier.ForbiddenCharacter(text) is not null) return null;
+        PsParse parse;
+        using (var limit = new CancellationTokenSource(r.ParseTimeout))
+        {
+            try { parse = await worker.ParseAsync(text, limit.Token).WaitAsync(r.ParseTimeout, time).ConfigureAwait(false) ?? PsParse.Unavailable; }
+            catch (Exception) { parse = PsParse.Unavailable; }
+        }
+        if (parse.Ast is { } ast && ast.Statements.Count > CommandClassifier.MaxStatements) return null;
+        Classification verdict;
+        try { verdict = new CommandClassifier().Classify(text, parse, new ClassifyContext(CommandManifest.Default, worker.Offered, time.GetUtcNow)); }
+        catch (Exception) { return null; }
+        return verdict.Verdict == CommandVerdict.ReadOnly ? verdict.Spec : null;
+    }
+
+    private static async Task DisposeWorkerAsync(ICommandWorker worker)
+    {
+        try { await worker.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false); }
+        catch (Exception) { /* the job's kill-on-close ends it with the helper */ }
+    }
+
+    /// <summary>The window, the journal line, then each item in order under its watchdog (the plan is exactly what the window lists).</summary>
+    private async Task<BrokerResult> ReadPlanAsync(Stream pipe, BrokerReadRequest req, List<PlanItem> plan, ICommandWorker? worker, CancellationToken ct)
+    {
         // From here the host may only stop us: watch the pipe while the window is open too.
         using var watching = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var watcher = Task.Run(() => WatchAsync(pipe, watching.Token), CancellationToken.None);
@@ -124,7 +269,7 @@ internal sealed class BrokerReadSession(BrokerSessionOptions o, BrokerReadOption
             bool read;
             using (var window = CancellationTokenSource.CreateLinkedTokenSource(ct, _stopSignal.Token))
             {
-                try { read = await r.Confirm.AskAsync(BrokerReadView.Build(plan.Select(p => (p.Def, p.Days))), window.Token).ConfigureAwait(false); }
+                try { read = await r.Confirm.AskAsync(new BrokerReadView([.. plan.Select(p => p.View)]), window.Token).ConfigureAwait(false); }
                 catch (Exception) { read = false; }
             }
             if (_badFrame) return await EndAll(pipe, req, "cancelled", "bad_frame", "refused", "bad_frame").ConfigureAwait(false);
@@ -134,28 +279,52 @@ internal sealed class BrokerReadSession(BrokerSessionOptions o, BrokerReadOption
             string receiptId;
             try { receiptId = r.Journal.BeginRead(req, time.GetUtcNow()); }
             catch (Exception) { return await Refuse(pipe, req, "journal_failed").ConfigureAwait(false); }
-            o.ExtendBudget?.Invoke(r.CheckTimeout * plan.Count + TimeSpan.FromMinutes(1));
+            o.ExtendBudget?.Invoke(plan.Aggregate(TimeSpan.FromMinutes(1), (sum, p) => sum + p.Watchdog(r)));
             await Send(pipe, seq => BrokerReadFrames.Started(Nonce, req.RequestId, seq)).ConfigureAwait(false);
 
             var results = new List<(int N, string State, string? Code)>();
             var hung = false;
-            foreach (var (check, def, adapter, days) in plan)
+            foreach (var p in plan)
             {
+                var check = p.Check;
                 if (hung) { await Result(pipe, req, results, check.N, "skipped", "timeout").ConfigureAwait(false); continue; }
                 if (_badFrame) { await Result(pipe, req, results, check.N, "cancelled", "bad_frame").ConfigureAwait(false); continue; }
                 if (_stop || _lost) { await Result(pipe, req, results, check.N, "cancelled", _lost ? "pipe_lost" : "stopped").ConfigureAwait(false); continue; }
 
-                AdminReadOutput output;
-                var work = Task.Run(() => adapter.Read(new AdminReadInput(days, time.GetUtcNow()), CancellationToken.None), CancellationToken.None);
-                try { output = await work.WaitAsync(r.CheckTimeout, time, CancellationToken.None).ConfigureAwait(false); }
-                catch (TimeoutException)
+                (string State, string? Code, BrokerReadCoverage Coverage, List<JsonObject> Items) packed;
+                if (p.Spec is { } spec)
                 {
-                    hung = true;
-                    await Result(pipe, req, results, check.N, "failed", "timeout").ConfigureAwait(false);
-                    continue;
+                    // m9 §21.11 item 6: exactly the spec the helper classified and showed, in its locked worker, under the
+                    // command's own limits; a command in flight finishes (a stop cancels only what has not started).
+                    var limits = new CommandRunLimits(AdminReads.TimeoutFor(spec), AdminReads.MaxRawBytes);
+                    var run = Task.Run(() => worker!.RunAsync(spec, limits, null, CancellationToken.None), CancellationToken.None);
+                    CommandRunResult ran;
+                    try { ran = await run.WaitAsync(p.Watchdog(r), time, CancellationToken.None).ConfigureAwait(false) ?? Failed(); }
+                    catch (TimeoutException)
+                    {
+                        hung = true;
+                        await Result(pipe, req, results, check.N, "failed", "timeout").ConfigureAwait(false);
+                        continue;
+                    }
+                    catch (Exception) { ran = Failed(); }
+                    packed = PackCommand(ran, Nonce, req.RequestId, _seq + 1, check.N);
                 }
-                catch (Exception) { output = AdminReadOutput.Failed("read_error"); }
-                var (state, code, coverage, items) = Pack(def, output, Nonce, req.RequestId, _seq + 1, check.N);
+                else
+                {
+                    AdminReadOutput output;
+                    var (adapter, days) = (p.Adapter!, p.Days);
+                    var work = Task.Run(() => adapter.Read(new AdminReadInput(days, time.GetUtcNow()), CancellationToken.None), CancellationToken.None);
+                    try { output = await work.WaitAsync(r.CheckTimeout, time, CancellationToken.None).ConfigureAwait(false); }
+                    catch (TimeoutException)
+                    {
+                        hung = true;
+                        await Result(pipe, req, results, check.N, "failed", "timeout").ConfigureAwait(false);
+                        continue;
+                    }
+                    catch (Exception) { output = AdminReadOutput.Failed("read_error"); }
+                    packed = Pack(p.Def!, output, Nonce, req.RequestId, _seq + 1, check.N);
+                }
+                var (state, code, coverage, items) = packed;
                 results.Add((check.N, state, code));
                 await Send(pipe, seq => BrokerReadFrames.Result(Nonce, req.RequestId, seq, check.N, state, code, coverage, items)).ConfigureAwait(false);
             }
@@ -209,6 +378,32 @@ internal sealed class BrokerReadSession(BrokerSessionOptions o, BrokerReadOption
             if (Encoding.UTF8.GetByteCount(frame.ToJsonString()) <= Math.Min(AdminChecks.MaxResultBytes, BrokerProtocol.MaxFrameBytes) || items.Count == 0)
                 return ("ok", code, coverage, items);
             items.RemoveAt(items.Count - 1);
+        }
+    }
+
+    private static CommandRunResult Failed() => new(CommandRunState.Failed, null, "", false, "internal");
+
+    /// <summary>
+    /// m9 §21.11 item 6: a command item's run for the wire: one result item (Commands.AdminReads.ResultItem) with the RAW
+    /// output (the host filters it), cut at the end until the frame is ≤ 64 KB; a cut sets truncated and makes coverage
+    /// incomplete.
+    /// </summary>
+    internal static (string State, string? Code, BrokerReadCoverage Coverage, List<JsonObject> Items) PackCommand(CommandRunResult run,
+        string nonce, string requestId, int seq, int n)
+    {
+        var output = run.Output ?? "";
+        var truncated = run.Truncated;
+        var cap = Math.Min(AdminChecks.MaxResultBytes, BrokerProtocol.MaxFrameBytes);
+        while (true)
+        {
+            var item = AdminReads.ResultItem(run, output, truncated);
+            var coverage = new BrokerReadCoverage(!truncated, 1, 1);
+            var size = Encoding.UTF8.GetByteCount(BrokerReadFrames.Result(nonce, requestId, seq, n, "ok", null, coverage, [item]).ToJsonString());
+            if (size <= cap) return ("ok", null, coverage, [item]);
+            var keep = Math.Min(output.Length - 1, (int)(output.Length * ((double)cap / size) * 0.9));
+            if (keep > 0 && char.IsHighSurrogate(output[keep - 1])) keep--;
+            output = keep > 0 ? output[..keep] : "";
+            truncated = true;
         }
     }
 

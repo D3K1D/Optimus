@@ -202,7 +202,7 @@ test('report: a build that fails keeps the panel open with Close and Try again; 
   assert.equal(rpStatus(app), 'Optimus couldn’t build the report.');
   assert.ok(hasClass(byClass(rp(app), 'ot-rp-status')[0], 'is-warn'));
   assert.deepEqual(all(rp(app)).filter((n) => n.type === 'button').map((b) => b.props['aria-label'] || text(b).trim()), ['Close', 'Close', 'Try again']);
-  assert.ok(!app.toasts.includes('Not available'));
+  assert.ok(!app.toasts.includes('Not available') && !app.toasts.includes('Can’t do that now'));
   fail = false;
   await app.click(button(rp(app), 'Try again'));
   await app.until(() => all(rp(app)).some((n) => n.type === 'pre'), 'the report text');
@@ -216,7 +216,7 @@ test('report: blocked copying says so in orange and the text stays; Open GitHub 
   await app.settle(50);
   assert.equal(rpStatus(app), 'Couldn’t copy. Select the text above and copy it yourself.');
   assert.ok(hasClass(byClass(rp(app), 'ot-rp-status')[0], 'is-warn'));
-  assert.ok(!app.toasts.includes('Copy failed'));
+  assert.ok(!app.toasts.includes('Copy failed') && !app.toasts.includes('Couldn’t copy'));
   const pre = all(rp(app)).find((n) => n.type === 'pre');
   assert.equal(pre.props.tabIndex, 0);
   assert.ok(text(pre).length > 0);
@@ -260,7 +260,7 @@ test('the prompt: a failed turn with a normal-outcome code offers nothing; timeo
 });
 
 /* ---------- designer (after v87): the failed chat answer says Not working for an unknown key error ---------- */
-test('a failed chat answer: Not working for an error Optimus doesn’t recognise; Offline for a network error', async () => {
+test('a failed chat answer: Not working for an error Optimus doesn’t recognise; Can’t reach it for a network error', async () => {
   const app = await startFullApp();
   await app.inner.call('fixture.setProviderState', { kind: 'anthropic_api', status: 'connected' });
   await choose(app, { value: 'api', label: 'Claude (API)', kind: 'anthropic_api' });
@@ -277,5 +277,6 @@ test('a failed chat answer: Not working for an error Optimus doesn’t recognise
   assert.ok(fails().some((t) => t.startsWith('Not working')), JSON.stringify(fails()));
   await status(app, 'anthropic_api', 'error', 'network');
   await app.settle(60);
-  assert.ok(fails().some((t) => t.startsWith('Offline')), JSON.stringify(fails()));
+  // design v91: the pill's word for a network error (Offline is retired).
+  assert.ok(fails().some((t) => t.startsWith('Can’t reach it')), JSON.stringify(fails()));
 });

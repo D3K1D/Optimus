@@ -9,6 +9,8 @@ public sealed class AppCrashesRule : IRule
     public const int Threshold = 3;
 
     public string Id => "reliability.app_crashes";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Suggesting(["app.uninstall_store", "process.end"], missing: "classic uninstall (§20.7 E) not built yet");
     public string Version => "1.0.0";
     public string Category => "diagnostics";
     public IReadOnlyList<string> Inputs { get; } = ["win.events.application"];

@@ -18,6 +18,8 @@ export function createMiniReact() {
       return { $el: true, type, props: p, key };
     },
     Fragment: 'fragment', Component,
+    // React.Children.toArray: flattened, holes dropped, keys prefixed as React does ('.$' + key).
+    Children: { toArray(c) { const out = []; (function f(x) { if (x == null || typeof x === 'boolean') return; if (Array.isArray(x)) { x.forEach(f); return; } out.push(x && x.$el && x.key != null ? Object.assign({}, x, { key: '.$' + x.key }) : x); })(c); return out; } },
     useState(v) {
       const [h, i] = hook();
       if (!(i in h)) h[i] = { v: typeof v === 'function' ? v() : v };

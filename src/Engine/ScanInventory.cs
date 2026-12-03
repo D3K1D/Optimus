@@ -29,6 +29,9 @@ public static class ScanInventory
     /// <summary>Item fields kept for the engine's own use only, never sent to the UI or the AI.</summary>
     private static readonly string[] LocalOnly = [ModelSource];
 
+    /// <summary>m9 §20.7: the installed-apps collector and its local-only field on <c>apps.installed.*</c> evidence (AppsNormalizer.LocalField).</summary>
+    public const string InstalledAppsCollectorId = "win.apps.installed", InstalledAppLocalField = "uninstall";
+
     /// <summary>
     /// Removes the local-only item fields from an inventory evidence item (<c>inventory.&lt;area&gt;</c>) in place; any
     /// other node is left alone. Returns the node.
@@ -36,6 +39,10 @@ public static class ScanInventory
     public static JsonNode? WithoutLocalFields(JsonNode? evidence)
     {
         static bool Starts(JsonNode? n, string prefix) => n is JsonValue j && j.TryGetValue<string>(out var t) && t.StartsWith(prefix, StringComparison.Ordinal);
+        // m9 §20.7: an installed program's uninstall command, install folder and product code (program.uninstall's
+        // local-only data) never leave the engine; the plan carries only what it pinned.
+        if (evidence is JsonObject a && a["value"] is JsonObject av && Starts(a["collectorId"], InstalledAppsCollectorId) && Starts(a["subject"], "apps.installed."))
+            av.Remove(InstalledAppLocalField);
         if (evidence is JsonObject e && e["value"] is JsonObject v && v["items"] is JsonArray items
             && (Starts(e["subject"], "inventory.") || Starts(e["collectorId"], CollectorPrefix)))
             foreach (var item in items)

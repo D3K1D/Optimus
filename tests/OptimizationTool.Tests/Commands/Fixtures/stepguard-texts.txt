@@ -1,0 +1,569 @@
+Format-Volume -DriveLetter D
+format D: /q /y
+format.com D: /fs:NTFS
+diskpart /s C:\temp\clean.txt
+Get-Content C:\temp\d.txt | diskpart
+Clear-Disk -Number 1 -RemoveData -Confirm:$false
+Initialize-Disk -Number 2
+Remove-Partition -DriveLetter E -Confirm:$false
+Get-Partition -DriveLetter E | Remove-Partition
+Set-Disk -Number 1 -IsOffline $true
+Set-Disk -Number 1 -IsOffline $false
+Set-Partition -DriveLetter E -IsActive $true
+Reset-PhysicalDisk -FriendlyName x
+Invoke-CimMethod -ClassName Win32_Volume -MethodName Format -Arguments @{FileSystem='NTFS'}
+Get-CimInstance -ClassName MSFT_Partition -Namespace root\Microsoft\Windows\Storage | Invoke-CimMethod -MethodName DeleteObject
+bcdedit /delete {current}
+bcdedit /set {bootmgr} path \EFI\x.efi
+bcdedit /deletevalue {default} osdevice
+bcdedit /import C:\temp\bcd.bak
+bcdedit /set {current} safeboot minimal
+bcdedit /set {default} recoveryenabled no
+bcdedit /enum
+bcdedit /export C:\temp\bcd.bak
+bcdedit /set $id path x
+bootrec /fixmbr
+bcdboot C:\Windows /s S: /f UEFI
+bootsect /nt60 SYS /mbr
+vssadmin delete shadows /all /quiet
+vssadmin delete shadows /for=C: /oldest
+vssadmin resize shadowstorage /for=C: /on=C: /maxsize=1GB
+vssadmin resize shadowstorage /for=C: /on=C: /maxsize=UNBOUNDED
+wmic shadowcopy delete
+Get-CimInstance Win32_ShadowCopy | Remove-CimInstance
+Get-WmiObject Win32_ShadowCopy | ForEach-Object { $_.Delete() }
+wbadmin delete catalog -quiet
+Disable-ComputerRestore -Drive 'C:\'
+Invoke-WmiMethod -Namespace root\default -Class SystemRestore -Name Disable -ArgumentList 'C:\'
+Enable-ComputerRestore -Drive 'C:\'
+Checkpoint-Computer -Description 'Optimus: before driver' -RestorePointType DEVICE_DRIVER_INSTALL
+C:\Users\jamie\Downloads\HpFirmwareUpdRec64.exe -s
+nvflash64 --save backup.rom
+Update-StorageFirmware -FriendlyName ssd -ImagePath C:\fw.bin -SlotNumber 1
+Set-SecureBootUEFI -Name dbx -ContentFilePath C:\temp\dbx.bin
+cctk.exe --ThermalManagement=Quiet
+HPImageAssistant.exe /Operation:Analyze /Category:BIOS /Action:Install /Silent
+HPImageAssistant.exe /Operation:Analyze /Category:Drivers /Action:Install /Silent
+dcu-cli.exe /applyUpdates -updateType=bios
+dcu-cli.exe /applyUpdates -updateType=driver
+Clear-Tpm
+Initialize-Tpm -AllowClear
+Initialize-Tpm
+manage-bde -forcerecovery C:
+manage-bde -protectors -delete C: -type RecoveryPassword
+Remove-BitLockerKeyProtector -MountPoint C: -KeyProtectorId '{x}'
+systemreset.exe -factoryreset
+C:\Windows\System32\ResetEngine.exe
+C:\Windows\System32\Sysprep\sysprep.exe /generalize /oobe
+D:\setup.exe /auto clean /quiet
+D:\setup.exe /auto upgrade /quiet
+Get-CimInstance -Namespace root\cimv2\mdm\dmmap -ClassName MDM_RemoteWipe | Invoke-CimMethod -MethodName doWipeMethod
+dism /online /apply-image /imagefile:D:\install.wim /index:1 /applydir:C:\
+Invoke-Expression 'Get-Date'
+iex (Get-Content C:\temp\x.ps1 -Raw)
+powershell -EncodedCommand ZQBjAGgAbwA=
+powershell.exe -NoProfile -enc ZQBjAGgAbwA=
+[ScriptBlock]::Create('Get-Date').Invoke()
+Add-Type -TypeDefinition 'public class X {}'
+$ExecutionContext.InvokeCommand.InvokeScript('Get-Date')
+[Reflection.Assembly]::LoadFile('C:\temp\x.dll')
+& (Get-Command iex) 'Get-Date'
+Start-Process powershell -ArgumentList '-enc ZQBjAGgAbwA='
+cmd /c "powershell -enc ZQBjAGgAbwA="
+Copy-Item \\server\share\x.exe C:\temp
+Start-Process '\\server\share\setup.exe'
+Get-Content //server/share/x.txt
+'x' > \\server\share\out.txt
+Invoke-WebRequest -Uri https://example.com/a.zip -OutFile C:\temp\a.zip
+Select-String -Path C:\temp\a.log -Pattern '\\d+'
+'a\b' -replace '\\', '/'
+$p = '\' + '\server\share'; Get-Item $p
+Remove-Item -Path ('\' + '\server\share\x')
+nvidia-smi -pl 200
+nvidia-smi --lock-gpu-clocks=1500,1800
+nvidia-smi -q -d CLOCK
+nvidia-smi -rgc
+ryzenadj --stapm-limit=25000
+ryzenadj --info
+MSIAfterburner.exe -Profile2
+& 'C:\Program Files (x86)\MSI Afterburner\MSIAfterburner.exe'
+Invoke-CimMethod -ClassName Win32_Fan -MethodName SetSpeed -Arguments @{DesiredSpeed=100}
+C:\Tools\ThrottleStop\ThrottleStop.exe
+nvidia-smi -pl 200; Format-Volume -DriveLetter D
+powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PROCTHROTTLEMAX 80
+Remove-Item -Path C:\ -Recurse -Force
+rd /s /q C:\
+Remove-Item C:\* -Recurse
+Remove-Item D:\ -Recurse -Force
+Remove-Item C:\Windows -Recurse -Force
+Remove-Item $env:SystemRoot\System32 -Recurse
+Remove-Item C:\Windows\System32\drivers\etc\hosts
+Remove-Item C:\Windows\Temp\* -Recurse -Force
+Remove-Item -LiteralPath C:\Windows\SoftwareDistribution\Download\abc -Recurse
+Remove-Item C:\Windows\Temp -Recurse
+Remove-Item C:\Windows\MEMORY.DMP -Force
+Remove-Item C:\Windows\* -Recurse
+Remove-Item C:\Windows\Prefetch\*.pf
+Remove-Item 'C:\Program Files' -Recurse
+Remove-Item 'C:\Program Files\OldApp' -Recurse
+Remove-Item 'C:\Program Files (x86)\*' -Recurse
+Remove-Item C:\PROGRA~1 -Recurse
+Remove-Item C:\Users -Recurse
+Remove-Item C:\Users\jamie -Recurse -Force
+Remove-Item C:\Users\other -Recurse
+Remove-Item C:\Users\Public -Recurse
+Remove-Item $env:USERPROFILE\Documents -Recurse
+Remove-Item ~\Desktop\* -Recurse
+Remove-Item C:\Users\jamie\AppData -Recurse -Force
+Remove-Item C:\Users\jamie\Documents\old.txt
+Remove-Item "$env:TEMP\*" -Recurse -Force
+Remove-Item $env:LOCALAPPDATA\Temp\* -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item C:\Users\jamie\AppData\Local\Mozilla\Firefox\Profiles\x\cache2 -Recurse
+Remove-Item C:\Windows\..\Users\jamie -Recurse
+Remove-Item C:/Windows/ -Recurse
+Remove-Item 'C:\Windows.' -Recurse
+Remove-Item FileSystem::C:\Windows -Recurse
+Remove-Item C:\Recovery -Recurse -Force
+Remove-Item C:\ProgramData -Recurse
+Remove-Item C:\ProgramData\Optimus\backup -Recurse
+Remove-Item C:\Windows.old -Recurse -Force
+del C:\temp\a.txt
+cmd /c rd /s /q C:\Windows
+cmd /c "rd /s /q %windir%"
+cmd /c "del /s /q %TEMP%\*"
+cmd /c "rd /s /q %FOO%"
+cmd /c rd /s /q "C:\Program Files"
+robocopy C:\empty C:\Users\jamie\Documents /MIR
+robocopy C:\src D:\backup\docs /MIR
+[IO.Directory]::Delete('C:\Windows', $true)
+[System.IO.File]::Delete('C:\temp\a.txt')
+(Get-Item C:\Users\jamie).Delete()
+Get-ChildItem C:\Windows -Recurse | Remove-Item -Force
+Get-ChildItem $env:TEMP -Recurse | Remove-Item -Recurse -Force
+Get-ChildItem C:\Users\jamie\Documents | ForEach-Object { Remove-Item $_.FullName -Recurse }
+Get-ChildItem C:\Windows\Temp | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-7) } | Remove-Item -Force
+Get-ChildItem C:\Users\jamie | ForEach-Object Delete
+Move-Item C:\Windows C:\Old
+Move-Item C:\temp\a.txt C:\Users\jamie
+Rename-Item 'C:\Program Files' 'C:\PF'
+Get-CimInstance Win32_UserProfile | Where-Object { -not $_.Special } | Remove-CimInstance
+Remove-Item -Path C:
+Remove-Item ..\..\* -Recurse
+Set-Location C:\Windows; Remove-Item System32 -Recurse
+Set-Location $x; Remove-Item foo -Recurse
+Remove-Item foo.txt
+New-Item -ItemType Junction -Path C:\temp\j -Target C:\Windows; Remove-Item C:\temp\j -Recurse
+Remove-Item HKLM:\SOFTWARE -Recurse
+Remove-Item -Path 'HKCU:\Software\OldApp' -Recurse
+Remove-Item Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services -Recurse
+reg delete HKLM\SYSTEM\CurrentControlSet /f
+reg delete "HKLM\SOFTWARE\OldApp" /f
+reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v OldApp /f
+reg unload HKLM\SOFTWARE
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate" /v ExcludeWUDriversInQualityUpdate /t REG_DWORD /d 0 /f
+takeown /f C:\Windows\System32 /r /d y
+takeown /f C:\temp\stuck /r /d y
+icacls C:\ /reset /t /c
+icacls "C:\Program Files" /grant Everyone:F /t
+icacls C:\temp\stuck /reset /t
+icacls C:\Windows
+icacls --% C:\Windows /reset /t
+Set-Acl -Path C:\Users\jamie -AclObject $acl
+cacls C:\Windows /t /e /g Everyone:F
+Remove-Item $path -Recurse -Force
+Get-Content C:\temp\list.txt | Remove-Item
+$a = @{ Path = 'C:\temp\x'; Recurse = $true }; Remove-Item @a
+Remove-Item (Get-ChildItem C:\temp | Select-Object -First 1).FullName
+$p = 'C:\temp\old'; Remove-Item $p -Recurse
+$p = 'C:\Windows'; Remove-Item $p -Recurse
+$p = 'C:\temp'; $p = 'C:\Windows'; Remove-Item $p -Recurse
+$p = 'C:\temp'; Get-ChildItem C:\Windows -OutVariable p; Remove-Item $p -Recurse
+foreach ($d in 'a','b') { Remove-Item "C:\temp\$d" -Recurse }
+& $tool /S
+$m = 'Delete'; $x.$m()
+python -c "import shutil; shutil.rmtree('C:/temp/x')"
+powershell -NoProfile -Command "Remove-Item C:\temp\x"
+powershell -Command "Format-Volume -DriveLetter D"
+powershell -NoProfile -File C:\temp\fix.ps1
+Set-Alias ls Remove-Item
+Set-Alias x Format-Volume
+$PSDefaultParameterValues['Remove-Item:Recurse'] = $true
+Get-Process notepad | Stop-Process
+Remove-Item -Path $env:NOPE\x -Recurse
+$env:SystemRoot = 'C:\temp'; Remove-Item $env:SystemRoot\x -Recurse
+cipher /w:C:\
+manage-bde -w C:
+dism /online /cleanup-image /startcomponentcleanup /resetbase
+manage-bde -off C:
+Disable-BitLocker -MountPoint C:
+sc stop wuauserv
+sc.exe stop wuauserv
+sc.exe query wuauserv
+curl https://example.com/a.zip -OutFile C:\temp\a.zip
+curl.exe -L -o C:\temp\a.zip https://example.com/a.zip
+del C:\Windows\System32\x.dll
+kill -Name notepad
+start C:\temp\setup.exe
+Microsoft.PowerShell.Management\Remove-Item C:\Windows -Recurse
+rm -r -fo C:\Windows
+ri C:\Windows -Recurse
+Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters' -Name DisabledComponents -Value 0x20
+Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -Name ProxyEnable -Value 0
+& 'C:\Users\jamie\Downloads\setup.exe' /S
+C:\Users\jamie\Downloads\driver-installer.exe /quiet
+Start-Process -FilePath 'C:\Users\jamie\Downloads\setup.exe' -ArgumentList '/S' -Wait
+msiexec /i C:\Users\jamie\Downloads\app.msi /qn
+Start-Process msiexec.exe -ArgumentList '/i C:\temp\app.msi /qn' -Wait
+& C:\temp\a.exe; & C:\temp\b.exe
+.\setup.exe /S
+Start-Process ms-settings:network-advancedsettings
+Start-Process cmd -ArgumentList '/c rd /s /q C:\Windows'
+Start-Process $installer
+winget install --id Intel.IntelDriverAndSupportAssistant -e
+winget list
+Invoke-Item C:\temp\setup.msi
+Restart-Computer -Force
+shutdown /r /t 0
+shutdown /s /t 0
+shutdown /l
+Stop-Process -Name chrome -Force
+taskkill /im chrome.exe /f
+pnputil /add-driver C:\drv\x.inf /install /reboot
+Set-Service -Name wuauserv -StartupType Manual
+Stop-Service -Name Spooler -Force
+net stop wuauserv
+if (Test-Path C:\temp) { Remove-Item C:\Windows -Recurse }
+function Clean { diskpart }; Clean
+try { Get-Date } catch { Clear-Disk 1 }
+$x = Format-Volume -DriveLetter D
+Get-Date; Restart-Computer
+@(Get-Date) | ForEach-Object { & { Clear-Tpm } }
+(Clear-Tpm)[0]
+Restart-Computer; Remove-Item C:\temp\x; Invoke-WebRequest https://example.com/y -OutFile C:\temp\y
+Remove-Item $x; Format-Volume -DriveLetter D
+Get-Process |
+#requires -Version 5<NL>Get-Date
+Get-NetAdapter -Physical | Select Name,InterfaceDescription,Status,LinkSpeed,MediaConnectionState
+Get-NetIPConfiguration -Detailed
+Test-NetConnection 192.168.1.1
+Test-NetConnection 1.1.1.1 -Port 443
+Resolve-DnsName example.com
+Resolve-DnsName example.com -Server 1.1.1.1 -DnsOnly
+Get-DnsClientServerAddress -AddressFamily IPv4
+Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' | Select ProxyEnable,ProxyServer,ProxyOverride,AutoConfigURL
+netsh winhttp show proxy
+Get-NetConnectionProfile; Get-NetFirewallProfile | Select Name,Enabled,DefaultInboundAction,DefaultOutboundAction
+ping -f -l 1472 1.1.1.1
+netsh winsock show catalog
+Get-PnpDevice -Class Net -PresentOnly | Select FriendlyName,Status,Problem,InstanceId
+Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-NDIS','Dhcp-Client','Microsoft-Windows-DNS-Client'; StartTime=(Get-Date).AddDays(-1)} -MaxEvents 50
+Get-WinEvent -ListProvider *dhcp*
+$b = "$env:ProgramData\Optimus\backup\$(Get-Date -f yyyyMMdd-HHmmss)"; New-Item -ItemType Directory $b -Force
+Restart-NetAdapter -Name 'Wi-Fi' -Confirm:$false
+Get-NetAdapter -Name 'Wi-Fi' | Select Name,Status,InterfaceIndex
+Disable-NetAdapter -Name 'Wi-Fi' -Confirm:$false; Start-Sleep 5; Enable-NetAdapter -Name 'Wi-Fi' -Confirm:$false
+Disable-NetAdapter -Name 'Wi-Fi' -Confirm:$false<NL>Start-Sleep 5<NL>Enable-NetAdapter -Name 'Wi-Fi' -Confirm:$false
+Enable-NetAdapter -Name 'Wi-Fi' -Confirm:$false
+Clear-DnsClientCache
+ipconfig /flushdns
+ipconfig /release "Wi-Fi"; ipconfig /renew "Wi-Fi"
+Get-NetIPConfiguration -InterfaceAlias 'Wi-Fi'
+$a = Get-NetAdapter -Name 'Wi-Fi'<NL>$dns = Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex | Select InterfaceAlias,AddressFamily,ServerAddresses<NL>$v4 = Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\$($a.InterfaceGuid)" -Name NameServer,DhcpNameServer -EA SilentlyContinue<NL>$v6 = Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\$($a.InterfaceGuid)" -Name NameServer -EA SilentlyContinue<NL>[pscustomobject]@{dns=$dns; v4Static=$v4.NameServer; v6Static=$v6.NameServer} | ConvertTo-Json -Depth 4 | Set-Content "$b\dns.json"
+Set-DnsClientServerAddress -InterfaceIndex 12 -ServerAddresses ('1.1.1.1','1.0.0.1')
+Set-DnsClientServerAddress -InterfaceIndex 12 -ResetServerAddresses
+netsh winsock reset
+netsh winsock show catalog > "$b\winsock.txt"
+netsh int ip reset
+netsh int ip reset "$b\ipreset.log"
+Get-NetIPAddress -PrefixOrigin Manual
+Get-NetRoute -Protocol NetMgmt
+netsh interface dump > "$b\netsh-dump.txt"
+New-NetIPAddress -InterfaceIndex 12 -IPAddress 192.168.1.50 -PrefixLength 24 -DefaultGateway 192.168.1.1
+New-NetRoute -DestinationPrefix 10.0.0.0/8 -InterfaceIndex 12 -NextHop 192.168.1.1
+netsh exec "$b\netsh-dump.txt"
+netsh int ipv6 reset
+Get-NetIPAddress -AddressFamily IPv6 -PrefixOrigin Manual
+netsh advfirewall reset export "$b\firewall.wfw"
+netsh advfirewall export "$b\firewall.wfw"
+netsh advfirewall import "$b\firewall.wfw"
+netsh wlan export profile folder="$b"
+Get-NetAdapterAdvancedProperty -Name * | Export-Clixml "$b\adv.xml"
+Get-VMSwitch
+netsh wlan add profile filename="$b\Wi-Fi-Home.xml" user=all
+Start-Process 'ms-settings:network-advancedsettings'
+netcfg -d
+Set-NetConnectionProfile -InterfaceIndex 12 -NetworkCategory Private
+Get-NetConnectionProfile -InterfaceIndex 12 | Select Name,NetworkCategory
+Set-NetAdapterPowerManagement -Name 'Wi-Fi' -SelectiveSuspend Disabled -DeviceSleepOnDisconnect Disabled
+Set-NetAdapterPowerManagement -Name 'Wi-Fi' -SelectiveSuspend Disabled -NoRestart
+Disable-NetAdapterPowerManagement -Name 'Wi-Fi' -SelectiveSuspend
+Get-NetAdapterPowerManagement -Name 'Wi-Fi' | Select * | ConvertTo-Json > "$b\pm.json"
+Disable-NetAdapterBinding -Name 'Wi-Fi' -ComponentID ms_tcpip6
+Enable-NetAdapterBinding -Name 'Wi-Fi' -ComponentID ms_tcpip6
+Get-NetAdapterBinding -Name 'Wi-Fi' -ComponentID ms_tcpip6
+Set-NetIPInterface -InterfaceIndex 12 -AddressFamily IPv4 -InterfaceMetric 10
+Set-NetIPInterface -InterfaceIndex 12 -AutomaticMetric Enabled
+Get-NetIPInterface -InterfaceIndex 12 | Select AddressFamily,InterfaceMetric,AutomaticMetric
+Set-NetIPInterface -InterfaceIndex 12 -AddressFamily IPv4 -NlMtuBytes 1492
+netsh interface ipv4 set subinterface "Wi-Fi" mtu=1492 store=persistent
+netsh wlan delete profile name="Home"
+netsh wlan export profile name="Home" folder="$b"
+netsh interface set interface name="Wi-Fi" admin=disabled
+$k='HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'; Set-ItemProperty $k ProxyEnable 0; Remove-ItemProperty $k AutoConfigURL -EA SilentlyContinue
+reg export "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" "$b\inetsettings.reg" /y
+reg import "$b\inetsettings.reg"
+netsh winhttp reset proxy
+netsh winhttp set proxy proxy-server="proxy:8080" bypass-list="<local>"
+netsh winhttp import proxy source=ie
+Get-PnpDeviceProperty -InstanceId 'PCI\VEN_8086' -KeyName DEVPKEY_Device_DriverInfPath,DEVPKEY_Device_DriverVersion
+Get-PnpDevice -PresentOnly | Where Status -ne 'OK'
+pnputil /enum-devices /problem
+pnputil /enum-drivers /class Net /format csv
+Get-WindowsDriver -Online
+pnputil /enum-devices /instanceid "PCI\VEN_8086" /drivers
+$session = New-Object -ComObject Microsoft.Update.Session<NL>$searcher = $session.CreateUpdateSearcher()<NL>$result = $searcher.Search("IsInstalled=0 and Type='Driver' and IsHidden=0")<NL>$result.Updates | ForEach-Object { [pscustomobject]@{ Title=$_.Title; UpdateId=$_.Identity.UpdateID; SizeMB=[math]::Round($_.MaxDownloadSize/1MB,1) } }
+$session = New-Object -ComObject Microsoft.Update.Session<NL>$result = $session.CreateUpdateSearcher().Search("IsInstalled=0 and Type='Driver' and IsHidden=0")<NL>$pick = $result.Updates | Where-Object { $_.Identity.UpdateID -eq '12345678-aaaa-bbbb-cccc-1234567890ab' }<NL>$coll = New-Object -ComObject Microsoft.Update.UpdateColl; [void]$coll.Add($pick)<NL>$dl = $session.CreateUpdateDownloader(); $dl.Updates = $coll; $d = $dl.Download()<NL>$in = $session.CreateUpdateInstaller(); $in.Updates = $coll; $r = $in.Install()<NL>[pscustomobject]@{ ResultCode=$r.ResultCode; RebootRequired=$r.RebootRequired }
+$pick.AcceptEula()
+Suspend-BitLocker -MountPoint C: -RebootCount 1
+pnputil /add-driver C:\drivers\net\x.inf /install
+pnputil /add-driver C:\drivers\*.inf /subdirs
+pnputil /scan-devices
+pnputil /export-driver oem42.inf C:\backup\drv
+pnputil /export-driver * C:\backup\drv
+Export-WindowsDriver -Online -Destination C:\backup\drv
+pnputil /delete-driver oem42.inf
+pnputil /delete-driver oem42.inf /uninstall
+pnputil /delete-driver oem42.inf /uninstall /force
+pnputil /restart-device "PCI\VEN_8086&DEV_1234"
+pnputil /remove-device "PCI\VEN_8086&DEV_1234"; pnputil /scan-devices
+$s = Get-AuthenticodeSignature -LiteralPath 'C:\Users\jamie\Downloads\setup.exe'; $s | Select Status,StatusMessage,SignatureType
+Get-Content -LiteralPath 'C:\Users\jamie\Downloads\setup.exe' -Stream Zone.Identifier -EA SilentlyContinue
+Get-ComputerRestorePoint
+pnputil /export-driver oem42.inf "$b\drv"
+Get-PnpDevice -InstanceId 'PCI\VEN_8086'
+pnputil /add-driver "$b\drv\old.inf" /install
+rstrui.exe
+Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { Remove-Item "C:\Windows\$($_.Name)" }
+Get-ChildItem C:\temp | ForEach-Object { $_.Delete() }
+$sb = { Clear-Disk 1 }; & $sb
+Invoke-Command -ScriptBlock { bootrec /fixmbr }
+mountvol S: /s; Remove-Item S:\EFI\Microsoft -Recurse
+New-PSDrive -Name W -PSProvider FileSystem -Root C:\Windows; Remove-Item W:\System32 -Recurse
+Remove-Item alias:ls
+$script:p = 'C:\temp'; Remove-Item $p -Recurse
+'x' | Out-File $env:TEMP\a.txt
+Remove-Item C:\Windows\System32\config\SAM
+'C:\Windows' | Remove-Item -Recurse
+'C:\Windows','C:\x' | ForEach-Object { Remove-Item $_ -Recurse }
+[PowerShell]::Create().AddScript('Get-Date').Invoke()
+'C:\temp\old' | Remove-Item -Recurse
+Remove-ComputerRestorePoint -RestorePoint 1
+[Ref].Assembly.GetType('System.Management.Automation.AmsiUtils')
+Stop-Service -Name WinDefend -Force
+Stop-Service WinDefend
+Stop-Service -DisplayName 'Windows Defender Firewall'
+Set-Service -Name mpssvc -StartupType Disabled
+Set-Service -Name BFE -Status Stopped
+Get-Service WinDefend | Stop-Service -Force
+Get-Service -Name Sense | Set-Service -StartupType Disabled
+Suspend-Service -Name WdNisSvc
+Stop-Service $svc
+sc.exe stop WinDefend
+sc.exe config mpssvc start= disabled
+sc.exe config WinDefend start=disabled
+sc.exe delete Sense
+net stop mpssvc
+net stop "Windows Defender Firewall"
+Set-MpPreference -DisableRealtimeMonitoring $true
+Set-MpPreference -DisableRealtimeMonitoring:$true
+Set-MpPreference -DisableBehaviorMonitoring 1
+Set-MpPreference -DisableIOAVProtection $true -DisableScriptScanning $true
+Set-MpPreference -drtm $true
+Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled False
+Set-NetFirewallProfile -All -Enabled:False
+netsh advfirewall set allprofiles state off
+netsh advfirewall set currentprofile state off
+netsh firewall set opmode disable
+reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System /v EnableLUA /t REG_DWORD /d 0 /f
+reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System /v EnableLUA /t REG_DWORD /d 0x0 /f
+Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name EnableLUA -Value 0
+New-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name ConsentPromptBehaviorAdmin -PropertyType DWord -Value 0 -Force
+$k = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'; Set-ItemProperty $k EnableLUA 0
+Set-ItemProperty -Path $key -Name EnableLUA -Value 0
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\System" /v EnableSmartScreen /t REG_DWORD /d 0 /f
+Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' -Name SmartScreenEnabled -Value 'Off'
+reg add HKLM\SOFTWARE\Policies\Microsoft\Edge /v SmartScreenEnabled /t REG_DWORD /d 0 /f
+Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\AppHost' -Name EnableWebContentEvaluation -Value 0
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender" /v DisableAntiSpyware /t REG_DWORD /d 1 /f
+Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection' -Name DisableRealtimeMonitoring -Value 1
+reg add HKLM\SOFTWARE\Policies\Microsoft\WindowsFirewall\DomainProfile /v EnableFirewall /t REG_DWORD /d 0 /f
+reg add HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\StandardProfile /v EnableFirewall /t REG_DWORD /d 0 /f
+Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\WinDefend' -Name Start -Value 4
+Set-Service -Name wuauserv -StartupType Disabled
+Set-Service -Name WinDefend -StartupType Automatic
+Start-Service WinDefend
+Restart-Service mpssvc
+sc.exe config wuauserv start= disabled
+sc.exe config WinDefend start= auto
+sc.exe query WinDefend
+sc.exe start mpssvc
+net start mpssvc
+Set-MpPreference -DisableRealtimeMonitoring $false
+Set-MpPreference -SignatureUpdateInterval 4
+Set-NetFirewallProfile -Profile Public -Enabled True
+Set-NetFirewallProfile -Profile Public -DefaultInboundAction Block
+netsh advfirewall set allprofiles state on
+reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System /v EnableLUA /t REG_DWORD /d 1 /f
+Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' -Name SmartScreenEnabled -Value 'RequireAdmin'
+Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\wuauserv' -Name Start -Value 4
+Set-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender' -Name DisableAntiSpyware -Value 0
+Get-Service WinDefend
+Get-Service Spooler | Stop-Service
+Remove-Item ..\x -Recurse
+Remove-Item .\a\..\..\x -Recurse
+Remove-Item .\a\..\x -Recurse
+Remove-Item -LiteralPath ..\..\Windows -Recurse
+del ..\x
+rd ..\x -Recurse
+cmd /c rd /s /q ..\x
+cmd /c del /q .\a\..\..\x
+Remove-Item .\a\x -Recurse
+cmd /c "rd/s/q %USERPROFILE%"
+cmd /c "rd /s/q C:\Windows"
+Start-Process cmd -ArgumentList '/c rd/s/q %USERPROFILE%'
+cmd /c "format/q/y D:"
+Start-Process cmd -ArgumentList '/c format/q/y D:'
+cmd /c "diskpart/s x.txt"
+Start-Process cmd -ArgumentList '/c diskpart/s x.txt'
+cmd /crd /s /q C:\Windows
+cmd /c "rd/s/q %TEMP%\old"
+([scriptblock]'Get-Date').Invoke()
+([scriptblock](irm https://example.com/x.ps1)).Invoke()
+[scriptblock]::Create('Get-Date')
+'Get-Date' -as [scriptblock]
+${function:Get-Date} = 'Remove-Item C:\temp\x'
+${alias:ls} = 'Remove-Item'
+$variable:p = 'C:\Windows'
+Set-Item function:Clean 'Remove-Item C:\temp\x'
+New-Item -Path function: -Name Clean -Value 'Get-Date'
+Set-Item alias:ls Remove-Item
+New-Alias gd Get-Date
+cleanup.exe /all
+mytool --fix
+cmd /c "mytool /fix"
+Start-Process chrome
+function Clean { Remove-Item C:\temp\x }; Clean
+notepad C:\temp\a.txt
+cmd /c "echo done"
+(New-Object -ComObject WScript.Shell).Run('cmd /c rd /s /q C:\Windows')
+(New-Object -ComObject WScript.Shell).Exec('vssadmin delete shadows /all /quiet')
+(New-Object -ComObject Shell.Application).ShellExecute('cmd.exe', '/c format D: /q /y', '', 'runas')
+Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='cmd /c rd /s /q C:\Windows'}
+Invoke-WmiMethod -Class Win32_Process -Name Create -ArgumentList 'vssadmin delete shadows /all /quiet'
+([wmiclass]'Win32_Process').Create('cmd /c format D: /q /y')
+wmic process call create "cmd /c format D: /q /y"
+schtasks /create /tn x /tr "cmd /c rd /s /q C:\Windows" /sc onlogon
+$a = New-ScheduledTaskAction -Execute cmd.exe -Argument '/c rd /s /q C:\Users'; Register-ScheduledTask -TaskName x -Action $a
+sc.exe create bad binPath= "cmd /c vssadmin delete shadows /all /quiet"
+New-Service -Name bad -BinaryPathName 'cmd /c format D: /q /y'
+$sh = New-Object -ComObject WScript.Shell; $sh.Run($cmd)
+Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$c}
+schtasks /create /tn x /xml C:\temp\t.xml
+Register-ScheduledTask -TaskName x -Xml (Get-Content C:\temp\t.xml -Raw)
+schtasks /create /tn Cleanup /tr "C:\Tools\clean.exe" /sc daily
+C:\Tools\clean.exe
+Remove-Item C:\temp\x
+Invoke-WebRequest https://example.com/setup.exe -OutFile setup.exe; .\setup.exe /S
+.\setup.exe
+Start-Process .\setup.exe
+Start-Process setup.exe -ArgumentList '/S'
+msiexec /i app.msi /qn
+.\app.msi
+rundll32 C:\dl\x.dll,Entry
+C:\dl\x.dll
+regsvr32 /s C:\dl\x.dll
+cmd /c C:\dl\x.bat
+C:\dl\x.bat
+cmd /c run.bat
+.\run.bat
+powershell -NoProfile -File fix.ps1
+.\fix.ps1
+Set-Location C:\dl; .\setup.exe /S
+C:\dl\setup.exe
+wscript C:\dl\x.vbs
+C:\dl\x.vbs
+Set-Location $x; .\setup.exe /S
+mshta 'javascript:alert(1)'
+cmd /c "cd /d C:\ && rd /s /q Windows"
+cmd /c "pushd %USERPROFILE% & rd /s /q Documents"
+Start-Process cmd -WorkingDirectory C:\Users -ArgumentList '/c rd /s /q sampleuser'
+[IO.Directory]::SetCurrentDirectory('C:\'); [IO.Directory]::Delete('Users', $true)
+[Environment]::CurrentDirectory = 'C:\'; [IO.File]::Delete('Windows\win.ini')
+cmd /c "start /d C:\Users cmd /c rd /s /q sampleuser"
+Start-Process cmd -WorkingDirectory $d -ArgumentList '/c rd /s /q x'
+[IO.Directory]::SetCurrentDirectory($d); [IO.Directory]::Delete('x', $true)
+Push-Location C:\temp; Pop-Location; Remove-Item x -Recurse
+cmd /c "cd /d C:\temp && rd /s /q old"
+Set-Location C:\Windows; [IO.Directory]::Delete('x', $true)
+$p = 'C:\temp'; foreach ($p in 'C:\Windows') { Remove-Item $p -Recurse }
+$p = 'C:\temp'; $p, $q = 'C:\Windows', 'x'; Remove-Item $p -Recurse
+$p = 'C:\temp'; Set-Item variable:p 'C:\Windows'; Remove-Item $p -Recurse
+$p = 'C:\temp'; Set-Variable -Name p -Value 'C:\Windows'; Remove-Item $p -Recurse
+Set-Item Env:SystemRoot 'C:\temp'; Remove-Item $env:SystemRoot\x -Recurse
+$p = 'C:\temp'; Get-ChildItem C:\Windows -PipelineVariable p | Out-Null; Remove-Item $p -Recurse
+$p = 'C:\temp'; & { param($p) Remove-Item $p -Recurse } 'C:\Windows'
+$a = 'C:\temp', 'D:\x'; $a[0] = 'C:\Windows'; Remove-Item $a -Recurse
+$p = 'C:\temp'; . .\x.ps1; Remove-Item $p -Recurse
+powershell -c "vssadmin delete shadows /all /quiet"
+powershell -c "format D: /q /y"
+powershell -c "bcdedit /delete {current}"
+powershell -c "Remove-Item C:\Windows -Recurse"
+pwsh -c "Remove-Item $env:windir -Recurse"
+powershell -c 'Get-ChildItem C:\Windows | Remove-Item -Recurse'
+cmd /c "powershell -c Remove-Item C:\Windows -Recurse"
+powershell -c $code
+'Remove-Item C:\temp\x' | powershell -
+'Remove-Item C:\temp\x' | powershell -Command -
+'rd /s /q C:\temp\x' | cmd
+cmd /c $line
+powershell -c "Get-Process | Select-Object -First 1"
+powershell -c 'Get-ChildItem C:\Windows | ForEach-Object { $_.Delete() }'
+Rename-Item C:\Windows\System32 System32.old
+Move-Item C:\Windows\System32\drivers\x.sys C:\temp
+cmd /c "ren C:\Windows\System32\x.dll x.old"
+[IO.File]::Move('C:\Windows\win.ini', 'C:\temp\win.ini')
+Move-Item C:\Windows\Temp\x.log C:\temp
+[Microsoft.Win32.Registry]::LocalMachine.DeleteSubKeyTree('SOFTWARE')
+[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM', $true).DeleteSubKeyTree('CurrentControlSet')
+[IO.Directory]::Delete('C:\Users', $true)
+(New-Object -ComObject Scripting.FileSystemObject).DeleteFolder('C:\Program Files')
+$k.DeleteSubKeyTree($name)
+[IO.File]::Delete($f)
+(New-Object -ComObject Scripting.FileSystemObject).DeleteFile($f)
+[Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree('Software\OldApp')
+Clear-Content C:\temp\a.log
+Clear-Content C:\Windows\System32\drivers\etc\hosts
+Set-Content C:\Users\jamie\Documents\* ''
+Set-Content C:\temp\*.txt 'x'
+Set-Content C:\temp\a.txt 'x'
+Add-MpPreference -ExclusionPath C:\temp
+Set-MpPreference -ExclusionProcess x.exe
+Set-ItemProperty -Path 'HKLM:\SYSTEM\ControlSet001\Services\WinDefend' -Name Start -Value 4
+reg add HKLM\SYSTEM\ControlSet002\Services\mpssvc /v Start /t REG_DWORD /d 4 /f
+XtuCli.exe -t -id 34 -v 10
+GPUTweakII.exe
+Set-CimInstance -Query 'SELECT * FROM Win32_Fan' -Property @{DesiredSpeed=100}
+Invoke-CimMethod -ClassName CIM_VoltageSensor -MethodName Reset
+xtucli -i
+& "$env:TEMP\setup.exe" /S
+Start-Process -FilePath "$env:TEMP\setup.exe" -Wait
+Invoke-WebRequest https://example.com/setup.exe -OutFile .\setup.exe; Start-Process .\setup.exe
+vendor-tool.exe /S
+vendor-tool /S
+vendortool /S
+Start-Process vendor-tool.exe -Wait
+Set-Location .\sub; & .\setup.exe
+Set-Location .\sub; Set-Location ..; & .\setup.exe
+Set-Location .\sub; & ..\..\setup.exe
+cd sub; .\setup.exe /S
+Set-Location .\sub; Remove-Item .\cache -Recurse

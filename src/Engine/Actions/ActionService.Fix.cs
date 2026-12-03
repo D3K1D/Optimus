@@ -6,7 +6,17 @@ using OptimizationTool.Transport.Logging;
 namespace OptimizationTool.Engine.Actions;
 
 /// <summary>One step of a proposed fix as the AI (or an undo) asked for it. Never trusted: the handler resolves it.</summary>
-internal sealed record FixStepRequest(string ActionId, JsonObject? Parameters, string? Why, TargetRef? TargetRef);
+internal sealed record FixStepRequest(string ActionId, JsonObject? Parameters, string? Why, TargetRef? TargetRef)
+{
+    /// <summary>m9 §20.7: the step's parameters.items[].targetRef, resolved as <see cref="TargetRef"/> is (null: none named).</summary>
+    public IReadOnlyList<TargetRef>? ItemRefs { get; init; }
+
+    /// <summary>m9 §21.3: a command step (ActionId is then empty); any command step makes the plan a checklist.</summary>
+    internal CommandStepInput? Command { get; init; }
+
+    /// <summary>m9 §21.11 item 11: the earlier steps (1-based) this step uses; unticking one unticks this one.</summary>
+    public IReadOnlyList<int> Needs { get; init; } = [];
+}
 
 /// <summary>Display caps of the native dialog (contracts/m9-ai-powers.md §4): content over a cap makes the plan too_large.</summary>
 public static class FixCaps
@@ -89,12 +99,13 @@ public sealed partial class ActionService
         ActionResolution r;
         if (handler is null || Disabled(req.ActionId) is not (null or AdminUnavailable) || handler.Kind != "setting")
             r = StepIneligible("not_supported", "This change can't be a step of a fix.");
-        else if (req.TargetRef is { Evidence: null })
+        else if (req.TargetRef is { Evidence: null } || req.ItemRefs?.Any(i => i.Evidence is null) == true)
             r = StepIneligible(UnknownTarget, "Optimus can't match that target to evidence from this report or task.");
         else
             r = await ResolveAsync(handler, new ActionRequest(req.ActionId, null, req.Parameters?.DeepClone() as JsonObject, findingSubject)
             {
                 Evidence = req.TargetRef?.Evidence,
+                Items = req.ItemRefs?.Select(i => i.Evidence!).ToList(),
             }).ConfigureAwait(false);
         return Checked(new FixCandidate(at, req.ActionId, handler, r, PrivilegeOrDefault(handler, r), req.Parameters, req.Why, null, null));
     }
@@ -120,6 +131,9 @@ public sealed partial class ActionService
     internal async Task<JsonObject> CreateFixAsync(string? title, string? why, string? by, IReadOnlyList<FixStepRequest> steps, string? findingId, RequestedBy requestedBy,
         CardBinding? card = null)
     {
+        // m9 §21.3: a plan with a command step is a checklist (the AI's order, ticked steps, the window policy).
+        if (steps.Any(s => s.Command is not null))
+            return await CreateChecklistAsync(title, why, by, steps, findingId, requestedBy, card).ConfigureAwait(false);
         (string ReportId, JsonObject Report, JsonObject Finding)? found = findingId is null ? null
             : _store.Read(db => FindFinding(db, findingId)) ?? throw RpcError.NotFound("finding", findingId);
         var cleanTitle = PlainText(title);
@@ -194,6 +208,7 @@ public sealed partial class ActionService
             };
         step["contentHash"] = Json.Digest(ExecutionFields(step));
         step["why"] = c.Why;
+        if (r.ItemList is { } itemList) step["itemList"] = itemList.DeepClone(); // m9 §20.7 (display; the step hash covers its target)
         if (c.UndoOf is not null) step["undoOf"] = c.UndoOf.DeepClone();
         return step;
     }
@@ -456,6 +471,7 @@ public sealed partial class ActionService
         var steps = StepsOf(plan);
         var k = steps.Count;
         using var stop = new CancellationTokenSource();
+        JsonObject? notRun = null; // m9 §20.12: the administrator session that never ran, its code set once
         var pending = new List<Task>(); // handlers (or a broker session) still running after their deadline
         lock (_gate)
         {
@@ -477,7 +493,7 @@ public sealed partial class ActionService
                 // m9 §4: user steps run first, one by one in the host; the administrator steps then go to the broker together.
                 if (step.Text("privilege") == "admin")
                 {
-                    await RunAdminStepsAsync(operationId, plan, [.. steps.Skip(i)], k, stop.Token, pending.Add).ConfigureAwait(false);
+                    notRun = await RunAdminStepsAsync(operationId, plan, [.. steps.Skip(i)], k, stop.Token, pending.Add).ConfigureAwait(false);
                     break;
                 }
                 // Immediately before its write every step, the first included, must still match exactly (resolving the steps
@@ -536,7 +552,7 @@ public sealed partial class ActionService
                 _stopRequests.Remove(operationId);
                 _stopSignals.Remove(operationId);
             }
-            try { _store.Write(db => FinishFix(db, operationId)); }
+            try { _store.Write(db => FinishFix(db, operationId, notRun)); }
             catch (Exception ex) { AppLog.Current.Error($"fix: {operationId}: finish failed ({ex.GetType().Name})", ErrorSites.FixRunFailed); }
             // The plan's locks (released by the caller when this returns) stay held while a late write may still land, or a
             // broker process (also after a clean answer) has not exited yet (m9 §13 R2).
@@ -558,7 +574,7 @@ public sealed partial class ActionService
     /// drifted are sent; that one fails stale_plan), all marked dispatched, then ONE broker session in the plan's order.
     /// The broker's protected journal is the first record of each step; the host's rows follow from its answer.
     /// </summary>
-    private async Task RunAdminStepsAsync(string operationId, JsonObject plan, IReadOnlyList<JsonObject> steps, int k, CancellationToken stop, Action<Task> straggler)
+    private async Task<JsonObject?> RunAdminStepsAsync(string operationId, JsonObject plan, IReadOnlyList<JsonObject> steps, int k, CancellationToken stop, Action<Task> straggler)
     {
         var send = new List<(int N, IActionHandler Handler, ElevatedStep Step, JsonObject Manifest)>();
         int? stale = null;
@@ -579,9 +595,9 @@ public sealed partial class ActionService
         if (send.Count == 0)
         {
             if (stale is { } s) StaleStep(operationId, s, k);
-            return;
+            return null;
         }
-        if (stop.IsCancellationRequested || _stopping.IsCancellationRequested) return; // the rest stay pending → skipped
+        if (stop.IsCancellationRequested || _stopping.IsCancellationRequested) return null; // the rest stay pending → skipped
 
         // Dispatched, not unstarted: a restart reads the broker's journal before it classifies these rows (m9 §3.5).
         var at = Now();
@@ -601,6 +617,22 @@ public sealed partial class ActionService
             result = new ElevatedResult([], null, true);
         }
 
+        // m9 §20.12: the helper session never ran (refused or not started before anything was written: no receipt, every
+        // step failed or declined): its steps are not run, and the session's code is set once, on the operation and the plan.
+        if (result.ReceiptId is null && result.Steps.Count > 0 && result.Steps.All(o => o.Outcome.State is "failed" or "declined"))
+        {
+            var first = result.Steps[0].Outcome;
+            var code = first.Code ?? (first.State == "declined" ? "uac_cancelled" : "broker_not_started");
+            foreach (var s in send)
+                StepTransition(operationId, s.N, k, (row, _) =>
+                {
+                    row["state"] = "skipped";
+                    row["error"] = null;
+                    row["undo"] = new JsonObject { ["available"] = false, ["reason"] = "not_verified" };
+                });
+            return NotRunError(code, first.Message ?? first.ReceiptText, AdminFailCases.Of(code));
+        }
+
         var allVerified = true;
         foreach (var s in send)
         {
@@ -612,6 +644,7 @@ public sealed partial class ActionService
             allVerified &= verified;
         }
         if (allVerified && stale is { } drifted) StaleStep(operationId, drifted, k);
+        return null;
     }
 
     /// <summary>
@@ -653,6 +686,7 @@ public sealed partial class ActionService
         {
             row["undo"] = new JsonObject { ["available"] = false, ["reason"] = "not_verified" };
             row["error"] = new JsonObject { ["code"] = outcome.Code ?? state, ["message"] = outcome.Message ?? outcome.ReceiptText };
+            ErrorDetail(row["error"]!.AsObject(), outcome);
         }
         return state == "verified";
     }
@@ -661,7 +695,9 @@ public sealed partial class ActionService
     /// Ends a fix operation from its steps (m9 §4): pending → skipped; all verified → verified; any indeterminate →
     /// indeterminate; none verified → failed; otherwise partial. The plan's status follows; the final event has no step.
     /// </summary>
-    private void FinishFix(Db db, string operationId)
+    /// <param name="notRun">m9 §20.12: the administrator session that never ran ({code, message, adminCase?}): its steps are
+    /// skipped (not run) and this is the operation's error and the plan's record, once, not a note per step.</param>
+    private void FinishFix(Db db, string operationId, JsonObject? notRun = null)
     {
         var op = LoadOperation(db, operationId);
         var plan = LoadPlan(db, op.Text("planId"));
@@ -689,13 +725,19 @@ public sealed partial class ActionService
             ["message"] = $"Step {bad["n"]} {(bad.Text("state") == "failed" ? "failed" : "is unclear")}.",
             ["n"] = bad["n"]!.GetValue<int>(),
         };
+        if (bad is null && notRun is not null) op["error"] = notRun.DeepClone();
         op["undo"] = OperationUndo(rows, done);
-        Step(db, operationId, state, op["error"]?["code"]?.GetValue<string>());
+        // The log names the administrator session that never ran by its own code and case, even when another step's failure
+        // is the operation's error (step_failed).
+        Step(db, operationId, state, op["error"]?["code"]?.GetValue<string>(),
+            notRun is null ? null : $"session={notRun.Text("code")} adminCase={AdminFailCases.Of(notRun.Text("code")) ?? "none"}");
         SaveOperation(db, op);
         // Nothing written because UAC or the broker's own window was cancelled: the plan is declined, as in m4 (m9 §4).
-        var declined = done == 0 && bad?["error"]?["code"]?.GetValue<string>() is "uac_cancelled" or "broker_cancelled";
+        var cancelCode = notRun is not null ? notRun.Text("code") : bad?["error"]?["code"]?.GetValue<string>();
+        var declined = done == 0 && AdminFailCases.UserCancelled(cancelCode);
         if (plan.Text("status") is "running" or "approved") SavePlan(db, plan, declined ? "declined" : state,
-            declined ? new JsonObject { ["code"] = bad!["error"]!.Text("code"), ["message"] = "Approval was cancelled in Windows." } : null);
+            declined ? NotRunError(cancelCode!, "Approval was cancelled in Windows.", AdminFailCases.Of(cancelCode))
+            : notRun?.DeepClone() as JsonObject);
         StateEvent(db, op);
         // m9 §17.3: a verified, not reduced fix closes its card (by plan.cardId, else by finding); a reduced one leaves it open.
         if (state == "verified") CloseCard(db, plan, operationId, op["undo"]!["available"]!.GetValue<bool>());
@@ -890,6 +932,19 @@ public sealed partial class ActionService
             ActionResolution r;
             JsonObject? parameters = null;
             if (h is null) r = StepIneligible("not_supported", "This change cannot be undone.");
+            else if (h is IItemListHandler items)
+            {
+                // m9 §20.7: a step that moved items is put back item by item from its records; the handler checks each itself.
+                var putBack = items.PutBackRequest(step["target"]!.DeepClone().AsObject(), row["receipt"]?["observed"]?["records"] as JsonArray ?? [], null);
+                if (putBack is null) r = StepIneligible("not_supported", "This change cannot be undone.");
+                else
+                {
+                    putBack = putBack with { Undo = true };
+                    parameters = putBack.Parameters;
+                    r = await ResolveAsync(h, putBack).ConfigureAwait(false);
+                    if (r.Eligible) privilege = PrivilegeOf(h, r);
+                }
+            }
             else
             {
                 JsonObject? current = null;

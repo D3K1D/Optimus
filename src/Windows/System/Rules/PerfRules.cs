@@ -15,6 +15,8 @@ internal sealed class SustainedCpuRule : IRule
     public const double CoreThreshold = 0.9;
 
     public string Id => "perf.sustained_cpu";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Suggesting(["process.end", "startup.disable"]);
     public string Version => "1.0.0";
     public string Category => "performance";
     public IReadOnlyList<string> Inputs { get; } = ["win.perf.sample"];
@@ -79,6 +81,8 @@ internal sealed class MemoryPressureRule : IRule
     public const double CommitNearLimit = 90;
 
     public string Id => "perf.memory_pressure";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Suggesting(["process.end", "startup.disable"]);
     public string Version => "1.0.0";
     public string Category => "performance";
     public IReadOnlyList<string> Inputs { get; } = ["win.perf.sample"];
@@ -120,6 +124,8 @@ internal sealed class UptimeLongRule : IRule
     public const double Days = 14;
 
     public string Id => "perf.uptime_long";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Manual("a restart stays with the user in this round");
     public string Version => "1.0.0";
     public string Category => "performance";
     public IReadOnlyList<string> Inputs { get; } = ["win.system.os"];

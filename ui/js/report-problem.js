@@ -21,9 +21,9 @@
     scan: function (payload) { return !!payload && payload.status === 'failed'; },
     // scan.start refused: "a scan is running" (-32004) and busy / rate limited (-32013) are refusals, not errors.
     scanStart: function (err) { var c = err && err.code; return c !== -32004 && c !== -32013; },
-    // An operation that ended failed, not one the user stopped; scripts report their own exit, never an app error.
-    fix: function (op, planKind) {
-      if (!op || !FAILED_OP[op.state] || planKind === 'script') return false;
+    // An operation that ended failed, not one the user stopped.
+    fix: function (op) {
+      if (!op || !FAILED_OP[op.state]) return false;
       return !(op.error && STOP_CODES[op.error.code]);
     },
     // A benchmark run that ended failed or interrupted (cancelled and on battery are stops).
@@ -211,6 +211,8 @@
 
   /* ---------- state: useProblemReport ---------- */
   /** opts: { flash(word), version }. Returns { raise(cause, key, ai), ai (ref: the AI's name for the ai prompt),
+      open (true while the panel shows), openReport(operation?) (opens the same preview the menu opens, e.g. from a
+      message's Report a problem; operation is an optional kind such as 'fix', otherwise as from the menu),
       menu(), prompt(), panel() }: the three pieces ready to place. */
   function useProblemReport(backend, opts) {
     var s = React.useState({ prompt: null, panel: null, version: null }), st = s[0], setSt = s[1];
@@ -236,6 +238,7 @@
     return {
       raise: function (cause, key) { return c.raise(cause, key, cause === 'ai' ? ai.current : null); },
       ai: ai, open: !!st.panel,
+      openReport: function (operation) { return c.open(typeof operation === 'string' && operation ? operation : undefined); },
       menu: function () { return h(AppMenu, { version: (optsRef.current && optsRef.current.version) || st.version, onReport: function () { c.open(); } }); },
       prompt: function (className) {
         return st.prompt && h(ProblemPrompt, { key: st.prompt.key, className: className, cause: st.prompt.cause, ai: st.prompt.ai, onReport: c.report, onDismiss: c.dismiss });

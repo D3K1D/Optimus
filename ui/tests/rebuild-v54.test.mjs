@@ -1,5 +1,5 @@
 // node --test ui/tests/   — design Versions 54 and 55 (OneStepCards, ClaudeSetupMore, check-up partial chip): what a long
-// single change, the undo line, a failed step, Back, a guided task, a script that didn't start, the tile words and the
+// single change, the undo line, a failed step, Back, a guided task, the tile words and the
 // check-up chip show. Pure helpers (fix-plan.js, connection-state.js) and the components rendered with a tiny React stub.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -166,25 +166,22 @@ test('5: a guided task: the host’s manual.open plan or a manual_only change; C
   assert.ok(text(OT.ApprovalCard({ title: 'T', state: 'guided', guideText: 'Its own guide.', onOpenPlanSettings: noop, steps: [{ label: 'A' }] })).includes('You do this one in Windows Settings. Its own guide.'));
 });
 
-test('6: a script that didn’t start because the Windows prompt closed, or the helper refused it', () => {
-  const say = (cause) => text(OT.ScriptApproval({ title: 'Clean temp', state: 'notstarted', notStartedCause: cause, script: 'Write-Output 1', onClose: noop }));
-  assert.ok(say('declined').includes('You closed the Windows prompt, so it didn’t run.'));
-  assert.ok(say('helper').includes('Windows didn’t allow it to run as administrator.'));
-});
-
 test('7: tile status words: warnings get the alert mark and bold; Not installed and Connected stay plain', () => {
   const tile = (status) => OT.ProviderOption({ value: 'claude', title: 'Claude', glyph: 'C', status });
   const status = (t) => nodes(t).filter((n) => /ot-provider-status/.test(n.props.className || ''))[0];
-  for (const w of ['Couldn’t check', 'Update needed', 'Signed out', 'Blocked on this PC', 'Needs repair', 'Limit reached', 'No credit', 'Key rejected', 'Offline', 'Not working', 'Not available for this account']) {
+  for (const w of ['Couldn’t check', 'Update needed', 'Signed out', 'Blocked on this PC', 'Needs repair', 'Limit reached', 'No credit', 'Key rejected', 'Not working', 'Not available for this account',
+    'Can’t reach it', 'Busy right now', 'Not saved', 'Sign-in didn’t finish', 'Not signed in', 'Not available']) {   // v91 warn list
     const s = status(tile(w));
     assert.match(s.props.className, /is-warn/, w);
     assert.equal(text(s), w);
   }
-  for (const w of ['Not installed', 'Connected']) assert.doesNotMatch(status(tile(w)).props.className, /is-warn/, w);
+  for (const w of ['Not installed', 'Connected', 'Offline'])   // v95: Offline is retired from the warn list
+   assert.doesNotMatch(status(tile(w)).props.className, /is-warn/, w);
   assert.match(status(tile({ text: 'Anything', warn: true })).props.className, /is-warn/);
   // Every word the app's helper gives is one of the design's.
-  const designed = ['Not installed', 'Connected', 'Couldn’t check', 'Update needed', 'Signed out', 'Blocked on this PC', 'Needs repair', 'Limit reached', 'No credit', 'Key rejected', 'Offline', 'Not available for this account',
-    'Not working'];   // designer, after v87: an error Optimus doesn't recognise
+  const designed = ['Not installed', 'Connected', 'Couldn’t check', 'Update needed', 'Signed out', 'Blocked on this PC', 'Needs repair', 'Limit reached', 'No credit', 'Key rejected', 'Not available',
+    'Not working',   // designer, after v87
+    'Can’t reach it', 'Busy right now', 'Not saved', 'Sign-in didn’t finish', 'Not signed in'];   // v91: the pill's words   // designer, after v87: an error Optimus doesn't recognise
   const st = (kind, status, detail) => CS.connectionState({ kind, entry: { kind, status, detail } });
   const words = [];
   for (const d of ['auth', 'quota', 'not_eligible', 'network', 'unavailable', 'storage', 'cancelled', 'callback_timeout']) {
@@ -231,7 +228,7 @@ test('v55: the web permission line', () => {
   assert.ok(!src.includes('Sends the names and versions of your hardware, Windows and software'));
 });
 
-/* ---------- The fixture can show each new state (dev hooks: setLongScan, failSingle, setScriptRun declined|helper) ---------- */
+/* ---------- The fixture can show each new state (dev hooks: setLongScan, failSingle) ---------- */
 const { createFixtureAdapter } = require('../js/adapter-fixture.js');
 const fixture = JSON.parse(fs.readFileSync(new URL('../fixtures/m1-simulated-audit.json', import.meta.url), 'utf8'));
 const extras = JSON.parse(fs.readFileSync(new URL('../fixtures/m2-extras.json', import.meta.url), 'utf8'));
@@ -285,20 +282,4 @@ test('fixture: a failed single change (Check again, Open settings); a guided tas
   assert.equal((await be.call('manual.recheck', { findingId: manual.id })).status, 'awaiting_rescan');
   const r2 = await be.call('manual.recheck', { findingId: manual.id });
   assert.equal(FIX.planView(g, null, null, { recheck: r2.status }).state, 'verified');
-});
-
-test('fixture: a script not started because the Windows prompt closed, or the helper refused it', async () => {
-  const be = setup();
-  for (const [outcome, cause] of [['declined', 'declined'], ['helper', 'helper']]) {
-    await be.call('fixture.setScriptRun', { outcome });
-    const r = await be.call('fixture.proposeScript', { sample: 'plain' });
-    const end = until(be, (e) => e.type === 'operation.state' && e.payload.planId === r.planId && FIX.scriptEnded(e.payload.state));
-    const a = await be.call('shell.approvePlan', { planId: r.planId, options: { restorePoint: false, shareOutput: true }, ticked: true, readToEnd: true });
-    assert.equal(a.status, 'approved');
-    await end;
-    const op = await be.call('operation.get', { operationId: a.operationId });
-    const plan = await be.call('action.get', { planId: r.planId });
-    const v = FIX.scriptView(plan, op);
-    assert.deepEqual([v.state, v.notStartedCause], ['notstarted', cause], outcome);
-  }
 });

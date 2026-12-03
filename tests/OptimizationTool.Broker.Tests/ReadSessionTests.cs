@@ -1,5 +1,6 @@
 using System.Text.Json.Nodes;
 using OptimizationTool.Engine.Agent;
+using OptimizationTool.Engine.Commands;
 using OptimizationTool.Windows.Actions.Broker;
 using OptimizationTool.Windows.Actions.Broker.Reads;
 
@@ -57,10 +58,12 @@ public sealed class ReadSessionTests
         ["succeeded"] = true, ["foundBy"] = "real_time", ["affectedItems"] = 2,
     };
 
-    internal static JsonObject Disk(int n = 0) => new()
-    {
-        ["disk"] = n, ["model"] = "Fast NVMe 1TB", ["counters"] = true, ["temperatureC"] = 41, ["wearPercent"] = 3, ["readErrors"] = 0, ["writeErrors"] = 0, ["powerOnHours"] = 1200,
-    };
+    /// <summary>A command item's one result item (m9 §21.11 item 6): a done run with raw output.</summary>
+    internal static JsonObject CommandItem(string output = "DeviceId Temperature\n0        41") =>
+        AdminReads.ResultItem(new CommandRunResult(CommandRunState.Done, 0, output, false, null), output, false);
+
+    /// <summary>The disk-health entry of the admin list (m9 §21.11 item 6): a command item with its fixed text.</summary>
+    internal static readonly string DisksCommand = AdminReads.Entry(AdminChecks.StorageHealth)!.Command;
 
     private sealed class Setup
     {
@@ -68,15 +71,24 @@ public sealed class ReadSessionTests
         public readonly ReadWindow Window = new();
         public readonly ReadJournal Journal = new();
         public FakeAdapter Defender = new(AdminChecks.DefenderHistory, (_, _) => AdminReadOutput.Ok([Threat(), Threat("Virus:DOS/Test", "severe")], 2, true));
-        public FakeAdapter Storage = new(AdminChecks.StorageHealth, (_, _) => AdminReadOutput.Ok([Disk()], 1, true));
-        public FakeAdapter Encryption = new(AdminChecks.Encryption, (_, _) => AdminReadOutput.Unsupported("bitlocker_unavailable"));
+        /// <summary>The helper's command worker (m9 §21.11 item 6), faked.</summary>
+        public readonly FakeCommandWorkers Commands = new();
         public TimeSpan CheckTimeout = TimeSpan.FromSeconds(10);
+        public TimeSpan? CommandWatchdog;
         public bool Reads = true;
+        /// <summary>§21 review C4: the worker's trusted work root, held while it runs (null: nothing to hold).</summary>
+        public Func<IDisposable>? HoldWorkRoot;
+
+        public BrokerReadOptions Options(TimeSpan? writeTimeout = null) => new([Defender], Window, Journal)
+        {
+            CheckTimeout = CheckTimeout, Commands = Commands, CommandWatchdog = CommandWatchdog, WriteTimeout = writeTimeout ?? BrokerReadSession.DefaultWriteTimeout,
+            HoldWorkRoot = HoldWorkRoot,
+        };
 
         public BrokerSession Session(string? nonce = null) =>
             new(new BrokerSessionOptions(nonce ?? Kit.Nonce(), Kit.HostImage, Kit.Self, Rig.Handlers, Rig.Journal, Rig.Ledger, Rig.Confirm)
             {
-                Reads = Reads ? new BrokerReadOptions([Defender, Storage, Encryption], Window, Journal) { CheckTimeout = CheckTimeout } : null,
+                Reads = Reads ? Options() : null,
             });
 
         public async Task<(BrokerResult Result, List<BrokerReadFrames.Frame> Frames)> Run(JsonObject request, Func<Duplex, Task>? during = null, PeerInfo? server = null)
@@ -88,7 +100,7 @@ public sealed class ReadSessionTests
             return (result, await Frames(pipe));
         }
 
-        public int Reads_ => Defender.Calls.Count + Storage.Calls.Count + Encryption.Calls.Count;
+        public int Reads_ => Defender.Calls.Count + Commands.Runs.Count;
     }
 
     internal static async Task<List<BrokerReadFrames.Frame>> Frames(Duplex pipe, string? nonce = null)
@@ -100,12 +112,22 @@ public sealed class ReadSessionTests
         return list;
     }
 
+    /// <summary>
+    /// A read request: by default Defender history (30 days) and the disk-health entry. An entry id becomes its command item
+    /// (fixed text, version AdminReads.Version); <see cref="Command"/> makes the AI's own command item.
+    /// </summary>
     internal static JsonObject Request(string? nonce = null, params (string Id, int? Window)[] checks)
     {
         if (checks.Length == 0) checks = [(AdminChecks.DefenderHistory, 30), (AdminChecks.StorageHealth, null)];
-        return new BrokerReadRequest(nonce ?? Kit.Nonce(), "req-0001",
-            [.. checks.Select((c, i) => new BrokerReadCheck(i + 1, c.Id, AdminChecks.Find(c.Id)?.Version ?? "1", c.Window))]).ToJson();
+        return Items(nonce, [.. checks.Select((c, i) => AdminReads.Entry(c.Id) is { } e
+            ? new BrokerReadCheck(i + 1, c.Id, AdminReads.Version, c.Window, e.Command, null)
+            : new BrokerReadCheck(i + 1, c.Id, AdminChecks.Find(c.Id)?.Version ?? "1", c.Window))]);
     }
+
+    internal static JsonObject Items(string? nonce, params BrokerReadCheck[] checks) => new BrokerReadRequest(nonce ?? Kit.Nonce(), "req-0001", checks).ToJson();
+
+    /// <summary>The AI's own command as item <paramref name="n"/>.</summary>
+    internal static BrokerReadCheck Command(int n, string text, string why = "Recent sign-in failures") => new(n, AdminReads.CommandId, AdminReads.Version, null, text, why);
 
     private static string Kinds(List<BrokerReadFrames.Frame> f) =>
         string.Join(" ", f.Select(x => x.Kind switch { "result" => $"r{x.N}:{x.State}{(x.Code is { } c ? "/" + c : "")}", "end" => $"end:{x.State}{(x.Code is { } c ? "/" + c : "")}", _ => x.Kind }));
@@ -127,13 +149,16 @@ public sealed class ReadSessionTests
         Assert.False(result.Wrote);
         Assert.Equal(2, frames[1].Items.Count);
         Assert.Equal(new BrokerReadCoverage(true, 2, 2), frames[1].Coverage);
-        Assert.True(AdminChecks.Conforms(AdminChecks.Find(AdminChecks.StorageHealth)!, frames[2].Items[0]));
+        // The disk-health entry is a command item: one result item with the run's raw output (the host filters it).
+        Assert.True(AdminReads.ConformsResult(Assert.Single(frames[2].Items)));
+        Assert.Equal(("done", "DeviceId Temperature\n0        41"), (frames[2].Items[0]["run"]!.GetValue<string>(), frames[2].Items[0]["output"]!.GetValue<string>()));
+        Assert.Equal(new BrokerReadCoverage(true, 1, 1), frames[2].Coverage);
         // The window from the helper's own catalog only; the adapter got the window it was asked for.
         var view = Assert.Single(s.Window.Shown);
-        Assert.Equal(["Defender detection history", "Disk health"], view.Checks.Select(c => c.Label));
+        Assert.Equal(["Defender detection history"], view.Checks.Select(c => c.Label));
+        Assert.Equal([DisksCommand], view.Commands);
         Assert.Equal(30, Assert.Single(s.Defender.Calls).WindowDays);
-        Assert.Null(Assert.Single(s.Storage.Calls).WindowDays);
-        Assert.Empty(s.Encryption.Calls); // only what is on the window is read
+        Assert.Single(s.Commands.Runs); // only what is on the window is read
         // One journal line before reading and its outcome after.
         Assert.Equal("req-0001", Assert.Single(s.Journal.Begins).RequestId);
         var end = Assert.Single(s.Journal.Ends);
@@ -143,13 +168,15 @@ public sealed class ReadSessionTests
     }
 
     [Fact]
-    public async Task A_null_window_takes_the_default_and_unsupported_is_its_own_state()
+    public async Task A_null_window_takes_the_default_and_a_command_that_fails_is_an_ok_result_with_its_run()
     {
         var s = new Setup();
+        s.Commands.Setup = w => w.Run = (_, _) => Task.FromResult(new CommandRunResult(CommandRunState.Failed, null, "Get-BitLockerVolume : Access denied", false, "command_error"));
         var (_, frames) = await s.Run(Request(null, (AdminChecks.DefenderHistory, null), (AdminChecks.Encryption, null)));
-        Assert.Equal("started r1:ok r2:unsupported/bitlocker_unavailable end:complete", Kinds(frames));
+        Assert.Equal("started r1:ok r2:ok end:complete", Kinds(frames));
         Assert.Equal(30, s.Defender.Calls[0].WindowDays);
-        Assert.Equal(new BrokerReadCoverage(false, 0, 0), frames[2].Coverage);
+        var item = Assert.Single(frames[2].Items);
+        Assert.Equal(("failed", "command_error"), (item["run"]!.GetValue<string>(), item["code"]!.GetValue<string>()));
     }
 
     [Fact]
@@ -190,6 +217,16 @@ public sealed class ReadSessionTests
         { "version_mismatch", "r1:failed/version_mismatch end:refused/version_mismatch" },
         { "duplicate", "r1:failed/bad_request r2:failed/bad_request end:refused/bad_request" },
         { "wrong_nonce", "r1:failed/bad_nonce end:refused/bad_nonce" },
+        // m9 §21.11 item 6: command items
+        { "entry_changed", "r1:failed/command_changed end:refused/command_changed" },
+        { "entry_with_why", "r1:failed/bad_request end:refused/bad_request" },
+        { "command_without_why", "r1:failed/bad_request end:refused/bad_request" },
+        { "command_version", "r1:failed/version_mismatch end:refused/version_mismatch" },
+        { "command_not_read_only", "r1:failed/command_not_allowed end:refused/command_not_allowed" },
+        { "command_unparsable", "r1:failed/command_not_allowed end:refused/command_not_allowed" },
+        { "command_forbidden_character", "r1:failed/command_not_allowed end:refused/command_not_allowed" },
+        { "check_with_command", "r1:failed/bad_request end:refused/bad_request" },
+        { "duplicate_command", "r1:failed/bad_request r2:failed/bad_request end:refused/bad_request" },
     };
 
     [Theory]
@@ -201,7 +238,7 @@ public sealed class ReadSessionTests
         var check = (JsonObject)req["checks"]![0]!;
         switch (kind)
         {
-            case "version": req["version"] = 2; break;
+            case "version": req["version"] = 1; break; // version 2 added command items; 1 is refused
             case "extra_key": req["query"] = "SELECT * FROM Win32_Process"; break;
             case "n_order": check["n"] = 2; break;
             case "no_window_key": check.Remove("window"); break;
@@ -214,12 +251,140 @@ public sealed class ReadSessionTests
             case "version_mismatch": check["handlerVersion"] = "2"; break;
             case "duplicate": req = Request(null, (AdminChecks.StorageHealth, null), (AdminChecks.StorageHealth, null)); break;
             case "wrong_nonce": req["nonce"] = Kit.Nonce('b'); break;
+            case "entry_changed": req = Items(null, new BrokerReadCheck(1, AdminChecks.StorageHealth, AdminReads.Version, null, "Get-PhysicalDisk", null)); break;
+            case "entry_with_why": req = Items(null, new BrokerReadCheck(1, AdminChecks.StorageHealth, AdminReads.Version, null, DisksCommand, "Look")); break;
+            case "command_without_why": req = Items(null, new BrokerReadCheck(1, AdminReads.CommandId, AdminReads.Version, null, CommandFixtures.SecurityLog, null)); break;
+            case "command_version": req = Items(null, Command(1, CommandFixtures.SecurityLog) with { HandlerVersion = "0" }); break;
+            case "command_not_read_only": req = Items(null, Command(1, CommandFixtures.Change)); break;
+            case "command_unparsable": req = Items(null, Command(1, "Get-Thing -Never -Captured")); break;
+            case "command_forbidden_character": req = Items(null, Command(1, "Get-Process‮")); break;
+            case "check_with_command": req = Items(null, new BrokerReadCheck(1, AdminChecks.DefenderHistory, "1", 30, CommandFixtures.SecurityLog, null)); break;
+            case "duplicate_command": req = Items(null, Command(1, CommandFixtures.SecurityLog), Command(2, CommandFixtures.SecurityLog)); break;
         }
         var (_, frames) = await s.Run(req);
         Assert.Equal(expected, Kinds(frames));
         Sequenced(frames);
         Assert.Equal(0, s.Reads_);
         Assert.Empty(s.Window.Shown);
+        Assert.All(s.Commands.Started, w => Assert.True(w.Disposed)); // a worker started for the classify is closed
+    }
+
+    // ---------------------------------------------------------------- m9 §21.11 item 6: command items in the helper
+
+    [Fact]
+    public async Task Commands_are_classified_again_by_the_helper_and_exactly_what_its_window_lists_runs()
+    {
+        var s = new Setup();
+        var (result, frames) = await s.Run(Items(null, new BrokerReadCheck(1, AdminChecks.DefenderHistory, "1", 7), Command(2, CommandFixtures.SecurityLog),
+            new BrokerReadCheck(3, AdminChecks.Encryption, AdminReads.Version, null, AdminReads.Entry(AdminChecks.Encryption)!.Command, null)));
+        Assert.Equal("started r1:ok r2:ok r3:ok end:complete", Kinds(frames));
+        Assert.Equal("complete", result.Code);
+        // The helper's own parse of each command (its elevated worker), then its own classifier.
+        var worker = Assert.Single(s.Commands.Started);
+        Assert.Equal([CommandFixtures.SecurityLog, "Get-BitLockerVolume"], worker.Parsed);
+        // The window lists every exact command with its reason (the AI's why; an entry's compiled line), in order.
+        var view = Assert.Single(s.Window.Shown);
+        Assert.Equal([CommandFixtures.SecurityLog, "Get-BitLockerVolume"], view.Commands);
+        Assert.Equal(["Recent sign-in failures", "Whether BitLocker protects each drive."], view.Items.Where(i => i.Command is not null).Select(i => i.Line));
+        // What ran is exactly the spec the classifier made of each listed command (BitLocker with its forced projection).
+        var expected = view.Commands.Select(c => System.Text.Json.JsonSerializer.Serialize(CommandFixtures.Classify(c).Spec)).ToList();
+        Assert.Equal(expected, worker.Runs.Select(r => System.Text.Json.JsonSerializer.Serialize(r)));
+        Assert.Contains("Select-Object", expected[1], StringComparison.Ordinal);
+        Assert.True(worker.Disposed);
+        // The journal names every command shown and run.
+        Assert.Equal([null, CommandFixtures.SecurityLog, "Get-BitLockerVolume"], Assert.Single(s.Journal.Begins).Checks.Select(c => c.Command));
+    }
+
+    [Fact]
+    public async Task A_command_that_reads_without_administrator_rights_still_classifies_read_only_and_runs()
+    {
+        // The helper refuses anything that is not read-only; the host only sends reads that need administrator rights.
+        var s = new Setup();
+        var (_, frames) = await s.Run(Items(null, Command(1, CommandFixtures.UserRead, "Adapters")));
+        Assert.Equal("started r1:ok end:complete", Kinds(frames));
+        Assert.Single(s.Commands.Runs);
+    }
+
+    [Fact]
+    public async Task The_workers_trusted_folder_is_held_from_before_it_starts_until_it_is_gone_and_one_that_cant_be_held_reads_nothing()
+    {
+        // §21 review C4: the elevated read worker works in the helper's trusted chain (not the user's temp folder).
+        var s = new Setup();
+        var held = 0;
+        var heldAtStart = -1;
+        s.Commands.Setup = _ => heldAtStart = Volatile.Read(ref held);
+        s.HoldWorkRoot = () => { Interlocked.Increment(ref held); return new Releaser(() => Interlocked.Decrement(ref held)); };
+        var (_, frames) = await s.Run(Request());
+        Assert.Equal("started r1:ok r2:ok end:complete", Kinds(frames));
+        Assert.Equal(1, heldAtStart);
+        Assert.Equal(0, held);
+        Assert.True(Assert.Single(s.Commands.Started).Disposed);
+
+        // A named check alone starts no worker and holds nothing.
+        var named = new Setup();
+        var asked = 0;
+        named.HoldWorkRoot = () => { asked++; return new Releaser(() => { }); };
+        await named.Run(Request(null, (AdminChecks.DefenderHistory, 30)));
+        Assert.Equal(0, asked);
+
+        foreach (var broken in new Func<IDisposable>[] { () => null!, () => throw new IOException("reparse point") })
+        {
+            var b = new Setup { HoldWorkRoot = broken };
+            var (result, bf) = await b.Run(Request());
+            Assert.Equal("r1:failed/commands_unavailable r2:failed/commands_unavailable end:refused/commands_unavailable", Kinds(bf));
+            Assert.Equal("commands_unavailable", result.Code);
+            Assert.Empty(b.Commands.Started);
+            Assert.Equal(0, b.Reads_);
+        }
+    }
+
+    private sealed class Releaser(Action release) : IDisposable
+    {
+        private int _done;
+        public void Dispose() { if (Interlocked.Exchange(ref _done, 1) == 0) release(); }
+    }
+
+    [Fact]
+    public async Task Without_a_worker_command_items_are_refused_and_nothing_is_read()
+    {
+        var s = new Setup();
+        s.Commands.Available = false;
+        var (result, frames) = await s.Run(Request());
+        Assert.Equal("r1:failed/commands_unavailable r2:failed/commands_unavailable end:refused/commands_unavailable", Kinds(frames));
+        Assert.Equal("commands_unavailable", result.Code);
+        Assert.Equal(0, s.Reads_);
+        Assert.Empty(s.Window.Shown);
+    }
+
+    [Fact]
+    public async Task A_stuck_command_is_failed_by_its_watchdog_and_the_rest_are_skipped()
+    {
+        var s = new Setup { CommandWatchdog = TimeSpan.FromMilliseconds(300) };
+        var never = new TaskCompletionSource<CommandRunResult>();
+        s.Commands.Setup = w => w.Run = (_, _) => never.Task;
+        var (result, frames) = await s.Run(Items(null, Command(1, CommandFixtures.SecurityLog), new BrokerReadCheck(2, AdminChecks.DefenderHistory, "1", 30)));
+        Assert.Equal("started r1:failed/timeout r2:skipped/timeout end:timeout/timeout", Kinds(frames));
+        Assert.Equal("timeout", result.Code); // Program exits at once: the worker's job ends with the helper
+        Assert.Empty(s.Defender.Calls);
+        Assert.False(Assert.Single(s.Commands.Started).Disposed); // left to the process's exit
+    }
+
+    [Fact]
+    public void A_command_output_over_64_KB_is_cut_and_marked_truncated()
+    {
+        var big = string.Concat(Enumerable.Range(0, 4000).Select(i => $"line {i} é\"\\ {new string('x', 20)}\n"));
+        var (state, code, coverage, items) = BrokerReadSession.PackCommand(new CommandRunResult(CommandRunState.Done, 0, big, false, null), Kit.Nonce(), "req-0001", 3, 1);
+        Assert.Equal(("ok", (string?)null), (state, code));
+        Assert.Equal(new BrokerReadCoverage(false, 1, 1), coverage);
+        var item = Assert.Single(items);
+        Assert.True(item["truncated"]!.GetValue<bool>());
+        Assert.StartsWith(item["output"]!.GetValue<string>(), big, StringComparison.Ordinal);
+        var frame = BrokerReadFrames.Result(Kit.Nonce(), "req-0001", 3, 1, state, code, coverage, items);
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(frame.ToJsonString()) <= AdminChecks.MaxResultBytes);
+        Assert.True(AdminReads.ConformsResult(item));
+        // A small one is whole.
+        var small = BrokerReadSession.PackCommand(new CommandRunResult(CommandRunState.Done, 0, "ok", false, null), Kit.Nonce(), "req-0001", 3, 1);
+        Assert.Equal((new BrokerReadCoverage(true, 1, 1), "ok", false), (small.Coverage, small.Items[0]["output"]!.GetValue<string>(), small.Items[0]["truncated"]!.GetValue<bool>()));
     }
 
     [Fact]
@@ -243,7 +408,7 @@ public sealed class ReadSessionTests
         var (result, frames) = await s.Run(Request());
         Assert.Equal("started r1:failed/timeout r2:skipped/timeout end:timeout/timeout", Kinds(frames));
         Assert.Equal("timeout", result.Code); // Program exits at once on this code
-        Assert.Empty(s.Storage.Calls); // no further check starts
+        Assert.Empty(s.Commands.Runs); // no further check starts
         Assert.Equal("timeout", Assert.Single(s.Journal.Ends).State);
         never.Set();
     }
@@ -263,7 +428,7 @@ public sealed class ReadSessionTests
         });
         Assert.Equal("started r1:ok r2:cancelled/stopped end:stopped", Kinds(frames));
         Assert.Equal("stopped", result.Code);
-        Assert.Empty(s.Storage.Calls);
+        Assert.Empty(s.Commands.Runs);
     }
 
     [Fact]
@@ -280,7 +445,7 @@ public sealed class ReadSessionTests
         Assert.Equal(0, s.Reads_);
     }
 
-    public static TheoryData<string> ForeignFrames() => ["request", "script", "read", "stop_other_nonce", "garbage"];
+    public static TheoryData<string> ForeignFrames() => ["request", "read", "stop_other_nonce", "garbage"];
 
     [Theory]
     [MemberData(nameof(ForeignFrames))]
@@ -295,7 +460,6 @@ public sealed class ReadSessionTests
             switch (kind)
             {
                 case "request": await pipe.Push(Kit.Request().ToJson()); break;
-                case "script": await pipe.Push(ScriptSessionTests.Request()); break;
                 case "read": await pipe.Push(Request()); break;
                 case "stop_other_nonce": await pipe.Push(BrokerStop.ToJson(Kit.Nonce('b'))); break;
                 default: pipe.PushRaw([5, 0, 0, 0, (byte)'n', (byte)'o', (byte)'p', (byte)'e', (byte)'!']); break;
@@ -307,7 +471,7 @@ public sealed class ReadSessionTests
         Assert.Equal("bad_frame", result.Code);
         Assert.False(result.Wrote);
         Assert.Equal(0, s.Rig.Fw.Writes); // the write request in it was never run
-        Assert.Empty(s.Storage.Calls);
+        Assert.Empty(s.Commands.Runs);
     }
 
     [Fact]
@@ -417,9 +581,31 @@ public sealed class ReadSessionTests
     {
         var helper = BrokerReads.Create(new NoWmi()).ToDictionary(a => a.Id, a => a.Version);
         Assert.Equal(AdminChecks.Versions.OrderBy(k => k.Key), helper.OrderBy(k => k.Key));
-        Assert.Equal([AdminChecks.DefenderHistory, AdminChecks.Encryption, AdminChecks.StorageHealth], AdminChecks.All.Select(d => d.Id));
+        Assert.Equal([AdminChecks.DefenderHistory], AdminChecks.All.Select(d => d.Id));
         Assert.DoesNotContain(AdminChecks.All, d => d.Id == "security.tpm"); // dropped this round (§17.6)
         Assert.All(AdminChecks.All, d => Assert.InRange(d.MaxItems, 1, AdminChecks.MaxItems));
+    }
+
+    [Fact]
+    public void The_two_other_checks_of_17_2_are_entries_of_the_admin_list_that_classify_read_only_needing_admin()
+    {
+        // m9 §21.11 item 6: readonly-commands.md §6 gives Get-StorageReliabilityCounter and Get-BitLockerVolume as admin reads.
+        Assert.Equal([AdminChecks.StorageHealth, AdminChecks.Encryption], AdminReads.Entries.Select(e => e.Id));
+        Assert.Equal(("Disk health", "Your drives’ own health reports and warnings."), (AdminReads.Entries[0].Label, AdminReads.Entries[0].Reads));
+        Assert.Equal(("Drive encryption status", "Whether BitLocker protects each drive."), (AdminReads.Entries[1].Label, AdminReads.Entries[1].Reads));
+        foreach (var e in AdminReads.Entries)
+        {
+            var c = CommandFixtures.Classify(e.Command);
+            Assert.Equal((CommandVerdict.ReadOnly, true), (c.Verdict, c.NeedsAdmin));
+            Assert.Null(AdminChecks.Find(e.Id)); // no compiled adapter left
+            Assert.Equal(e.Label, AdminChecks.HostLabel(e.Id, null));
+        }
+        // No serial numbers and never a key protector (the recovery password): the projections keep only the listed columns.
+        var disks = System.Text.Json.JsonSerializer.Serialize(CommandFixtures.Classify(AdminReads.Entries[0].Command).Spec);
+        Assert.DoesNotContain("Serial", disks, StringComparison.OrdinalIgnoreCase);
+        var bitlocker = System.Text.Json.JsonSerializer.Serialize(CommandFixtures.Classify(AdminReads.Entries[1].Command).Spec);
+        Assert.DoesNotContain("KeyProtector", bitlocker, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Select-Object", bitlocker, StringComparison.Ordinal);
     }
 
     private sealed class NoWmi : IReadWmi
@@ -434,13 +620,9 @@ public sealed class ReadSessionTests
         string Spec(string id) => string.Join(",", AdminChecks.Find(id)!.Fields.Select(f => f.Name + ":" + f.Type + (f.Nullable ? "?" : "")));
         Assert.Equal("threatName:Text?,category:Text,severity:Text,detectedAt:Minute?,action:Text,succeeded:Boolean?,foundBy:Text,affectedItems:Integer",
             Spec(AdminChecks.DefenderHistory));
-        Assert.Equal("drive:Text,protection:Text,conversion:Text,percent:Integer?,method:Text,protectorTypes:TextList", Spec(AdminChecks.Encryption));
-        Assert.Equal("disk:Integer,model:Text?,counters:Boolean,temperatureC:Integer?,wearPercent:Integer?,readErrors:Integer?,writeErrors:Integer?,powerOnHours:Integer?",
-            Spec(AdminChecks.StorageHealth));
         Assert.Equal(new AdminCheckWindow(1, 90, 30), AdminChecks.Find(AdminChecks.DefenderHistory)!.Window);
         Assert.Equal(120, AdminChecks.Find(AdminChecks.DefenderHistory)!.Fields[0].MaxLength);
-        Assert.Null(AdminChecks.Find(AdminChecks.Encryption)!.Window);
-        Assert.Equal((50, 26, 16), (AdminChecks.Find(AdminChecks.DefenderHistory)!.MaxItems, AdminChecks.Find(AdminChecks.Encryption)!.MaxItems, AdminChecks.Find(AdminChecks.StorageHealth)!.MaxItems));
+        Assert.Equal(50, AdminChecks.Find(AdminChecks.DefenderHistory)!.MaxItems);
     }
 
     [Fact]
@@ -462,11 +644,6 @@ public sealed class ReadSessionTests
         var time = Threat();
         time["detectedAt"] = "2026-11-18T10:05:33Z"; // seconds: not to the minute
         Assert.Null(AdminChecks.Shape(def, time));
-        var enc = AdminChecks.Find(AdminChecks.Encryption)!;
-        var vol = new JsonObject { ["drive"] = "C:", ["protection"] = "on", ["conversion"] = "fully_encrypted", ["percent"] = 100, ["method"] = "xts_aes_128", ["protectorTypes"] = new JsonArray("tpm", "recovery_password") };
-        Assert.True(AdminChecks.Conforms(enc, vol));
-        vol["protectorTypes"] = new JsonArray("tpm", "{ABCD-1234}");
-        Assert.Null(AdminChecks.Shape(enc, vol)); // never an id
     }
 
     [Fact]
@@ -475,7 +652,7 @@ public sealed class ReadSessionTests
         Assert.Equal("Optimus · Administrator checks", BrokerReadView.TitleBar);
         Assert.Equal("Cancel", BrokerReadView.CancelText);
         Assert.Equal("Read", BrokerReadView.ReadText);
-        var one = BrokerReadView.Build([AdminChecks.Find(AdminChecks.DefenderHistory)!]).Lines();
+        var one = BrokerReadView.Build([AdminChecks.Find(AdminChecks.DefenderHistory)!]);
         Assert.Equal(
         [
             (BrokerLineKind.Heading, "Read this as administrator?"),
@@ -483,61 +660,67 @@ public sealed class ReadSessionTests
             (BrokerLineKind.StepName, "Defender detection history"),
             (BrokerLineKind.Row, "Threats Microsoft Defender found in the last 30 days and what it did about them."),
             (BrokerLineKind.Notice, "Nothing on your PC is changed. The results go to Optimus and may be shown to the AI you use."),
-        ], one.Select(l => (l.Kind, l.Text)));
-        var three = BrokerReadView.Build(AdminChecks.All).Lines();
-        Assert.Equal("Read these as administrator?", three[0].Text);
+        ], one.Lines().Select(l => (l.Kind, l.Text)));
+        Assert.Equal("Read", one.AcceptText);
+        Assert.True(BrokerConfirmWindow.Cancels(Keys.Enter) && BrokerConfirmWindow.Cancels(Keys.Escape));
+    }
+
+    [Fact]
+    public void The_read_window_with_commands_lists_each_exact_command_with_its_reason_and_says_Run()
+    {
+        // Design README "Windows dialogs", "Administrator checks", item 0 ("With commands").
+        var two = new BrokerReadView([new(null, "Recent sign-in failures", CommandFixtures.SecurityLog), new("Disk health", "Your drives’ own health reports and warnings.", DisksCommand)]);
         Assert.Equal(
         [
-            "Defender detection history", "Threats Microsoft Defender found in the last 30 days and what it did about them.",
-            "Drive encryption status", "Whether BitLocker protects each drive.",
-            "Disk health", "Your drives’ own health reports and warnings.",
-        ], three.Skip(2).Take(6).Select(l => l.Text));
-        Assert.All(three, l => Assert.DoesNotContain("Claude", l.Text, StringComparison.Ordinal));
-        Assert.True(BrokerConfirmWindow.Cancels(Keys.Enter) && BrokerConfirmWindow.Cancels(Keys.Escape));
+            (BrokerLineKind.Heading, "Run these read-only commands as administrator?"),
+            (BrokerLineKind.Explanation, "You allowed this in Optimus. Windows asked for permission because these need administrator rights."),
+            (BrokerLineKind.Command, CommandFixtures.SecurityLog),
+            (BrokerLineKind.Reason, "Recent sign-in failures"),
+            (BrokerLineKind.Command, DisksCommand),
+            (BrokerLineKind.Reason, "Your drives’ own health reports and warnings."),
+            (BrokerLineKind.Notice, "They only read. Nothing on your PC is changed. The results go to Optimus and may be shown to the AI you use."),
+        ], two.Lines().Select(l => (l.Kind, l.Text)));
+        Assert.Equal("Run", two.AcceptText);
+        Assert.Equal("Run this read-only command as administrator?", new BrokerReadView([new(null, "Why", "Get-BitLockerVolume")]).Lines()[0].Text);
+        // Named checks and commands together (design v108: "Read and run these as administrator?").
+        var mixed = new BrokerReadView([new("Defender detection history", "Threats …", null), new(null, "Why", "Get-BitLockerVolume")]).Lines();
+        Assert.Equal((BrokerReadView.MixedHeading, BrokerReadView.CommandsClosing), (mixed[0].Text, mixed[^1].Text));
+        Assert.All(two.Lines(), l => Assert.DoesNotContain("Claude", l.Text, StringComparison.Ordinal));
     }
 
     // ---------------------------------------------------------------- review item 1: private values in listed free-text fields
 
-    /// <summary>Private values for both free-text fields; the bool says whether the model field is tested too (a serial run
-    /// is checked for names only: real disk models are serial-shaped by nature, NeverStore.RejectsModel).</summary>
-    public static TheoryData<string, bool> PrivateValues() => new()
-    {
-        { @"C:\Users\someone\evil.exe", true }, { "C:/Users/someone/evil.exe", true }, { "someone@example.com", true }, { "192.168.1.20", true },
-        { "fe80::1c2b:3d4e", true }, { "2001:db8:0:0:0:0:2:1", true }, { "00-11-22-33-44-55", true }, { "0011.2233.4455", true },
-        { "VK7JG-NPHTM-C97JM-9MPGT-3V66T", true }, { "S-1-5-21-1000-2000-3000-1001", true }, { "https://evil.example/x", true },
-        { "token=abcdef123456", true }, { "%USERPROFILE%", true }, { "Ünïcode", true }, { "a@b", true }, { "name; drop", true },
-        { "Disk of " + Environment.UserName, true }, { "WD-WCC4E1234567", false },
+    /// <summary>Private values for the free-text threat name (disk models went with the disk-health adapter, m9 §21.11 item 6).</summary>
+    public static TheoryData<string> PrivateValues() =>
+    [
+        @"C:\Users\someone\evil.exe", "C:/Users/someone/evil.exe", "someone@example.com", "192.168.1.20",
+        "fe80::1c2b:3d4e", "2001:db8:0:0:0:0:2:1", "00-11-22-33-44-55", "0011.2233.4455",
+        "VK7JG-NPHTM-C97JM-9MPGT-3V66T", "S-1-5-21-1000-2000-3000-1001", "https://evil.example/x",
+        "token=abcdef123456", "%USERPROFILE%", "Ünïcode", "a@b", "name; drop",
+        "Disk of " + Environment.UserName, "WD-WCC4E1234567",
         // Paths and names that a character allowlist alone would let through as a threat name (re-check A).
-        { "//fileserver/share/report.csv", true }, { "C:/x/y", true }, { "a/b/c", true }, { "host:8080/path", true },
-        { "Trojan:Win32/Some Name", false }, { "Trojan:Win32//x", true }, { "Trojan:Win32/x@example", true },
-        { "Trojan:Win32/Test:Extra", true }, { "Trojan:Win32/Test/More", true },
-    };
+        "//fileserver/share/report.csv", "C:/x/y", "a/b/c", "host:8080/path",
+        "Trojan:Win32/Some Name", "Trojan:Win32//x", "Trojan:Win32/x@example",
+        "Trojan:Win32/Test:Extra", "Trojan:Win32/Test/More",
+    ];
 
     [Theory]
     [MemberData(nameof(PrivateValues))]
-    public async Task A_private_value_in_a_listed_free_text_field_never_leaves_the_helper(string value, bool model)
+    public async Task A_private_value_in_a_listed_free_text_field_never_leaves_the_helper(string value)
     {
         var s = new Setup();
-        var disk = Disk();
-        disk["model"] = model ? value : "Fast NVMe 1TB";
         var threat = Threat();
         threat["threatName"] = value;
-        s.Storage = new FakeAdapter(AdminChecks.StorageHealth, (_, _) => AdminReadOutput.Ok([disk, Disk(1)], 2, true));
         s.Defender = new FakeAdapter(AdminChecks.DefenderHistory, (_, _) => AdminReadOutput.Ok([threat, Threat()], 2, true));
-        var (_, frames) = await s.Run(Request());
+        var (_, frames) = await s.Run(Request(null, (AdminChecks.DefenderHistory, 30)));
         var wire = string.Join("\n", frames.SelectMany(f => f.Items).Select(i => i.ToJsonString()));
         Assert.DoesNotContain(System.Text.Json.JsonSerializer.Serialize(value).Trim('"'), wire, StringComparison.Ordinal);
-        // Both fields are nullable: the value is nulled, the item kept, and coverage says something was left out.
+        // The field is nullable: the value is nulled, the item kept, and coverage says something was left out.
         Assert.Equal((2, false), (frames[1].Items.Count, frames[1].Coverage!.Complete));
         Assert.Null(frames[1].Items[0]["threatName"]);
         Assert.Equal("high", frames[1].Items[0]["severity"]!.GetValue<string>());
         Assert.Equal("Trojan:Win32/Test", frames[1].Items[1]["threatName"]!.GetValue<string>());
         Assert.False(AdminChecks.Conforms(AdminChecks.Find(AdminChecks.DefenderHistory)!, threat)); // the host's strict check too
-        if (!model) return;
-        Assert.Equal(2, frames[2].Items.Count);
-        Assert.Null(frames[2].Items[0]["model"]);
-        Assert.False(frames[2].Coverage!.Complete);
-        Assert.False(AdminChecks.Conforms(AdminChecks.Find(AdminChecks.StorageHealth)!, disk));
     }
 
     [Theory]
@@ -554,43 +737,15 @@ public sealed class ReadSessionTests
         Assert.True(AdminChecks.Conforms(AdminChecks.Find(AdminChecks.DefenderHistory)!, t, []));
     }
 
-    [Theory]
-    [InlineData("Samsung SSD 980 PRO 1TB")]
-    [InlineData("WDC WD10EZEX-08WN4A0")]
-    [InlineData("ST1000DM010-2EP102")]
-    [InlineData("KXG60ZNV512G NVMe TOSHIBA 512GB")]
-    public void Real_disk_models_pass(string model)
-    {
-        var d = Disk();
-        d["model"] = model;
-        Assert.True(AdminChecks.Conforms(AdminChecks.Find(AdminChecks.StorageHealth)!, d, []));
-    }
-
     [Fact]
     public void The_identity_filter_uses_the_names_given()
     {
-        var d = Disk();
-        d["model"] = "Contoso Disk";
-        var def = AdminChecks.Find(AdminChecks.StorageHealth)!;
-        Assert.True(AdminChecks.Conforms(def, d, []));
-        Assert.False(AdminChecks.Conforms(def, d, IdentityFilter.Local("contoso", "pc1", null)));
-        Assert.Null(AdminChecks.Shape(def, d, out var redacted, IdentityFilter.Local("contoso", "pc1", null))!["model"]);
+        var t = Threat("Trojan:Win32/Contoso");
+        var def = AdminChecks.Find(AdminChecks.DefenderHistory)!;
+        Assert.True(AdminChecks.Conforms(def, t, []));
+        Assert.False(AdminChecks.Conforms(def, t, IdentityFilter.Local("contoso", "pc1", null)));
+        Assert.Null(AdminChecks.Shape(def, t, out var redacted, IdentityFilter.Local("contoso", "pc1", null))!["threatName"]);
         Assert.True(redacted);
-    }
-
-    // ---------------------------------------------------------------- review item 8: drive has an exact pattern
-
-    [Theory]
-    [InlineData("C:", true)]
-    [InlineData("Z:", true)]
-    [InlineData("c:", false)]
-    [InlineData("1:", false)]
-    [InlineData("C\\", false)]
-    [InlineData("CD", false)]
-    public void The_drive_field_is_one_upper_case_letter_and_a_colon(string drive, bool ok)
-    {
-        var vol = new JsonObject { ["drive"] = drive, ["protection"] = "on", ["conversion"] = "fully_encrypted", ["percent"] = 100, ["method"] = "xts_aes_128", ["protectorTypes"] = new JsonArray("tpm") };
-        Assert.Equal(ok, AdminChecks.Shape(AdminChecks.Find(AdminChecks.Encryption)!, vol) is not null);
     }
 
     // ---------------------------------------------------------------- review item 9: the window's span (design v79)
@@ -612,10 +767,10 @@ public sealed class ReadSessionTests
         await s.Run(Request(null, (AdminChecks.DefenderHistory, asked)));
         Assert.Equal(line, Assert.Single(Assert.Single(s.Window.Shown).Checks).Reads);
         Assert.Equal(days, Assert.Single(s.Defender.Calls).WindowDays);
-        // The others carry no span.
+        // The entries of the admin list carry no span (m9 §21.11 item 6).
         Assert.Equal("Disk health", AdminChecks.HostLabel(AdminChecks.StorageHealth, null));
-        Assert.Equal("Your drives’ own health reports and warnings.", AdminChecks.WindowLine(AdminChecks.StorageHealth, null));
-        Assert.Equal("Whether BitLocker protects each drive.", AdminChecks.WindowLine(AdminChecks.Encryption, null));
+        Assert.Equal("Your drives’ own health reports and warnings.", AdminReads.Entry(AdminChecks.StorageHealth)!.Reads);
+        Assert.Equal("Whether BitLocker protects each drive.", AdminReads.Entry(AdminChecks.Encryption)!.Reads);
     }
 
     [Theory]
@@ -674,7 +829,7 @@ public sealed class ReadSessionTests
         var pipe = new StuckStream(reads, okWrites: 1); // read_started goes through; the timeout result's write never completes
         var session = new BrokerSession(new BrokerSessionOptions(Kit.Nonce(), Kit.HostImage, Kit.Self, s.Rig.Handlers, s.Rig.Journal, s.Rig.Ledger, s.Rig.Confirm)
         {
-            Reads = new BrokerReadOptions([s.Defender, s.Storage, s.Encryption], s.Window, s.Journal) { CheckTimeout = s.CheckTimeout, WriteTimeout = TimeSpan.FromMilliseconds(200) },
+            Reads = s.Options(TimeSpan.FromMilliseconds(200)),
         });
         var watch = System.Diagnostics.Stopwatch.StartNew();
         var result = await session.RunAsync(pipe, Kit.Host, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
@@ -683,7 +838,7 @@ public sealed class ReadSessionTests
         var end = Assert.Single(s.Journal.Ends);
         Assert.Equal("timeout", end.State);
         Assert.Equal([(1, "failed", (string?)"timeout"), (2, "skipped", "timeout")], end.Results);
-        Assert.Empty(s.Storage.Calls);
+        Assert.Empty(s.Commands.Runs);
         never.Set();
     }
 
@@ -695,7 +850,7 @@ public sealed class ReadSessionTests
         var pipe = new StuckStream(reads, okWrites: 0);
         var session = new BrokerSession(new BrokerSessionOptions(Kit.Nonce(), Kit.HostImage, Kit.Self, s.Rig.Handlers, s.Rig.Journal, s.Rig.Ledger, s.Rig.Confirm)
         {
-            Reads = new BrokerReadOptions([s.Defender, s.Storage, s.Encryption], s.Window, s.Journal) { WriteTimeout = TimeSpan.FromMilliseconds(200) },
+            Reads = s.Options(TimeSpan.FromMilliseconds(200)),
         });
         var result = await session.RunAsync(pipe, Kit.Host, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal("pipe_lost", result.Code);
@@ -734,6 +889,7 @@ public sealed class ReadSessionTests
             var begin = BrokerJournalFiles.Authentic(root, id + ".read.json", j.Key(), _ => { })!;
             Assert.Equal("req-0001", begin["requestId"]!.GetValue<string>());
             Assert.Equal(AdminChecks.DefenderHistory, begin["checks"]![0]!["id"]!.GetValue<string>());
+            Assert.Equal(DisksCommand, begin["checks"]![1]!["command"]!.GetValue<string>()); // m9 §21.11 item 6: the exact command
             var end = BrokerJournalFiles.Authentic(root, id + ".read-end.json", j.Key(), _ => { })!;
             Assert.Equal("access_denied", end["checks"]![1]!["code"]!.GetValue<string>());
             Assert.Empty(Directory.EnumerateFiles(root, "rcpt-*.session.json")); // the host's session enumeration is untouched

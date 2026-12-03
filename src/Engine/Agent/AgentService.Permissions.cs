@@ -10,33 +10,29 @@ public sealed partial class AgentService
     internal static Permissions ReadPermissions(Db db) => Permissions.FromStored(Settings.Get(db, Permissions.Key));
 
     /// <summary>
-    /// The grant the record gives a new task (m9 §1.3): checks → every diagnostic available on this PC; names from
-    /// see.names. <paramref name="toolsOff"/> (an explain-only account) forces checks, changes, scripts and web off.
+    /// The grant the record gives a new task (m9 §1.3, model `commands` §21.11 item 11): checks → read-only commands and
+    /// every diagnostic available on this PC; change → changes the user approves; names from see.names.
+    /// <paramref name="toolsOff"/> (an explain-only account) forces checks, change, web and administrator rights off.
     /// </summary>
     private Grant GrantFromPermissions(Permissions record, bool toolsOff)
     {
-        var diagnostics = record.Checks && !toolsOff ? AvailableDiagnostics().Select(d => d.Text("id")).ToList() : [];
-        var changes = toolsOff ? "off" : record.Changes;
-        return new Grant(diagnostics, record.Names, new Limits(), 900, changes, record.Specs, record.History,
-            Scripts: !toolsOff && changes == "fix" && record.Scripts, Web: !toolsOff && record.Web, PermissionsRevision: record.Revision,
-            Admin: !toolsOff && record.Admin);
+        var checks = record.Checks && !toolsOff;
+        var diagnostics = checks ? AvailableDiagnostics().Select(d => d.Text("id")).ToList() : [];
+        return new Grant(diagnostics, record.Names, new Limits(), 900, !toolsOff && record.Change, record.Specs, record.History,
+            Web: !toolsOff && record.Web, PermissionsRevision: record.Revision, Admin: !toolsOff && record.Admin, Checks: checks);
     }
 
     /// <summary>
     /// What the selected provider (the onboarding choice) can do with the record. tools: false for an explain-only
-    /// account. web: the selected provider's research availability (§6.4). scripts: tools and this host's script path (§5).
-    /// admin: the --enable-admin-actions flag (§17.1); the record keeps do.admin whatever it says.
+    /// account. web: the selected provider's research availability (§6.4). admin: the --enable-admin-actions flag (§17.1);
+    /// the record keeps do.admin whatever it says. m9 §21.11 item 11: no scripts entry (scripts merged into change).
     /// </summary>
     private JsonObject Available(Db db)
     {
         // The chosen kind (ChosenKinds); an older "api" profile without a single key answers for either API kind.
         var kinds = ChosenKinds(db).Where(InAppKinds.Contains).ToArray();
         var tools = kinds.Length == 0 || kinds.Any(k => !ToolsDisabled(k));
-        // m9 §5: scripts need tools and this host's script path (a runner, the policy reader and PowerShell's parser).
-        return new JsonObject
-        {
-            ["tools"] = tools, ["web"] = AvailableWeb(db), ["scripts"] = tools && Actions?.ScriptsAvailable == true, ["admin"] = AdminAvailable,
-        };
+        return new JsonObject { ["tools"] = tools, ["web"] = AvailableWeb(db), ["admin"] = AdminAvailable };
     }
 
     /// <summary>m9 §17.1: administrator rights can be used in this version (--enable-admin-actions, or --enable-firewall-handler for the firewall).</summary>
@@ -105,9 +101,9 @@ public sealed partial class AgentService
             {
                 Diagnostics = [.. old.Diagnostics.Union(fresh.Diagnostics)],
                 ShareNames = old.ShareNames || fresh.ShareNames,
-                Changes = Permissions.Level(fresh.Changes) > Permissions.Level(old.Changes) ? fresh.Changes : old.Changes,
+                Checks = old.Checks || fresh.Checks, Change = old.Change || fresh.Change,
                 SeeSpecs = old.SeeSpecs || fresh.SeeSpecs, SeeHistory = old.SeeHistory || fresh.SeeHistory,
-                Scripts = old.Scripts || fresh.Scripts, Web = old.Web || fresh.Web, Admin = old.Admin || fresh.Admin,
+                Web = old.Web || fresh.Web, Admin = old.Admin || fresh.Admin,
                 PermissionsRevision = next.Revision,
             };
             task["grant"] = widened.ToJson();
@@ -127,7 +123,8 @@ public sealed partial class AgentService
     /// <summary>
     /// Why this task's grant refuses a tool call (m9 §1.1), or null. get_pc_specs needs see.specs; get_report_history and
     /// get_benchmarks need see.history, except that the benchmark run named by the ask's own context stays readable;
-    /// request_action needs changes != off. Checked before the call runs and again before its result is released.
+    /// run_diagnostic and run_command need checks; request_action and propose_fix need change (model
+    /// `commands`, m9 §21.11 item 11). Checked before the call runs and again before its result is released.
     /// </summary>
     private static string? GrantRefusal(Db db, string taskId, Grant grant, string tool, JsonObject args) => tool switch
     {
@@ -135,10 +132,11 @@ public sealed partial class AgentService
         Diagnostics.GetReportHistory when !grant.SeeHistory => "This task may not read past reports.",
         Diagnostics.GetBenchmarks when !grant.SeeHistory && !(args["runId"]?.GetValue<string>() is { } runId && runId == AskBenchRun(db, taskId))
             => "This task may not read past benchmarks.",
-        Diagnostics.RequestAction when !grant.CanRequestChanges => "This task may not ask for changes.",
-        Diagnostics.ProposeFix when grant.Changes != "fix" => "This task may not propose multi-step fixes.",
+        Diagnostics.RunDiagnostic when !grant.Checks => "This task may not run checks.",
+        Diagnostics.RequestAction when !grant.Change => "This task may not ask for changes.",
+        Diagnostics.ProposeFix when !grant.Change => "This task may not propose multi-step fixes.",
         Diagnostics.WebLookup when !grant.Web => "This task may not look things up online.",
-        Diagnostics.ProposeScript when !grant.Scripts || grant.Changes != "fix" => "This task may not propose scripts.",
+        Diagnostics.RunCommand when !Diagnostics.CommandsAllowed(grant) => CommandWords.NotAllowed, // m9 §21 phase 1
         _ => null,
     };
 

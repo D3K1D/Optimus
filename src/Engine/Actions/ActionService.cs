@@ -30,8 +30,11 @@ public sealed class ActionOptions
     public TimeSpan SettingTimeout { get; init; } = TimeSpan.FromSeconds(90);
     public TimeSpan ProviderTimeout { get; init; } = TimeSpan.FromHours(4);
 
-    /// <summary>m9 §5: approved scripts (runner, parser, policy, restore point). Default: no script path in this host.</summary>
+    /// <summary>The restore point before a checklist (m9 §21.3). Default: none (flag_off).</summary>
     public Scripts.ScriptOptions Scripts { get; init; } = new();
+
+    /// <summary>m9 §21.3: command steps in plans (guard, runner, signature check, output filter). Default: no runner, every command step refused.</summary>
+    public Commands.CommandStepOptions CommandSteps { get; init; } = new();
 }
 
 /// <summary>Who asked for a plan: the user, or an agent task (in_app | claude_code) and its tool call.</summary>
@@ -54,7 +57,8 @@ public sealed partial class ActionService
     public const string FirewallActionId = "firewall.enable_public";
     public static readonly string[] PlanStatuses =
         ["awaiting_user", "approved", "running", "verified", "failed", "indeterminate", "partial", "declined", "expired", "cancelled", "ineligible",
-         "completed", "stopped", "timed_out", "not_run"]; // the last four: a script plan follows its operation's end state (m9 §5.7)
+         "completed", "stopped", "timed_out", "not_run", // these four: end states a stored plan may still carry
+         "done", "paused"]; // m9 §21.3: a checklist plan follows its operation (done, partial, failed, stopped; paused waits for the user)
 
     private readonly Store _store;
     private readonly AuditCatalog _catalog;
@@ -118,6 +122,9 @@ public sealed partial class ActionService
     private static ActionResolution AdminUnavailableResolution(string? manualUri = null) =>
         ActionResolution.Ineligible(AdminUnavailable, "Administrator changes aren't available in this version.", manualUri);
 
+    /// <summary>Every registered handler's id (m9 §20.2: the fix hint names a suggested action that can't run now).</summary>
+    internal IReadOnlyList<string> HandlerIds => _options.Handlers.Select(h => h.ActionId).ToList();
+
     /// <summary>Catalog action IDs an agent may name in request_action (enabled handlers; manual.open is UI-only).</summary>
     internal IReadOnlyList<string> RequestableIds => _options.Handlers.Where(h => Disabled(h.ActionId) is null).Select(h => h.ActionId).ToList();
 
@@ -168,18 +175,32 @@ public sealed partial class ActionService
         target["type"]?.GetValue<string>() is { } type && target["id"]?.ToString() is { } id ? $"{type}:{id}" : actionId + ":" + Json.Digest(target);
 
     /// <summary>sha256 over the canonical plan fields an approval binds (m4 §1.2; m9 §4 adds what, flags and resources).</summary>
-    internal static string Hash(JsonObject plan) => Json.Digest(new JsonObject
+    internal static string Hash(JsonObject plan)
     {
-        ["planId"] = plan["planId"]?.DeepClone(), ["actionId"] = plan["actionId"]?.DeepClone(), ["handlerVersion"] = plan["handlerVersion"]?.DeepClone(),
-        ["target"] = plan["target"]?.DeepClone(), ["before"] = plan["before"]?.DeepClone(), ["after"] = plan["after"]?.DeepClone(),
-        ["parameters"] = plan["parameters"]?.DeepClone(), ["privilege"] = plan["privilege"]?.DeepClone(),
-        ["findingId"] = plan["findingId"]?.DeepClone(), ["expiresAt"] = plan["expiresAt"]?.DeepClone(),
-        ["what"] = plan["what"]?.DeepClone(), ["flags"] = plan["flags"]?.DeepClone(), ["resources"] = plan["resources"]?.DeepClone(),
-        ["kind"] = plan["kind"]?.DeepClone(), ["why"] = plan["why"]?.DeepClone(),
-    });
+        var fields = new JsonObject
+        {
+            ["planId"] = plan["planId"]?.DeepClone(), ["actionId"] = plan["actionId"]?.DeepClone(), ["handlerVersion"] = plan["handlerVersion"]?.DeepClone(),
+            ["target"] = plan["target"]?.DeepClone(), ["before"] = plan["before"]?.DeepClone(), ["after"] = plan["after"]?.DeepClone(),
+            ["parameters"] = plan["parameters"]?.DeepClone(), ["privilege"] = plan["privilege"]?.DeepClone(),
+            ["findingId"] = plan["findingId"]?.DeepClone(), ["expiresAt"] = plan["expiresAt"]?.DeepClone(),
+            ["what"] = plan["what"]?.DeepClone(), ["flags"] = plan["flags"]?.DeepClone(), ["resources"] = plan["resources"]?.DeepClone(),
+            ["kind"] = plan["kind"]?.DeepClone(), ["why"] = plan["why"]?.DeepClone(),
+        };
+        // m9 §20.7: the item list the user approves (and a retry's origin) are bound too, only on plans that have them (older hashes stay).
+        if (plan["itemList"] is JsonObject itemList) fields["itemList"] = itemList.DeepClone();
+        if (plan["retryOf"] is JsonValue retryOf) fields["retryOf"] = retryOf.DeepClone();
+        return Json.Digest(fields);
+    }
 
     /// <summary>The privilege a resolution runs with: its per-target override, else the handler default.</summary>
     private static string PrivilegeOf(IActionHandler h, ActionResolution r) => r.Privilege ?? h.Privilege;
+
+    /// <summary>m9 §20.7: the protected target's kind on an ineligible plan (ineligible.category), when the handler names one.</summary>
+    private static JsonObject Category(JsonObject ineligible, string? category)
+    {
+        if (category is { Length: > 0 }) ineligible["category"] = category;
+        return ineligible;
+    }
 
     /// <summary>The handler's flags plus the resolution's (a resolution never removes one), canonical order.</summary>
     private static IReadOnlyList<string> FlagsOf(IActionHandler h, ActionResolution r) => ActionFlags.Union(h.Flags, r.Flags) ?? [];
@@ -235,7 +256,7 @@ public sealed partial class ActionService
         if (AppLog.Current.DevEnabled)
         {
             var kind = plan["kind"]?.GetValue<string>();
-            var area = kind == FixKind ? "fix" : kind == ScriptKind ? "script" : "action";
+            var area = kind == FixKind ? "fix" : "action";
             var handler = plan["actionId"]?.GetValue<string>() is { } a ? " " + a : "";
             AppLog.Current.Debug($"{area}: plan {plan.Text("planId")}{handler} {plan.Text("status")}");
         }
@@ -266,6 +287,8 @@ public sealed partial class ActionService
     public async Task<JsonNode> PreviewAsync(JsonObject p)
     {
         var key = P.IdempotencyKey(p);
+        // m9 §20.11 "Try again": a new user-started plan for the items an item-list operation did not move.
+        if (P.Str(p, "retryOf", required: false, maxLength: 64) is { } retryOf) return await RetryAsync(p, key, retryOf).ConfigureAwait(false);
         var actionId = P.Req(p, "actionId", 64);
         var target = p["target"] is null ? null : p["target"] as JsonObject ?? throw RpcError.Params("target", "target must be an object.");
         var parameters = p["parameters"] is null ? null : p["parameters"] as JsonObject ?? throw RpcError.Params("parameters", "parameters must be an object.");
@@ -277,7 +300,9 @@ public sealed partial class ActionService
         {
             // m9 §3.1: the desktop's targetRef must belong to the finding (cited by it) or the report it names.
             var targetRef = evidenceId is null ? null : new TargetRef(evidenceId, _store.Read(db => DesktopEvidence(db, evidenceId, findingId, reportId)));
-            return CreatePlanAsync(actionId, target, parameters, findingId, RequestedBy.User, undoOf: null, targetRef: targetRef);
+            // m9 §20.7: each parameters.items[].targetRef by the same rule.
+            var itemRefs = _store.Read(db => ItemRefs(parameters, id => DesktopEvidence(db, id, findingId, reportId)));
+            return CreatePlanAsync(actionId, target, parameters, findingId, RequestedBy.User, undoOf: null, targetRef: targetRef, itemRefs: itemRefs);
         }).ConfigureAwait(false);
     }
 
@@ -360,8 +385,8 @@ public sealed partial class ActionService
     internal const string PlanRefused = "plan_refused";
 
     /// <summary>
-    /// In the caller's transaction: the requesting task is active, its grant holds changes at <paramref name="level"/> or
-    /// more, and the slot rule (m9 §17.3) lets a plan on <paramref name="cardId"/> wait, not counting <paramref name="otherThan"/>.
+    /// In the caller's transaction: the requesting task is active, its grant holds change (model `commands`, m9 §21.11 item
+    /// 11: one switch for single changes and fixes, so <paramref name="level"/> no longer narrows it), and the slot rule (m9 §17.3) lets a plan on <paramref name="cardId"/> wait, not counting <paramref name="otherThan"/>.
     /// Throws TaskInactive or PlanRefused. Returns the task's parsed grant (the administrator check, m9 §17.1, reads it in the
     /// same transaction).
     /// </summary>
@@ -370,7 +395,7 @@ public sealed partial class ActionService
         var row = db.Query("SELECT status, body FROM agent_tasks WHERE task_id = $t", r => (Status: r.GetString(0), Body: r.GetString(1)), ("$t", taskId)).FirstOrDefault();
         if (row.Status != "active") throw RpcError.State(TaskInactive, $"The task is {row.Status ?? "gone"}.");
         var grant = Json.Parse(row.Body)?["grant"] is { } g ? Grant.FromJson(g) : null;
-        if (grant is null || Permissions.Level(grant.Changes) < Permissions.Level(level))
+        if (grant is null || !grant.Change)
             throw RpcError.State(PlanRefused, "This task may not ask for changes.");
         CheckSlots(db, taskId, cardId, otherThan);
         return grant;
@@ -413,10 +438,9 @@ public sealed partial class ActionService
         if (plan.Text("privilege") == "admin" && AdminRefusal(grant, flagOn) is { } refusal) throw RpcError.State(refusal.Code, refusal.Message);
     }
 
-    /// <summary>A stored plan's flag check at approve: single (its action's flag), fix (every administrator step's), script (elevated scripts).</summary>
+    /// <summary>A stored plan's flag check at approve: single (its action's flag), fix (every administrator step's).</summary>
     private bool AdminFlagFor(JsonObject plan) =>
-        IsScript(plan) ? ElevatedScriptsAvailable
-        : IsFix(plan) ? StepsOf(plan).Where(s => s.Text("privilege") == "admin").All(s => FixAdminAllowed(s.Text("actionId")))
+        IsFix(plan) ? StepsOf(plan).Where(s => s.Text("privilege") == "admin").All(s => FixAdminAllowed(s.Text("actionId")))
         : SingleAdminAllowed(plan.Text("actionId"));
 
     /// <summary>
@@ -439,7 +463,8 @@ public sealed partial class ActionService
 
     /// <summary>Builds and stores a plan (awaiting_user or ineligible). The handler resolves the target from live state.</summary>
     internal async Task<JsonObject> CreatePlanAsync(string actionId, JsonObject? target, JsonObject? parameters, string? findingId, RequestedBy by, string? undoOf,
-        ActionRequest? explicitRequest = null, TargetRef? targetRef = null, JsonObject? why = null, CardBinding? card = null)
+        ActionRequest? explicitRequest = null, TargetRef? targetRef = null, JsonObject? why = null, CardBinding? card = null,
+        IReadOnlyList<TargetRef>? itemRefs = null, string? retryOf = null)
     {
         (string ReportId, JsonObject Report, JsonObject Finding)? found = findingId is null ? null : _store.Read(db => FindFinding(db, findingId)) ?? throw RpcError.NotFound("finding", findingId);
         if (actionId == ManualOpen) return CreateManual(found, findingId, by);
@@ -448,8 +473,8 @@ public sealed partial class ActionService
         ActionResolution resolution;
         if (Disabled(actionId) is { } reason)
             resolution = ActionResolution.Ineligible(reason, "This change is not available in this version.", found?.Finding["settingsUri"]?.GetValue<string>());
-        else if (targetRef is { Evidence: null })
-            // m9 §3.1: unknown, unreleased, out-of-scope or ambiguous evidence. No handler sees the request.
+        else if (targetRef is { Evidence: null } || itemRefs?.Any(i => i.Evidence is null) == true)
+            // m9 §3.1: unknown, unreleased, out-of-scope or ambiguous evidence (the target's or any item's). No handler sees the request.
             resolution = ActionResolution.Ineligible(UnknownTarget, "Optimus can't match that target to evidence from this report or task.");
         else
         {
@@ -462,13 +487,14 @@ public sealed partial class ActionService
             var request = explicitRequest ?? new ActionRequest(actionId, targetRef is null ? target : null, parameters, found?.Finding["subject"]?.GetValue<string>())
             {
                 Evidence = targetRef?.Evidence,
+                Items = itemRefs?.Select(i => i.Evidence!).ToList(),
             };
             resolution = await ResolveAsync(handler, request).ConfigureAwait(false);
             // m9 D6: an administrator target (a machine setting, an all-users startup entry, …) needs the host flag.
             if (resolution.Eligible && PrivilegeOf(handler, resolution) == "admin" && !SingleAdminAllowed(actionId))
                 resolution = AdminUnavailableResolution(resolution.ManualUri);
         }
-        return _store.Write(db => InsertPlan(db, handler, resolution, parameters, found, by, undoOf, targetRef?.EvidenceId, why, card));
+        return _store.Write(db => InsertPlan(db, handler, resolution, parameters, found, by, undoOf, targetRef?.EvidenceId, why, card, retryOf));
     }
 
     private async Task<ActionResolution> ResolveAsync(IActionHandler handler, ActionRequest request)
@@ -494,7 +520,8 @@ public sealed partial class ActionService
     }
 
     private JsonObject InsertPlan(Db db, IActionHandler handler, ActionResolution r, JsonObject? parameters,
-        (string ReportId, JsonObject Report, JsonObject Finding)? found, RequestedBy by, string? undoOf, string? targetRefId = null, JsonObject? why = null, CardBinding? card = null)
+        (string ReportId, JsonObject Report, JsonObject Finding)? found, RequestedBy by, string? undoOf, string? targetRefId = null, JsonObject? why = null, CardBinding? card = null,
+        string? retryOf = null)
     {
         // An agent's task may have been stopped, or the user's permissions narrowed, while the target resolved (outside
         // the lock). Checked in the inserting transaction (m9 §1.3): the task is still active, still holds changes, and has
@@ -531,8 +558,11 @@ public sealed partial class ActionService
             ["undoOf"] = undoOf,
             ["createdAt"] = Time.Format(now), ["expiresAt"] = Time.Format(now + _options.PlanLifetime),
             ["status"] = r.Eligible ? "awaiting_user" : "ineligible",
-            ["ineligible"] = r.Eligible ? null : Paths.Add(new JsonObject { ["code"] = r.IneligibleCode, ["message"] = r.IneligibleMessage, ["manualUri"] = r.ManualUri }, r.ManualUri),
+            ["ineligible"] = r.Eligible ? null : Paths.Add(Category(new JsonObject { ["code"] = r.IneligibleCode, ["message"] = r.IneligibleMessage, ["manualUri"] = r.ManualUri }, r.IneligibleCategory), r.ManualUri),
         };
+        // m9 §20.7: an item-list plan shows its items and the left-out ones; a Try again names the operation it retries.
+        if (r.ItemList is { } itemList) plan["itemList"] = itemList.DeepClone();
+        if (retryOf is not null) plan["retryOf"] = retryOf;
         BindCard(db, plan, card, by); // m9 §17.3: plan.cardId, plan.attemptId (the attempt may start here)
         plan["planHash"] = Hash(plan);
         db.Exec("INSERT INTO action_plans (plan_id, body, status, task_id, target_key, created_at, expires_at, card_id) VALUES ($p, $b, $s, $t, $k, $c, $e, $card)",
@@ -582,21 +612,18 @@ public sealed partial class ActionService
     {
         var planId = P.Req(p, "planId", 64);
         if (ctx.ClientKind is not ("desktop" or "test")) throw RpcError.State("not_allowed", "Only the app can approve a change.");
-        var options = ScriptOptionsParam(p); // m9 §5.2: a script's dialog choices are bound into the nonce
+        // m9 §21.3: a checklist's approval binds the ticked steps and the restore-point tick instead.
+        if (IsChecklist(_store.Read(db => LoadPlan(db, planId)))) return ChallengeChecklist(p, ctx, planId);
+        if (p["ticked"] is not null || p["restorePoint"] is not null) throw RpcError.Params("ticked", "ticked applies to a plan with command steps only.");
+        if (p["options"] is not null) throw RpcError.Params("options", "options is not a field of this request.");
         return _store.Write(db =>
         {
             var plan = LivePlan(db, planId);
             if (plan.Text("status") != "awaiting_user") throw RpcError.State(plan.Text("status"), $"The plan is {plan.Text("status")}.");
-            var script = IsScript(plan);
-            if (script && options is null) throw RpcError.Params("options", "A script's approval carries options {restorePoint, shareOutput}.");
-            if (!script && options is not null) throw RpcError.Params("options", "options applies to a script plan only.");
             var nonce = Ids.RandomHex(16);
             var expires = Time.Format(_time.GetUtcNow() + _options.NonceLifetime);
             db.Exec("INSERT INTO action_nonces (nonce, plan_id, user_sid, session, expires_at) VALUES ($n, $p, $u, $s, $e)",
                 ("$n", nonce), ("$p", planId), ("$u", ctx.UserSid ?? ""), ("$s", ctx.Session), ("$e", expires));
-            if (script)
-                db.Exec("INSERT INTO action_nonce_bindings (nonce, plan_hash, options) VALUES ($n, $h, $o)",
-                    ("$n", nonce), ("$h", plan.Text("planHash")), ("$o", Json.Write(NormalisedOptions(plan, options!))));
             return (JsonNode)new JsonObject { ["nonce"] = nonce, ["expiresAt"] = expires };
         });
     }
@@ -616,9 +643,9 @@ public sealed partial class ActionService
         var existing = _store.Read(db => OperationOfPlan(db, planId));
         if (existing is not null) return existing;
         var plan = _store.Read(db => LoadPlan(db, planId));
-        // m9 §5: a script has its own approval (options bound in the nonce, one transaction, the exclusive lease, its own run).
-        if (IsScript(plan)) return await ApproveScriptAsync(p, ctx, plan).ConfigureAwait(false);
-        if (p["options"] is not null) throw RpcError.Params("options", "options applies to a script plan only.");
+        if (IsChecklist(plan)) return await ApproveChecklistAsync(p, ctx, plan).ConfigureAwait(false); // m9 §21.3
+        if (p["ticked"] is not null || p["restorePoint"] is not null) throw RpcError.Params("ticked", "ticked applies to a plan with command steps only.");
+        if (p["options"] is not null) throw RpcError.Params("options", "options is not a field of this request.");
         if (plan.Text("actionId") == ManualOpen) throw RpcError.State("manual", "This is a manual step: open the settings, then check again.");
         var fix = IsFix(plan);
         var handler = fix ? null : Handler(plan.Text("actionId")) ?? throw RpcError.State("unavailable", "That action is not available in this build.");

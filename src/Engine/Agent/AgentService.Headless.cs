@@ -299,21 +299,34 @@ public sealed partial class AgentService
 
             // The allowance is reserved before the launch (it stays counted if the run is cut off or the host stops).
             ReserveTurns(taskId, allowance);
-            var seconds = Math.Min(MaxRunSeconds, allowance * grant.Limits.TurnSeconds);
+            // m9 §21 follow-up: the deadline counts the model's time only. Time inside run_command is not counted (the run
+            // pauses it), so 40 commands of 30 s, or 120 s for the long reads, always fit; each command is bounded by its own
+            // limits, so the run's whole time stays bounded too.
+            var limit = TimeSpan.FromSeconds(Math.Min(MaxRunSeconds, allowance * grant.Limits.TurnSeconds));
+            if (_options.HeadlessRunLimit is { } shorter && shorter < limit) limit = shorter;
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            deadline.CancelAfter(TimeSpan.FromSeconds(seconds));
+            var clock = new RunDeadline(deadline, limit);
             // m6 §0 runtime guard: a tool the run must not have kills the process tree at once (cancelling the run).
             using var guard = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
-            var stream = new HeadlessStream(() => { try { guard.Cancel(); } catch (ObjectDisposedException) { } });
+            var stream = new HeadlessStream(() => { try { guard.Cancel(); } catch (ObjectDisposedException) { } }) { MaxTurns = maxTurnsListed ? allowance : null };
+            // m9 §21.11 item 8: runaway protection (the ask's free commands used up) kills the run the same way.
+            var askRun = CurrentRun(taskId);
+            lock (_gate)
+                if (askRun is not null)
+                {
+                    askRun.Stop = () => { try { guard.Cancel(); } catch (ObjectDisposedException) { } };
+                    askRun.Deadline = clock;
+                }
             CliExit? exit = null;
-            string? stopped = null; // cancelled | timeout | tool_blocked | internal: the run ended before the CLI did
+            string? stopped = null; // cancelled | timeout | tool_blocked | too_many_commands | internal: the run ended before the CLI did
             try
             {
+                clock.Start();
                 exit = await runner.RunAsync(new CliLaunch(cli, args, stdin, runDir), stream.Feed, guard.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
-                stopped = ct.IsCancellationRequested ? "cancelled" : stream.Blocked is not null ? "tool_blocked" : "timeout";
+                stopped = ct.IsCancellationRequested ? "cancelled" : stream.Blocked is not null ? "tool_blocked" : StopCodeOf(askRun) ?? "timeout";
             }
             catch (Exception ex) when (ex is IOException or InvalidOperationException or System.ComponentModel.Win32Exception)
             {
@@ -321,10 +334,22 @@ public sealed partial class AgentService
                 AppLog.Current.Warn($"chat: task {taskId} headless run stopped reason=internal {ex.GetType().Name}", ErrorSites.ChatRunFailed);
                 stopped = "internal";
             }
+            finally
+            {
+                lock (_gate)
+                    if (askRun is not null)
+                    {
+                        askRun.Stop = null;
+                        askRun.Deadline = null;
+                    }
+                clock.End();
+            }
+            if (StopCodeOf(askRun) is { } runaway && stopped is null or "timeout" or "internal") stopped = runaway; // no answer after it
+            if (stopped == TooManyCommands) AppLog.Current.Warn($"chat: task {taskId} headless run stopped reason={TooManyCommands} cause=commands", ErrorSites.CommandAskStopped);
             if (stream.Blocked is { } blockedTool)
             {
                 // Even if the CLI ended before the kill landed, the run is refused: no answer, code tool_blocked.
-                _log($"task {taskId} headless run stopped: tool blocked ({blockedTool})");
+                _log($"task {taskId} headless run stopped: tool blocked ({HeadlessResearcher.LogToken(blockedTool)})");
                 AppLog.Current.Warn($"chat: task {taskId} headless run stopped reason=tool_blocked what={HeadlessResearcher.LogToken(blockedTool)}", ErrorSites.ChatToolBlocked);
                 if (stopped is null or "timeout" or "internal") stopped = "tool_blocked";
             }
@@ -366,6 +391,13 @@ public sealed partial class AgentService
                 TurnFailed(taskId, turnId, n, stopped ?? "internal");
                 return;
             }
+            if (stream.HitTurnLimit)
+            {
+                // m9 §21 follow-up: the CLI's own --max-turns ends the ask as the in-app limit does (no answer).
+                AppLog.Current.Warn($"chat: task {taskId} headless run stopped reason={TooManyCommands} cause=max_turns", ErrorSites.CommandAskStopped);
+                TurnFailed(taskId, turnId, n, TooManyCommands);
+                return;
+            }
             if (stream.LooksLikeAuth(exit.StandardError))
             {
                 MarkSignedOut(kind);
@@ -381,4 +413,74 @@ public sealed partial class AgentService
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { _log($"task {taskId} run cleanup: {ex.GetType().Name}"); }
         }
     }
+
+    /// <summary>The running headless ask's deadline, if any: run_command pauses it while a command runs.</summary>
+    private RunDeadline? DeadlineOf(string taskId)
+    {
+        lock (_gate) return _asking.TryGetValue(taskId, out var run) ? run.Deadline : null;
+    }
+}
+
+/// <summary>
+/// m9 §21 follow-up: a headless run's deadline over the model's own time. <see cref="Pause"/> and <see cref="Resume"/>
+/// (nested, from the run's commands) stop and restart the clock; while paused it never fires. After <see cref="End"/>
+/// nothing touches the token source.
+/// </summary>
+internal sealed class RunDeadline(CancellationTokenSource cts, TimeSpan limit)
+{
+    private readonly object _lock = new();
+    private TimeSpan _left = limit;
+    private long _since;
+    private int _paused;
+    private bool _started, _ended;
+
+    /// <summary>The model time not yet used (for tests).</summary>
+    internal TimeSpan Left
+    {
+        get { lock (_lock) return _started && _paused == 0 ? Max0(_left - System.Diagnostics.Stopwatch.GetElapsedTime(_since)) : _left; }
+    }
+
+    public void Start()
+    {
+        lock (_lock)
+        {
+            if (_started || _ended) return;
+            _started = true;
+            _since = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (_paused == 0) Arm(_left);
+        }
+    }
+
+    public void Pause()
+    {
+        lock (_lock)
+        {
+            if (_ended || _paused++ > 0 || !_started) return;
+            _left = Max0(_left - System.Diagnostics.Stopwatch.GetElapsedTime(_since));
+            Arm(Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    public void Resume()
+    {
+        lock (_lock)
+        {
+            if (_ended || _paused == 0 || --_paused > 0 || !_started) return;
+            _since = System.Diagnostics.Stopwatch.GetTimestamp();
+            Arm(_left);
+        }
+    }
+
+    public void End()
+    {
+        lock (_lock) _ended = true;
+    }
+
+    private void Arm(TimeSpan delay)
+    {
+        try { cts.CancelAfter(delay == Timeout.InfiniteTimeSpan || delay > TimeSpan.Zero ? delay : TimeSpan.FromMilliseconds(1)); }
+        catch (ObjectDisposedException) { } // the run is over
+    }
+
+    private static TimeSpan Max0(TimeSpan t) => t > TimeSpan.Zero ? t : TimeSpan.Zero;
 }

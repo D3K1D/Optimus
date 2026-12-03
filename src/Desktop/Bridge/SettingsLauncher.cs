@@ -28,6 +28,15 @@ public sealed class SettingsLauncher
         "https://claude.com/download",
     }.ToFrozenSet(StringComparer.Ordinal);
 
+    /// <summary>
+    /// m9 §21.11 item 12 (phase 6): <c>shell.openTool {tool}</c> opens one built-in Windows tool a guide step names, by its id
+    /// in <see cref="Transport.GuidePlaces"/> (exact, case-sensitive); the program is the one in the real system folder.
+    /// </summary>
+    public const string ToolMethod = "shell.openTool";
+
+    /// <summary>The tool ids <c>shell.openTool</c> accepts.</summary>
+    public static readonly FrozenSet<string> ToolIds = Transport.GuidePlaces.Tools.Select(t => t.Id).ToFrozenSet(StringComparer.Ordinal);
+
     public static readonly TimeSpan MinInterval = TimeSpan.FromSeconds(1);
 
     private readonly Action<string> _open;
@@ -46,6 +55,10 @@ public sealed class SettingsLauncher
     /// <summary><c>shell.openUrl {url}</c>: the same exact-match, rate-limited launcher for the onboarding web links.</summary>
     public static SettingsLauncher ForWebLinks(Action<string>? open = null, Func<long>? nowTicks = null) =>
         new(UrlMethod, "url", WebLinks, open, nowTicks);
+
+    /// <summary><c>shell.openTool {tool}</c>: the same exact-match, rate-limited launcher for the guide's built-in tools.</summary>
+    public static SettingsLauncher ForTools(Action<string>? open = null, Func<long>? nowTicks = null) =>
+        new(ToolMethod, "tool", ToolIds, open ?? OpenTool, nowTicks);
 
     private SettingsLauncher(string method, string param, FrozenSet<string> allowed, Action<string>? open, Func<long>? nowTicks)
     {
@@ -95,4 +108,16 @@ public sealed class SettingsLauncher
     // SourceOpener with a research source URL it has just re-validated (https, public host).
     internal static void OpenWithSystem(string uri) =>
         Process.Start(new ProcessStartInfo(uri) { UseShellExecute = true })?.Dispose();
+
+    /// <summary>
+    /// Only ever called with an allowlisted tool id: its program by full path in the real system folder (never PATH or the
+    /// working folder) with its one fixed argument. The caller logs the open and a failure.
+    /// </summary>
+    internal static void OpenTool(string id)
+    {
+        var tool = Transport.GuidePlaces.Tool(id) ?? throw new InvalidOperationException("Not a guide tool.");
+        var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, tool.Program)) { UseShellExecute = false, WorkingDirectory = Environment.SystemDirectory };
+        if (tool.Argument is not null) info.ArgumentList.Add(tool.Argument);
+        Process.Start(info)?.Dispose();
+    }
 }

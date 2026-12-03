@@ -33,4 +33,13 @@ public static class Ids
     public static string NewScan() => "scan-" + RandomHex();
     public static string NewInventory() => "inv-" + RandomHex();
     public static string RandomHex(int bytes = 8) => Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(bytes));
+
+    /// <summary>
+    /// An id for the developer log: <paramref name="id"/> when it has the shape the host makes (<paramref name="prefix"/>- and 6 to 64
+    /// lowercase hex), else "other" (an id the AI or a page wrote may hold anything, such as a name). Null → "none".
+    /// </summary>
+    public static string LogId(string? id, string prefix) =>
+        id is null ? "none"
+        : id.Length > prefix.Length + 1 && id.Length <= prefix.Length + 65 && id.StartsWith(prefix + "-", StringComparison.Ordinal)
+          && id.AsSpan(prefix.Length + 1).IndexOfAnyExcept("0123456789abcdef") < 0 && id.Length - prefix.Length - 1 >= 6 ? id : "other";
 }

@@ -152,115 +152,28 @@ public static class BrokerProgress
 }
 
 /// <summary>
-/// Host → broker, an elevated script (m9 §5.4): <c>{type:"script", version:1, nonce, planId, operationId, sha256,
-/// bytes:&lt;base64&gt;, options:{bypassPolicy}}</c>. The broker trusts none of it: it re-checks size, the one serialisation,
-/// the hash, the guard, the policy and shows the bytes' text in its own window. bypassPolicy is what the user's card said
-/// ("runs even though scripts are normally off"); the broker reads the policy itself and refuses a mismatch.
+/// One item of a read request: <c>{n, id, handlerVersion, window, command, why}</c>, every key present. A compiled check:
+/// window = whole days or null, command and why null. A command item (m9 §21.11 item 6): id "command" (the AI's own, with
+/// its why) or an entry of the admin list (its fixed text, why null), version Commands.AdminReads.Version, window null.
 /// </summary>
-public sealed record BrokerScriptRequest(string Nonce, string PlanId, string OperationId, string Sha256, byte[] Bytes, bool BypassPolicy)
+public sealed record BrokerReadCheck(int N, string Id, string HandlerVersion, int? Window, string? Command = null, string? Why = null)
 {
-    public const int Version = 1;
-    /// <summary>The script cap (§5.1: 8 KB with the BOM); the frame is far below 64 KB.</summary>
-    public const int MaxBytes = Engine.Actions.Scripts.ScriptText.MaxBytes;
-
     public JsonObject ToJson() => new()
     {
-        ["type"] = "script", ["version"] = Version, ["nonce"] = Nonce, ["planId"] = PlanId, ["operationId"] = OperationId, ["sha256"] = Sha256,
-        ["bytes"] = Convert.ToBase64String(Bytes), ["options"] = new JsonObject { ["bypassPolicy"] = BypassPolicy },
+        ["n"] = N, ["id"] = Id, ["handlerVersion"] = HandlerVersion, ["window"] = Window, ["command"] = Command, ["why"] = Why,
     };
-
-    public static bool IsScript(JsonNode? node) => node is JsonObject o && BrokerWire.Str(o["type"]) == "script";
-
-    private static readonly HashSet<string> Keys = ["type", "version", "nonce", "planId", "operationId", "sha256", "bytes", "options"];
-
-    /// <summary>Null when anything is missing, unknown, mistyped or over the size cap (strict).</summary>
-    public static BrokerScriptRequest? Parse(JsonNode? node)
-    {
-        if (node is not JsonObject o || BrokerWire.Str(o["type"]) != "script" || BrokerWire.Int(o["version"]) != Version || o.Any(kv => !Keys.Contains(kv.Key))) return null;
-        var nonce = BrokerWire.Str(o["nonce"], 64);
-        var planId = BrokerWire.Str(o["planId"], 80);
-        var operationId = BrokerWire.Str(o["operationId"], 64);
-        var sha = BrokerWire.Str(o["sha256"], 64);
-        var b64 = BrokerWire.Str(o["bytes"], (MaxBytes + 2) / 3 * 4);
-        if (nonce is null || planId is null || operationId is null || sha is null || !BrokerWire.IsHash(sha) || b64 is null) return null;
-        if (o["options"] is not JsonObject opt || opt.Count != 1 || opt["bypassPolicy"] is not JsonValue bv || !bv.TryGetValue<bool>(out var bypass)) return null;
-        byte[] bytes;
-        try { bytes = Convert.FromBase64String(b64); }
-        catch (FormatException) { return null; }
-        return bytes.Length is 0 or > MaxBytes ? null : new BrokerScriptRequest(nonce, planId, operationId, sha, bytes, bypass);
-    }
 }
 
 /// <summary>
-/// Broker → host frames of an elevated script run (m9 §5.4), each sequence-numbered from 1 with no gaps:
-/// <c>{type:"script_started", nonce, seq}</c> once the process is in its job and running; any number of
-/// <c>{type:"transcript", nonce, seq, lines:[{err, text}]}</c> (≤ 64 lines of ≤ 4096 characters each, ≤ 1 MiB of text in
-/// all, the rest only counted); and the terminal <c>{type:"script_end", nonce, seq, state:"exited"|"killed"|"not_started",
-/// exitCode, code, lines, truncated}</c>, always last, always sent (the caps leave room for it).
-/// </summary>
-public static class BrokerScriptFrames
-{
-    public const int MaxLinesPerFrame = 64, MaxLineChars = 4096, MaxTranscriptChars = 1 << 20;
-
-    public static JsonObject Started(string nonce, int seq) => new() { ["type"] = "script_started", ["nonce"] = nonce, ["seq"] = seq };
-
-    public static JsonObject Transcript(string nonce, int seq, IReadOnlyList<(bool Err, string Text)> lines) => new()
-    {
-        ["type"] = "transcript", ["nonce"] = nonce, ["seq"] = seq,
-        ["lines"] = new JsonArray([.. lines.Take(MaxLinesPerFrame).Select(l => (JsonNode?)new JsonObject { ["err"] = l.Err, ["text"] = BrokerWire.Clip(l.Text, MaxLineChars) })]),
-    };
-
-    public static JsonObject End(string nonce, int seq, string state, int? exitCode, string? code, int lines, bool truncated) => new()
-    {
-        ["type"] = "script_end", ["nonce"] = nonce, ["seq"] = seq, ["state"] = state, ["exitCode"] = exitCode, ["code"] = code, ["lines"] = lines, ["truncated"] = truncated,
-    };
-
-    /// <summary>One parsed frame for this nonce: kind started | transcript | end, or null when malformed or foreign.</summary>
-    public sealed record Frame(string Kind, int Seq, IReadOnlyList<(bool Err, string Text)> Lines, string? State, int? ExitCode, string? Code);
-
-    public static Frame? Parse(JsonNode? node, string nonce)
-    {
-        if (node is not JsonObject o || BrokerWire.Str(o["nonce"], 64) is not { } n || !BrokerProtocol.NonceEquals(n, nonce) || BrokerWire.Int(o["seq"]) is not { } seq || seq < 1)
-            return null;
-        switch (BrokerWire.Str(o["type"]))
-        {
-            case "script_started" when o.Count == 3:
-                return new Frame("started", seq, [], null, null, null);
-            case "transcript" when o.Count == 4 && o["lines"] is JsonArray { Count: > 0 and <= MaxLinesPerFrame } arr:
-                var lines = new List<(bool, string)>();
-                foreach (var item in arr)
-                {
-                    if (item is not JsonObject l || l.Count != 2 || l["err"] is not JsonValue ev || !ev.TryGetValue<bool>(out var err)
-                        || l["text"] is not JsonValue tv || !tv.TryGetValue<string>(out var text) || text.Length > MaxLineChars) return null;
-                    lines.Add((err, text));
-                }
-                return new Frame("transcript", seq, lines, null, null, null);
-            case "script_end" when o.Count == 8:
-                var state = BrokerWire.Str(o["state"]);
-                if (state is not ("exited" or "killed" or "not_started")) return null;
-                int? exit = o["exitCode"] is null ? null : BrokerWire.Int(o["exitCode"]) ?? -1;
-                return new Frame("end", seq, [], state, state == "exited" ? exit : null, BrokerWire.Clip(BrokerWire.Str(o["code"]), 64));
-            default:
-                return null;
-        }
-    }
-}
-
-/// <summary>One check of a read request: <c>{n, id, handlerVersion, window}</c>, window = whole days or null.</summary>
-public sealed record BrokerReadCheck(int N, string Id, string HandlerVersion, int? Window)
-{
-    public JsonObject ToJson() => new() { ["n"] = N, ["id"] = Id, ["handlerVersion"] = HandlerVersion, ["window"] = Window };
-}
-
-/// <summary>
-/// Host → helper, administrator checks (m9 §17.2): <c>{type:"read", version:1, nonce, requestId, checks:[{n, id,
-/// handlerVersion, window|null}]}</c>, 1–4 checks, n strictly ascending from 1 to at most 4. One connection carries one
-/// request and its type is fixed by the first frame: after a read frame the helper accepts nothing but <c>stop</c>.
-/// The helper trusts none of it: it looks every id up in its own compiled catalog and adapters.
+/// Host → helper, administrator checks (m9 §17.2): <c>{type:"read", version:2, nonce, requestId, checks:[{n, id,
+/// handlerVersion, window|null, command|null, why|null}]}</c>, 1–4 items, n strictly ascending from 1 to at most 4. One
+/// connection carries one request and its type is fixed by the first frame: after a read frame the helper accepts nothing
+/// but <c>stop</c>. The helper trusts none of it: it looks every id up in its own compiled catalog and adapters, and
+/// classifies every command again itself (m9 §21.11 item 6). Version 2 added command items.
 /// </summary>
 public sealed record BrokerReadRequest(string Nonce, string RequestId, IReadOnlyList<BrokerReadCheck> Checks)
 {
-    public const int Version = 1;
+    public const int Version = 2;
     public const int MaxChecks = Engine.Agent.AdminChecks.MaxChecksPerRequest;
 
     public JsonObject ToJson() => new()
@@ -272,7 +185,7 @@ public sealed record BrokerReadRequest(string Nonce, string RequestId, IReadOnly
     public static bool IsRead(JsonNode? node) => node is JsonObject o && BrokerWire.Str(o["type"]) == "read";
 
     private static readonly HashSet<string> Keys = ["type", "version", "nonce", "requestId", "checks"];
-    private static readonly HashSet<string> CheckKeys = ["n", "id", "handlerVersion", "window"];
+    private static readonly HashSet<string> CheckKeys = ["n", "id", "handlerVersion", "window", "command", "why"];
 
     public static bool IsValidRequestId(string? id) => id is not null && BrokerWire.IsRequestId(id);
 
@@ -303,8 +216,12 @@ public sealed record BrokerReadRequest(string Nonce, string RequestId, IReadOnly
                 if (BrokerWire.Int(c["window"]) is not { } w || w is < 1 or > 3650) return null;
                 window = w;
             }
+            // m9 §21.11 item 6: a command item's text and reason; their meaning is the helper's to check (AdminReads.ShapeError).
+            string? command = null, why = null;
+            if (c["command"] is not null && (command = BrokerWire.Str(c["command"], Engine.Commands.CommandClassifier.MaxTextLength)) is null) return null;
+            if (c["why"] is not null && (why = BrokerWire.Str(c["why"], Engine.Commands.AdminReads.MaxWhy)) is null) return null;
             last = nn;
-            checks.Add(new BrokerReadCheck(nn, id, version, window));
+            checks.Add(new BrokerReadCheck(nn, id, version, window, command, why));
         }
         return new BrokerReadRequest(nonce, requestId, checks);
     }
@@ -547,4 +464,52 @@ public static partial class BrokerProtocol
 
     [GeneratedRegex("^[0-9a-f]{64}$")]
     private static partial Regex NonceRegex();
+}
+
+/// <summary>
+/// The broker's process exit codes, read by the host from the process handle (m9 §20.12): a helper that ends without an
+/// answer is told apart from one that may have written. The helper's deliberate codes are a distinctive block
+/// (0x4F50–0x4F56) that nothing produces by accident: a process ended from outside (Task Manager's End task and most kill
+/// tools hand back 1), a crash code, 0, or anything unknown says nothing about what it did, so it counts as "may have
+/// written". Only the block's nothing-written values ever prove nothing was written.
+/// </summary>
+public static class BrokerExit
+{
+    /// <summary>At least one step was started (or a script's runner was asked to start): a write may have happened.</summary>
+    public const int Wrote = 0x4F50;
+    /// <summary>The session ended without starting any write (a refusal, a cancel, a read).</summary>
+    public const int NothingWritten = 0x4F51;
+    /// <summary>The command line was not exactly --pipe NAME --nonce HEX: nothing was read or written.</summary>
+    public const int BadArguments = 0x4F52;
+    /// <summary>An exception once the session had started: a write may have happened.</summary>
+    public const int Exception = 0x4F53;
+    /// <summary>The pipe's server is not the installed host beside the helper: no answer, nothing read or written.</summary>
+    public const int ServerMismatch = 0x4F54;
+    /// <summary>The pipe's server is in another Windows session: no answer, nothing read or written.</summary>
+    public const int SessionMismatch = 0x4F55;
+    /// <summary>The helper failed before it read any request (connecting, its own identity): nothing read or written.</summary>
+    public const int SetupFailed = 0x4F56;
+
+    /// <summary>The exit code of a session that ended with <paramref name="code"/>; <paramref name="wrote"/>: something was written.</summary>
+    public static int Of(string code, bool wrote) => wrote ? Wrote : code switch
+    {
+        "server_mismatch" => ServerMismatch,
+        "session_mismatch" => SessionMismatch,
+        _ => NothingWritten,
+    };
+
+    /// <summary>
+    /// The not-started code for a helper that exited without an answer, when its exit code proves nothing was written; null
+    /// when it may have written (Wrote, Exception, and every code outside the block: 0, 1, crash codes, anything unknown, or
+    /// no exit seen). <paramref name="requestSent"/>: false only while the host has not written the request frame, so the helper
+    /// had no request to write from and any exit is not started (broker_exited); true from the moment the frame is written.
+    /// </summary>
+    public static string? NothingWrittenCode(int? exitCode, bool requestSent) => exitCode switch
+    {
+        BadArguments => "bad_request",
+        ServerMismatch => "server_mismatch",
+        SessionMismatch => "session_mismatch",
+        NothingWritten or SetupFailed => "broker_exited",
+        _ => requestSent ? null : "broker_exited",
+    };
 }

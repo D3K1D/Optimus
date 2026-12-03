@@ -63,7 +63,7 @@ function loadApp(R, storage) {
   const ctx = vm.createContext({ window, document, navigator: {}, console, crypto, setTimeout, clearTimeout, setInterval, clearInterval,
     requestAnimationFrame: () => 0, cancelAnimationFrame() {} });
   window.window = window;
-  for (const f of ['components.js', 'connection-state.js', 'bench.js', 'report-problem.js', 'fix-plan.js', 'app-flow.js']) vm.runInContext(src(f), ctx, { filename: f });
+  for (const f of ['components.js', 'checklist.js', 'commands-ui.js', 'connection-state.js', 'bench.js', 'report-problem.js', 'fix-plan.js', 'removal.js', 'app-flow.js']) vm.runInContext(src(f), ctx, { filename: f });
   return window.OptTool;
 }
 function all(n, out = []) {
@@ -78,7 +78,8 @@ function all(n, out = []) {
 // The fixture as the host would be at start: a finished report; permissions set (changes fix, administrator rights as
 // asked); the administrator flag as asked.
 async function preparedBackend(o) {
-  const be = createFixtureAdapter({ fixture, extras, storage: memStore(), timeScale: 0.01 });
+  // o.adminReleased: pins the release switch (m9 §20.10; unset: the fixture's mirror of the host's AdminRightsReleased).
+  const be = createFixtureAdapter({ fixture, extras, storage: memStore(), timeScale: 0.01, adminReleased: o.adminReleased == null ? null : o.adminReleased });
   const ob = await be.call('onboarding.get');
   await be.call('onboarding.save', { expectedRevision: ob.revision, patch: { uses: ['Gaming'], inventoryConsent: 'skipped', provider: { value: 'local', label: 'Local only' }, step: 'complete' } });
   const fin = new Promise((r) => { const off = be.onEvent((e) => { if (e.type === 'scan.finished') { off(); r(e); } }); });
@@ -87,7 +88,7 @@ async function preparedBackend(o) {
   if (o.flag) await be.call('fixture.setAdminAvailable', { available: true });
   const p = await be.call('ai.getPermissions');
   const rec = JSON.parse(JSON.stringify(p.permissions));
-  rec.set = true; rec.do.changes = o.changes || 'fix'; rec.do.admin = !!o.admin;
+  rec.set = true; rec.do.change = (o.changes || 'fix') !== 'off'; rec.do.admin = !!o.admin; // m9 §21.11 item 11
   await be.call('ai.setPermissions', { idempotencyKey: key(), revision: p.permissions.revision, permissions: rec });
   return be;
 }
@@ -253,8 +254,10 @@ test('plan in the card: Not now declines; the card is back to normal', async () 
   await app.until(() => !fixOf(app, cid), 'back to normal');
 });
 
-test('leftOut: an administrator step left out shows as such in the plan (not available in this version)', async () => {
-  const app = await startApp();
+// m9 §20.10: administrator rights released. A step left out because the permission is off reads as off; the old
+// "not available in this version" reason only with the switch pinned off.
+for (const [released, want] of [[null, 'off'], [false, 'unavailable']]) test('leftOut: an administrator step left out shows as such in the plan (' + (released === false ? 'switch off: not available in this version' : 'released: the permission is off') + ')', async () => {
+  const app = await startApp({ adminReleased: released });
   const cid = await fixFirstCard(app, 'hold');
   const args = { title: 'Quieter after sign-in', why: 'SysMain and tips keep the PC busy.', steps: [
     { actionId: 'service.disable', targetRef: { evidenceId: 'ev-fx-svc-sysmain' }, parameters: { stop: false } },
@@ -265,7 +268,7 @@ test('leftOut: an administrator step left out shows as such in the plan (not ava
   await app.until(() => stateOf(app, cid) === 'plan' && fixOf(app, cid).plan, 'the plan');
   const lo = fixOf(app, cid).plan.leftOut;
   assert.equal(lo.length, 1);
-  assert.equal(lo[0].reason, 'unavailable');
+  assert.equal(lo[0].reason, want);
   assert.ok(lo[0].label);
 });
 
@@ -379,7 +382,7 @@ test('nothing to fix: the note and Close → fix.dismiss; no fix: Try again asks
 });
 
 /* ---------- administrator checks ---------- */
-test('checks in a card: ask → Not now (declined, the AI goes on: working with Checks skipped) → a new request waits (cooldown) → ask at 0 → running → working', async () => {
+test('checks in a card: ask → Not now (declined, the AI goes on: working with Checks skipped) → a new request asks at once (no cooldown, §21.11 item 8) → running → working', async () => {
   const app = await startApp({ flag: true, admin: true });
   const cid = await fixFirstCard(app, 'hold');
   const tid = app.taskId();
@@ -401,12 +404,10 @@ test('checks in a card: ask → Not now (declined, the AI goes on: working with 
   await app.until(() => stateOf(app, cid) === 'working', 'working');
   await app.inner.call('fixture.agentTool', { taskId: tid, tool: 'run_diagnostic', args: { diagnosticId: 'storage.health' } });
   await app.inner.call('fixture.finishTurn', { taskId: tid });
-  await app.until(() => stateOf(app, cid) === 'checks' && fixOf(app, cid).checksState === 'wait', 'wait');
+  await app.until(() => stateOf(app, cid) === 'checks' && fixOf(app, cid).checksState === 'ask', 'ask at once');
   f = fixOf(app, cid);
-  assert.ok(f.secondsLeft > 0 && f.secondsLeft <= 60, 'seconds left from retryAt: ' + f.secondsLeft);
+  assert.equal(f.secondsLeft, undefined, 'no wait');
   assert.deepEqual(f.checks, ['Disk health']);
-  await app.inner.call('fixture.endCooldown', {});
-  await app.until(() => fixOf(app, cid).checksState === 'ask', 'back to ask');
   await app.inner.call('fixture.setChecksResult', { mode: 'complete', hold: true });
   mark = app.calls.length;
   fixOf(app, cid).onRunChecks();
@@ -419,6 +420,23 @@ test('checks in a card: ask → Not now (declined, the AI goes on: working with 
   await app.until(() => stateOf(app, cid) === 'working' && fixOf(app, cid).checksResult === 'done', 'the AI goes on with the results');
 });
 
+// §21 batch B item 4 (design AdminRights / FixMoreStates): each way the checks end has its own line in the card's working
+// state: declined → Checks skipped; failed → the helper case (here broker_missing); timeout → its case tooLong (v93).
+for (const [mode, result, cause] of [['declined', 'declined', undefined], ['failed', 'failed', 'helperMissing'], ['timeout', 'failed', 'tooLong']]) {
+  test('checks in a card end ' + mode + ': working shows its own line (checksResult ' + result + ')', async () => {
+    const app = await startApp({ flag: true, admin: true });
+    const cid = await fixFirstCard(app, 'hold');
+    const tid = app.taskId();
+    await app.inner.call('fixture.agentTool', { taskId: tid, tool: 'run_diagnostic', args: { diagnosticId: 'storage.health' } });
+    await app.inner.call('fixture.finishTurn', { taskId: tid });
+    await app.until(() => stateOf(app, cid) === 'checks' && fixOf(app, cid).checksState === 'ask', 'the request in the card');
+    if (mode === 'declined') fixOf(app, cid).onDeclineChecks();
+    else { await app.inner.call('fixture.setChecksResult', { mode }); fixOf(app, cid).onRunChecks(); }
+    await app.until(() => stateOf(app, cid) === 'working' && fixOf(app, cid).checksResult === result, 'working, ' + result);
+    assert.equal(fixOf(app, cid).checksCause, cause);
+  });
+}
+
 // A request beside the chat (no card): asked outside a fix turn.
 async function sideRequest(app, id = 'security.encryption') {
   const r = await app.inner.call('fixture.agentTool', { taskId: app.taskId(), tool: 'run_diagnostic', args: { diagnosticId: id } });
@@ -427,7 +445,9 @@ async function sideRequest(app, id = 'security.encryption') {
   return app.find(app.OT.AdminChecks).props;
 }
 const side = (app) => (app.find(app.OT.AdminChecks) || {}).props || null;
-for (const [mode, want] of [['complete', ['done', undefined]], ['failed', ['failed', 'failed']], ['timeout', ['failed', 'timeout']], ['declined', ['declined', undefined]]]) {
+// m9 §20.12: the fixture's failed checks end with broker_missing and its timeout as timeout; the host's case (adminCase)
+// is the cause: helperMissing and tooLong (design v93).
+for (const [mode, want] of [['complete', ['done', undefined]], ['failed', ['failed', 'helperMissing']], ['timeout', ['failed', 'tooLong']], ['declined', ['declined', undefined]]]) {
   test(`checks beside the chat: Run checks → running → ${want.join(' / ')}`, async () => {
     const app = await startApp({ flag: true, admin: true });
     const p = await sideRequest(app);
@@ -471,12 +491,16 @@ test('checks beside the chat: Not now declines; a new question puts the ended re
 });
 
 /* ---------- permissions ---------- */
-test('permissions: the administrator row is disabled while not available (flag off), on the page and the pairing panel; enabled with the flag', async () => {
-  const app = await startApp();
+test('permissions (m9 §20.10): released, the administrator row is enabled; disabled only with the switch pinned off (and enabled there with the flag)', async () => {
+  const rel = await startApp();
+  rel.find(rel.OT.PermissionsSummary).props.onChange();
+  await rel.settle(200);
+  assert.equal(rel.find(rel.OT.PermissionsPanel).props.adminUnavailable, false, 'released: never "not available"');
+  const app = await startApp({ adminReleased: false });
   app.find(app.OT.PermissionsSummary).props.onChange();
   await app.settle(200);
   assert.equal(app.find(app.OT.PermissionsPanel).props.adminUnavailable, true);
-  const on = await startApp({ flag: true, admin: true });
+  const on = await startApp({ adminReleased: false, flag: true, admin: true });
   on.find(on.OT.PermissionsSummary) && assert.match(on.find(on.OT.PermissionsSummary).props.text, /can ask for administrator rights/);
   on.find(on.OT.PermissionsSummary).props.onChange();
   await on.settle(200);

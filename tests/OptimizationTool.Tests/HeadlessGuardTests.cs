@@ -32,7 +32,7 @@ public sealed class HeadlessGuardTests : IDisposable
     [InlineData("tool_use", "Bash", "tool_use")]
     [InlineData("tool_use", "WebFetch", "tool_use")]
     [InlineData("tool_use", "mcp__other__read", "tool_use server other")]
-    [InlineData("tool_use", "mcp__some_apps__web_run", "tool_use server some_apps")]
+    [InlineData("tool_use", "mcp__some_apps__web_run", "tool_use server other")] // only our own server is named
     [InlineData("tool_use", "mcp__optimization-tool", "tool_use")] // no tool part: not ours
     [InlineData("server_tool_use", "web_search", "server_tool_use")]
     public void ClaudeGuard_BlocksAnyToolButOurs(string type, string name, string logged)
@@ -102,7 +102,7 @@ public sealed class HeadlessGuardTests : IDisposable
         { """{"type":"system","subtype":"task_progress","detail":{"steps":[{"type":"tool_use","id":"t9","name":"Bash","input":{}}]}}""", "system task_progress" },
         { """{"type":"rate_limit_event","info":{"type":"server_tool_use","name":"web_search"}}""", "event rate_limit_event" },
         { """{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","name":"mcp__optimization-tool__get_cards"}}}""", "event stream_event" },
-        { """{"type":"assistant_partial","message":{"content":[{"type":"text","text":"x"}]}}""", "event assistant_partial" },
+        { """{"type":"assistant_partial","message":{"content":[{"type":"text","text":"x"}]}}""", "event other" }, // an unknown event type is never named
         { "{\"type\":\"rate_limit_event\",\"pad\":\"" + new string('x', StreamShape.MaxEventChars) + "\"}", "event rate_limit_event too large" },
     };
 
@@ -177,6 +177,6 @@ public sealed class HeadlessGuardTests : IDisposable
         Assert.True(killed);
         Assert.DoesNotContain(c.Events, e => e.Str("stream") == "task:" + taskId && e.Str("type") == "agent.message");
         SchemaTests.AssertValid("event", turn);
-        Assert.Equal(8, /* m9 §17.6: a cut-off run keeps its reserved allowance */ (await c.Call("agent.get", new JsonObject { ["taskId"] = taskId }))["used"]!["turns"]!.GetValue<long>());
+        Assert.Equal(16, /* m9 §17.6, §21.11 item 8: a cut-off run keeps its reserved allowance */ (await c.Call("agent.get", new JsonObject { ["taskId"] = taskId }))["used"]!["turns"]!.GetValue<long>());
     }
 }

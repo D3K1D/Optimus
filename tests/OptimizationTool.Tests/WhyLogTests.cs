@@ -139,6 +139,33 @@ public sealed class WhyLogTests : IDisposable
     }
 
     [Fact]
+    public async Task Research_logs_the_observed_sources_cap_once_with_counts_only()
+    {
+        var cli = new FakeCli();
+        var researcher = Researcher(cli, Client());
+        var searches = 6;
+        cli.Script = (_, line, _) =>
+        {
+            foreach (var l in ResearchTraceTests.Replay(searches)) line(l);
+            return Task.FromResult(new CliExit(0, ""));
+        };
+
+        // The check-up's six searches fit the cap: no line.
+        var answer = await researcher.ResearchAsync(Claude, Call(), default);
+        Assert.Equal(120, answer.Observed.Count);
+        Assert.DoesNotContain("[" + ErrorSites.ResearchCliObservedCapped + "]", Log(), StringComparison.Ordinal);
+
+        // A call without a kill limit that searches 11 times: one line, counts only.
+        searches = 11;
+        answer = await researcher.ResearchAsync(Claude, Call() with { KillAboveSearches = 0 }, default);
+        Assert.Equal(200, answer.Observed.Count);
+        AssertLine(ErrorSites.ResearchCliObservedCapped, "research: headless observed sources capped cap=200 dropped=20 searches=11");
+        Assert.DoesNotContain("https://", Log(), StringComparison.Ordinal);
+        Assert.DoesNotContain("steam", Log(), StringComparison.OrdinalIgnoreCase);
+        AssertClean();
+    }
+
+    [Fact]
     public void The_scrubber_still_hides_a_path_or_name_if_one_is_ever_written()
     {
         var echo = new StringWriter();
@@ -205,5 +232,143 @@ public sealed class WhyLogTests : IDisposable
         await AgentSetup.TaskEvent(c, taskId, "agent.turn", t => t.Str("status") == "failed" && t.Str("code") == "unavailable");
         AssertLine(ErrorSites.ChatNotStarted, $"chat: task {taskId} headless run did not start reason=other");
         AssertClean();
+    }
+
+    // Codex review (M9): a stream names its own tools, servers and events, so a name may itself be private (an address, an
+    // account or PC name inside an identifier, a path-like name). Only listed names are ever logged (StreamLogNames).
+    private static readonly string[] PrivateNames = ["192.168.1.23", FakeUser + "-backup", "Users." + FakeUser + ".Documents", "fe80--1"];
+
+    private static string ToolUse(string id, string name) => new JsonObject
+    {
+        ["type"] = "assistant",
+        ["message"] = new JsonObject { ["content"] = new JsonArray(new JsonObject { ["type"] = "tool_use", ["id"] = id, ["name"] = name, ["input"] = new JsonObject() }) },
+    }.ToJsonString();
+
+    /// <summary>A status event of type <paramref name="type"/> (and subtype) that carries a tool call, which the guards kill.</summary>
+    private static string CarryingEvent(string type, string? subtype)
+    {
+        var e = new JsonObject { ["type"] = type };
+        if (subtype is not null) e["subtype"] = subtype;
+        e["x"] = new JsonObject { ["type"] = "tool_use", ["name"] = "Bash" };
+        return e.ToJsonString();
+    }
+
+    private void ClearLog() { lock (_echo) _echo.GetStringBuilder().Clear(); }
+
+    private void AssertNoPrivateName()
+    {
+        AssertClean();
+        var log = Log();
+        foreach (var bad in new[] { "192.168", "Users.", "fe80" }) Assert.DoesNotContain(bad, log, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Research_never_logs_a_private_looking_tool_server_or_event_name()
+    {
+        var cli = new FakeCli();
+        var callback = new List<string>();
+        var researcher = new HeadlessResearcher(cli, _dir, _ => Client(), _ => null, m => { lock (callback) callback.Add(m); });
+        void AssertCallback(string logged)
+        {
+            string all;
+            lock (callback) { all = string.Join('\n', callback); callback.Clear(); }
+            Assert.Contains($"research call stopped: tool blocked ({logged[5..]})", all, StringComparison.Ordinal);
+            foreach (var bad in new[] { "192.168", "Users.", "fe80", FakeUser }) Assert.DoesNotContain(bad, all, StringComparison.OrdinalIgnoreCase);
+        }
+        foreach (var name in PrivateNames)
+        {
+            foreach (var (tool, logged) in new[] { (name, "what=tool_use other"), ("mcp__" + name + "__read", "what=tool_use mcp__other"),
+                         ("mcp__optimization-tool__" + name, "what=tool_use mcp__other") })
+            {
+                ClearLog();
+                cli.Script = (_, line, ct) =>
+                {
+                    line(Init);
+                    line(ToolUse("toolu_1", tool));
+                    ct.ThrowIfCancellationRequested();
+                    return Task.FromResult(new CliExit(0, ""));
+                };
+                var ex = await Assert.ThrowsAsync<ProviderException>(() => researcher.ResearchAsync(Claude, Call(), default));
+                Assert.Equal("tool_blocked", ex.Code);
+                AssertLine(ErrorSites.ResearchCliToolBlocked, "research: headless call stopped reason=tool_blocked " + logged);
+                AssertCallback(logged);
+                AssertNoPrivateName();
+            }
+
+            // An event or a system subtype named like that, carrying a call: logged as other.
+            foreach (var (ev, logged) in new[] { (CarryingEvent(name, null), "what=event other"), (CarryingEvent("system", name), "what=system other") })
+            {
+                ClearLog();
+                cli.Script = (_, line, ct) => { line(Init); line(ev); ct.ThrowIfCancellationRequested(); return Task.FromResult(new CliExit(0, "")); };
+                var ex = await Assert.ThrowsAsync<ProviderException>(() => researcher.ResearchAsync(Claude, Call(), default));
+                Assert.Equal("tool_blocked", ex.Code);
+                AssertLine(ErrorSites.ResearchCliToolBlocked, "research: headless call stopped reason=tool_blocked " + logged);
+                AssertCallback(logged);
+                AssertNoPrivateName();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Chat_never_logs_a_private_looking_tool_server_or_event_name()
+    {
+        var claude = Path.Combine(_dir, "claude.exe");
+        File.WriteAllText(claude, "");
+        var cli = new FakeCli();
+        var callback = new List<string>();
+        await using var host = TestHost.StartAgent(Options(cli), log: m => { lock (callback) callback.Add(m); });
+        var c = await host.ConnectAsync(minor: 4);
+        var reportId = await AgentSetup.Report(c);
+        await c.Call("provider.setClient", new JsonObject { ["kind"] = "claude_code_mcp", ["path"] = claude, ["signedIn"] = true });
+        var taskId = (await AgentSetup.StartTask(c, reportId, "claude_code_mcp")).Str("taskId");
+
+        var lines = new List<(string Line, string Logged)>();
+        foreach (var name in PrivateNames)
+        {
+            lines.Add((ToolUse("t1", "mcp__" + name + "__x"), "what=tool_use server other"));
+            lines.Add((CarryingEvent(name, null), "what=event other"));
+        }
+        foreach (var (emitLine, logged) in lines)
+        {
+            ClearLog();
+            cli.Script = async (_, emit, ct) =>
+            {
+                emit(emitLine);
+                await Task.Delay(Timeout.Infinite, ct);
+                return new CliExit(0, "");
+            };
+            await AgentSetup.Ask(c, taskId, "Search the web");
+            var turn = await AgentSetup.TaskEvent(c, taskId, "agent.turn", t => t.Str("status") is "finished" or "failed");
+            Assert.Equal("tool_blocked", turn["payload"].Str("code"));
+            var expected = $"chat: task {taskId} headless run stopped reason=tool_blocked {logged}";
+            // The turn event above may be the previous run's; wait for this run's line (one per run).
+            for (var w = 0; w < 500 && !Log().Contains(expected, StringComparison.Ordinal); w++) await Task.Delay(10);
+            AssertLine(ErrorSites.ChatToolBlocked, expected);
+            // The callback line beside it (host.log at Info) carries the same listed words.
+            string all;
+            lock (callback) { all = string.Join('\n', callback); callback.Clear(); }
+            Assert.Contains($"headless run stopped: tool blocked ({logged[5..]})", all, StringComparison.Ordinal);
+            foreach (var bad in new[] { "192.168", "Users.", "fe80", FakeUser }) Assert.DoesNotContain(bad, all, StringComparison.OrdinalIgnoreCase);
+            AssertNoPrivateName();
+            for (var i = 0; i < 500 && host.Server.Engine.Agent.HasActiveWork; i++) await Task.Delay(10);
+        }
+    }
+
+    [Fact]
+    public void Stream_log_names_are_a_fixed_list()
+    {
+        Assert.Equal("Bash", StreamLogNames.Tool("Bash"));
+        Assert.Equal("get_cards", StreamLogNames.Tool("get_cards"));
+        Assert.Equal("mcp__optimization-tool__get_cards", StreamLogNames.Tool("mcp__optimization-tool__get_cards"));
+        Assert.Equal("optimization-tool", StreamLogNames.Server("optimization-tool"));
+        Assert.Equal("tool_use", StreamLogNames.Word("tool_use"));
+        foreach (var name in PrivateNames.Append(Environment.UserName).Append(Environment.MachineName).Append("bash").Append(""))
+        {
+            Assert.Equal("other", StreamLogNames.Tool(name));
+            Assert.Equal("other", StreamLogNames.Server(name));
+            Assert.Equal("other", StreamLogNames.Word(name));
+            Assert.Equal("mcp__other", StreamLogNames.Tool("mcp__" + name + "__x"));
+        }
+        Assert.Equal("other", StreamLogNames.Tool(null));
     }
 }

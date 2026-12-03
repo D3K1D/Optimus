@@ -11,6 +11,8 @@ public sealed class DisplayRefreshRule : IRule
     public const int MinGapHz = 5;
 
     public string Id => "display.below_max_refresh";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Manual("a display mode change stays with the user in this round");
     public string Version => "1.0.0";
     public string Category => "customization";
     public IReadOnlyList<string> Inputs { get; } = ["win.custom.display"];

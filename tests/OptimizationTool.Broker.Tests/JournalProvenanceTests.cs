@@ -473,7 +473,7 @@ public sealed class JournalProvenanceTests : IDisposable
     }
 
     [Fact]
-    public void A_lock_held_by_another_broker_past_the_timeout_fails_closed_and_writes_nothing()
+    public void A_lock_held_by_another_broker_past_the_timeout_is_busy_and_writes_nothing()
     {
         var journal = Journal();
         new FileNonceLedger(journal).TryConsume(Kit.Nonce('0'));
@@ -485,7 +485,7 @@ public sealed class JournalProvenanceTests : IDisposable
         using (var other = _folder.TryHoldLock(LockPath)) // another broker, holding it throughout
         {
             Assert.NotNull(other);
-            Assert.Equal(NonceConsume.Failed, ledger.TryConsume(Kit.Nonce('a')));
+            Assert.Equal(NonceConsume.Busy, ledger.TryConsume(Kit.Nonce('a'))); // m9 §20.12: journal_busy, apart from journal_failed
         }
 
         Assert.True(slept > 1); // it retried, with short waits, before giving up
@@ -557,7 +557,7 @@ public sealed class JournalProvenanceTests : IDisposable
     }
 
     [Fact]
-    public void Provisioning_while_another_broker_holds_the_lock_fails_closed_past_the_bound_and_moves_nothing()
+    public void Provisioning_while_another_broker_holds_the_lock_is_busy_past_the_bound_and_moves_nothing()
     {
         const string id = "rcpt-00000000000000ad";
         TrustedRoot();
@@ -570,9 +570,9 @@ public sealed class JournalProvenanceTests : IDisposable
         using (var other = _folder.TryHoldLock(LockPath)) // another broker, holding it throughout
         {
             Assert.NotNull(other);
-            Assert.Throws<IOException>(journal.EnsureDirectory);
+            Assert.Throws<JournalBusyException>(journal.EnsureDirectory); // an IOException, told apart (m9 §20.12)
             Assert.True(slept > 1 && clock.Elapsed >= TimeSpan.FromSeconds(3) && clock.Elapsed < TimeSpan.FromSeconds(4)); // waited, then gave up
-            Assert.Equal(NonceConsume.Failed, new FileNonceLedger(journal).TryConsume(Kit.Nonce('a'))); // the request: journal_failed
+            Assert.Equal(NonceConsume.Busy, new FileNonceLedger(journal).TryConsume(Kit.Nonce('a'))); // the request: journal_busy
         }
 
         Assert.False(File.Exists(KeyPath)); // nothing written
@@ -653,13 +653,13 @@ public sealed class JournalProvenanceTests : IDisposable
     }
 
     [Fact]
-    public void The_script_runs_root_is_a_trusted_chain_too()
+    public void A_work_root_under_ProgramData_is_a_trusted_chain_too()
     {
-        var runs = Path.Combine(_base, "OptimizationTool", "script-runs", "parse");
+        var runs = Path.Combine(_base, "OptimizationTool", "work", "parse");
         Directory.CreateDirectory(runs); // made by the user first
         File.WriteAllText(Path.Combine(runs, "planted.ps1"), "x");
 
-        var hold = BrokerRunFolders.Trusted(_folder, _base)(runs);
+        var hold = TrustedChain.Open(_folder, _base, runs);
 
         Assert.Single(Retired(_base, "OptimizationTool"));
         Assert.True(TrustPolicy.IsTrustedFolder(_folder.FactsOf(runs)!));
@@ -667,6 +667,6 @@ public sealed class JournalProvenanceTests : IDisposable
         Assert.True(_folder.IsHeld(runs));
         hold.Dispose();
         Assert.False(_folder.IsHeld(runs));
-        Assert.Throws<IOException>(() => BrokerRunFolders.Trusted(_folder, _base)(Path.Combine(Path.GetTempPath(), "elsewhere")));
+        Assert.Throws<IOException>(() => TrustedChain.Open(_folder, _base, Path.Combine(Path.GetTempPath(), "elsewhere")));
     }
 }

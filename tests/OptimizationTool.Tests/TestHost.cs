@@ -27,13 +27,19 @@ public sealed class TestHost : IAsyncDisposable
         Server = HostServer.Start(options);
     }
 
+    /// <summary>
+    /// m9 §20.10: test hosts pin the release switch to false (the flags gate) unless a test asks otherwise, so the flag tests
+    /// keep testing the gated path whatever the compiled switch says; null takes the compiled switch.
+    /// </summary>
+    public const bool PinnedAdminRelease = false;
+
     public static string NewDataDir() => Path.Combine(Path.GetTempPath(), "ot-tests", Guid.NewGuid().ToString("N"));
 
     /// <summary>A fixture-source host (M1 behaviour).</summary>
     public static TestHost Start(double speed = 0, string? dataDir = null, TimeSpan? idle = null) =>
         new(new HostOptions
         {
-            DataDir = dataDir ?? NewDataDir(), PipeName = NewPipeName(), FixtureSpeed = speed, IdleExit = idle, DevAllowAnyClient = true,
+            DataDir = dataDir ?? NewDataDir(), PipeName = NewPipeName(), FixtureSpeed = speed, IdleExit = idle, DevAllowAnyClient = true, AdminRightsReleased = PinnedAdminRelease,
         }, dataDir is null);
 
     /// <summary>A module-source host (M2) over the given modules.</summary>
@@ -43,29 +49,33 @@ public sealed class TestHost : IAsyncDisposable
         {
             DataDir = dataDir ?? NewDataDir(), PipeName = NewPipeName(), Modules = modules, IdleExit = null,
             Time = time ?? TimeProvider.System, CollectorOptions = collectorOptions ?? new CollectorOptions(),
-            ScanDeadline = scanDeadline ?? TimeSpan.FromSeconds(120), DevAllowAnyClient = true, DisplayLanguage = displayLanguage,
+            ScanDeadline = scanDeadline ?? TimeSpan.FromSeconds(120), DevAllowAnyClient = true, DisplayLanguage = displayLanguage, AdminRightsReleased = PinnedAdminRelease,
         }, dataDir is null);
 
     /// <summary>An M3 host: modules (or the fixture when null), agent options, any agent image allowed unless told otherwise.</summary>
     public static TestHost StartAgent(OptimizationTool.Engine.Agent.AgentOptions agent, IReadOnlyList<IAuditModule>? modules = null,
-        TimeProvider? time = null, bool devAllowAnyAgent = true, Action<string>? log = null, string? dataDir = null, bool devAllowAnyClient = true) =>
+        TimeProvider? time = null, bool devAllowAnyAgent = true, Action<string>? log = null, string? dataDir = null, bool devAllowAnyClient = true,
+        bool? adminReleased = PinnedAdminRelease) =>
         new(new HostOptions
         {
             DataDir = dataDir ?? NewDataDir(), PipeName = NewPipeName(), Modules = modules, IdleExit = null,
             Time = time ?? TimeProvider.System, Agent = agent, DevAllowAnyAgent = devAllowAnyAgent, DevAllowAnyClient = devAllowAnyClient, Log = log,
+            AdminRightsReleased = adminReleased,
         }, dataDir is null);
 
     /// <summary>An M4 host: fake action handlers (no real writes), optional audit modules, elevation and firewall switch.</summary>
     public static TestHost StartActions(IReadOnlyList<OptimizationTool.Engine.Actions.IActionModule> actions, IReadOnlyList<IAuditModule>? modules = null,
         OptimizationTool.Engine.Actions.IElevation? elevation = null, bool enableFirewall = false, TimeProvider? time = null,
         OptimizationTool.Engine.Agent.AgentOptions? agent = null, OptimizationTool.Engine.Actions.Scripts.ScriptOptions? scripts = null, Action<string>? log = null,
-        bool enableAdmin = false, TimeSpan? settingTimeout = null, IDisplayLanguage? displayLanguage = null) =>
+        bool enableAdmin = false, TimeSpan? settingTimeout = null, IDisplayLanguage? displayLanguage = null, bool? adminReleased = PinnedAdminRelease,
+        OptimizationTool.Engine.Commands.CommandStepOptions? commandSteps = null) =>
         new(new HostOptions
         {
             DataDir = NewDataDir(), PipeName = NewPipeName(), Modules = modules ?? [], IdleExit = null, Time = time ?? TimeProvider.System,
             Agent = agent ?? new OptimizationTool.Engine.Agent.AgentOptions(), DevAllowAnyAgent = true, DevAllowAnyClient = true,
             ActionModules = actions, Elevation = elevation, EnableFirewallHandler = enableFirewall, EnableAdminActions = enableAdmin, Scripts = scripts ?? new(), Log = log,
-            SettingTimeout = settingTimeout ?? TimeSpan.FromSeconds(90), DisplayLanguage = displayLanguage,
+            SettingTimeout = settingTimeout ?? TimeSpan.FromSeconds(90), DisplayLanguage = displayLanguage, AdminRightsReleased = adminReleased,
+            CommandSteps = commandSteps ?? new(),
         }, true);
 
     /// <summary>An M6a host: benchmark fakes (no workload ever runs), optional agent, audit modules (fixture when null) and actions.</summary>
@@ -75,7 +85,7 @@ public sealed class TestHost : IAsyncDisposable
         new(new HostOptions
         {
             DataDir = dataDir ?? NewDataDir(), PipeName = NewPipeName(), Modules = modules, IdleExit = null, FixtureSpeed = speed,
-            Agent = agent ?? new OptimizationTool.Engine.Agent.AgentOptions(), DevAllowAnyAgent = true, DevAllowAnyClient = true, ActionModules = actions ?? [], Bench = bench,
+            Agent = agent ?? new OptimizationTool.Engine.Agent.AgentOptions(), DevAllowAnyAgent = true, DevAllowAnyClient = true, ActionModules = actions ?? [], Bench = bench, AdminRightsReleased = PinnedAdminRelease,
         }, dataDir is null);
 
     private static string NewPipeName() => "OptimizationTool.test." + Guid.NewGuid().ToString("N");
@@ -91,7 +101,7 @@ public sealed class TestHost : IAsyncDisposable
             Time = _template.Time, CollectorOptions = _template.CollectorOptions, ScanDeadline = _template.ScanDeadline,
             Agent = _template.Agent, DevAllowAnyAgent = _template.DevAllowAnyAgent, DevAllowAnyClient = _template.DevAllowAnyClient, Log = _template.Log,
             ActionModules = _template.ActionModules, Elevation = _template.Elevation, EnableFirewallHandler = _template.EnableFirewallHandler,
-            EnableAdminActions = _template.EnableAdminActions,
+            EnableAdminActions = _template.EnableAdminActions, AdminRightsReleased = _template.AdminRightsReleased,
             Bench = _template.Bench, Scripts = _template.Scripts, DisplayLanguage = _template.DisplayLanguage,
         });
     }
@@ -151,7 +161,8 @@ public sealed class Client
     public async Task<JsonRpcException> Fails(string method, JsonObject? p = null) =>
         await Assert.ThrowsAsync<JsonRpcException>(() => Rpc.CallAsync(method, p ?? []));
 
-    public async Task<JsonObject> WaitForEvent(Func<JsonObject, bool> match, int timeoutMs = 10000)
+    /// <summary>The first recorded event that matches; the deadline only bounds a failure (parallel test runs load the PC).</summary>
+    public async Task<JsonObject> WaitForEvent(Func<JsonObject, bool> match, int timeoutMs = 30000)
     {
         var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
         while (DateTime.UtcNow < deadline)

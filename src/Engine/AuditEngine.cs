@@ -59,17 +59,26 @@ public sealed class AuditEngine : IAsyncDisposable
         "followup.get", "followup.respond", "followup.front", "events.read",
         "provider.list", "provider.setKey", "provider.setClient", "provider.connect", "provider.disconnect",
         "agent.start", "agent.get", "agent.active", "agent.ask", "agent.stop", "agent.cancel", "agent.approvePairing",
+        // m9 §21 phase 1: Stop on a free command the AI is running (the command trail).
+        "agent.stopCommand",
         "review.preview", "review.submit", "review.export", "review.import",
         "action.catalog", "action.preview", "action.get", "action.decline", "action.undo", "action.challenge", "action.approve",
         "operation.get", "operation.list", "manual.recheck",
         "bench.capabilities", "bench.start", "bench.get", "bench.cancel", "bench.list", "bench.evidence",
-        "ai.getPermissions", "ai.setPermissions", "guide.get", "operation.stop", "operation.transcript",
+        "ai.getPermissions", "ai.setPermissions", "guide.get", "operation.stop", "operation.recheck",
+        // m9 §21.3: "Run it anyway" on a plan paused for an unsigned download (Stop the plan is operation.stop). Shell-only by
+        // policy since §21 review D4: the shell sends it after its own native confirmation (or names the helper's).
+        "operation.continue",
         // m9 §6 (contracts/m9-ai-powers.md §8). research.source is shell-only by policy: the shell asks for a stored URL to open it.
         "research.get", "research.start", "research.cancel", "research.source",
         // m9 §17.3 "Fix for me".
         "action.narrow", "fix.dismiss",
         // m9 §17.2 administrator checks.
         "checks.approve", "checks.decline", "checks.list",
+        // m9 §20.7 the folder tree on storage cards (read-only).
+        "storage.tree",
+        // m9 §20.7: files.revealPath is shell-only by policy: the shell asks for the stored path of an item to show it in File Explorer.
+        "files.revealPath",
     ];
 
     private readonly OnboardingService _onboarding;
@@ -88,6 +97,9 @@ public sealed class AuditEngine : IAsyncDisposable
     public AgentService Agent { get; }
     public ActionService Actions { get; }
     public BenchService Bench { get; }
+
+    /// <summary>m9 §20.7: storage.tree under a storage card's subject.</summary>
+    public Storage.FolderTreeService Tree { get; }
 
     /// <summary>m6 §2: the one per-user lease shared by scans, benchmarks, sensors.snapshot and performance actions.</summary>
     public WorkLease Lease { get; } = new();
@@ -113,10 +125,12 @@ public sealed class AuditEngine : IAsyncDisposable
         _reports = new ReportService(store);
         _followups = new Followups(store, fixture);
         _events = new EventService(store);
-        Actions = new ActionService(store, catalog, options.Time, options.Actions, log) { Lease = Lease, DataDir = options.DataDir, Paths = paths };
+        Actions = new ActionService(store, catalog, options.Time, options.Actions, log) { Lease = Lease, Paths = paths };
         Bench = new BenchService(store, Lease, options.Bench, options.DataDir, log);
         Agent = new AgentService(store, catalog, options.Time, options.Agent, log) { Actions = Actions, DataDir = options.DataDir, Bench = Bench };
         Actions.TurnAlive = Agent.TurnAlive; // m9 §17.3: a card binding is rechecked against its turn at insert
+        // m9 §20.7: the tree marks what a pending files.recycle plan on the card would remove (ActionService is its IRemovalPlans).
+        Tree = new Storage.FolderTreeService(store, options.Agent.UserFiles, options.Time) { Removals = Actions };
     }
 
     public static AuditEngine Open(EngineOptions options)
@@ -135,8 +149,7 @@ public sealed class AuditEngine : IAsyncDisposable
         engine._inventory.RecoverInterrupted();
         engine.Bench.RecoverInterrupted(); // m6 §2: starting|running|stopping → interrupted
         engine.Agent.RecoverAfterRestart();
-        engine.Actions.ReconcileAsync().GetAwaiter().GetResult(); // m4 §5: never repeats a write (m9 §5.4: a script is never replayed)
-        engine.Actions.SweepScriptRuns(); // m9 §5.4: transcripts are kept 30 days
+        engine.Actions.ReconcileAsync().GetAwaiter().GetResult(); // m4 §5: never repeats a write
         log(catalog.IsFixture
             ? "source: fixture"
             : $"source: windows ({catalog.Collectors.Count} collectors, {catalog.Rules.Count} rules, {catalog.InventorySteps!.Count} inventory steps)");
@@ -182,9 +195,10 @@ public sealed class AuditEngine : IAsyncDisposable
             "agent.start" => Agent.Start(p),
             "agent.get" => Agent.Get(p),
             "agent.active" => Agent.Active(),
-            "agent.ask" => Agent.Ask(p),
+            "agent.ask" => await Agent.AskAsync(p).ConfigureAwait(false),
             "agent.stop" => Agent.Stop(p),
             "agent.cancel" => await Agent.CancelAsync(p).ConfigureAwait(false),
+            "agent.stopCommand" => Agent.StopCommand(p),
             "agent.approvePairing" => Agent.ApprovePairing(p),
             "agent.pair" => Agent.Pair(p, ctx),
             "agent.pairStatus" => Agent.PairStatus(p, ctx),
@@ -207,8 +221,9 @@ public sealed class AuditEngine : IAsyncDisposable
             "action.approve" => await Actions.ApproveAsync(p, ctx).ConfigureAwait(false),
             "operation.get" => Actions.OperationGet(p),
             "operation.list" => Actions.OperationList(p),
-            "operation.stop" => await Actions.OperationStopAsync(p).ConfigureAwait(false),
-            "operation.transcript" => Actions.OperationTranscript(p),
+            "operation.stop" => await Actions.OperationStopAnyAsync(p).ConfigureAwait(false),
+            "operation.continue" => await Actions.OperationContinueAsync(p).ConfigureAwait(false), // m9 §21.3
+            "operation.recheck" => await Actions.OperationRecheckAsync(p).ConfigureAwait(false), // m9 §20.7 Check again
             "manual.recheck" => await Actions.ManualRecheckAsync(p).ConfigureAwait(false),
             "bench.capabilities" => await Bench.CapabilitiesAsync().ConfigureAwait(false),
             "bench.start" => await Bench.StartAsync(p).ConfigureAwait(false),
@@ -223,6 +238,8 @@ public sealed class AuditEngine : IAsyncDisposable
             "research.start" => Agent.ResearchStart(p),
             "research.cancel" => Agent.ResearchCancel(p),
             "research.source" => Agent.ResearchSource(p),
+            "storage.tree" => Tree.Get(p),
+            "files.revealPath" => Actions.RevealPath(p),
             _ => throw new RpcError(ErrorCodes.MethodNotFound, $"Unknown method {method}."),
         };
     }
@@ -242,6 +259,7 @@ public sealed class AuditEngine : IAsyncDisposable
         await _inventory.StopAllAsync().ConfigureAwait(false);
         await Agent.StopAllAsync().ConfigureAwait(false);
         await Actions.StopAllAsync().ConfigureAwait(false);
+        await Tree.DisposeAsync().ConfigureAwait(false);
         Store.Dispose();
     }
 }

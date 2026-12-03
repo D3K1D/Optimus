@@ -5,6 +5,9 @@
 (function (root) {
   'use strict';
 
+  // A language tag as the shell sends it ("de-DE"), else null.
+  function tag(s) { return typeof s === 'string' && /^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$/.test(s) ? s : null; }
+
   function rpcError(e) {
     var err = new Error((e && e.message) || 'Backend error');
     err.code = e && typeof e.code === 'number' ? e.code : -32603;
@@ -24,6 +27,7 @@
     var state = null;            // null until the shell reports one; calls are posted straight away
     var lastDetail = null;       // the shell's detail for that state (a code such as "other_session", or null)
     var lastSeq = {};            // stream → last delivered seq (drops duplicates after a reconnect)
+    var windows = null;          // m9 §20.7: Windows' {language, format} from the shell's backend message
 
     var MAX_RETRIES = 8;
     // Report a problem is built by the shell itself, so it works while there is no backend (docs/error-logging.md §2).
@@ -97,6 +101,7 @@
         }
         eventFns.slice().forEach(function (fn) { try { fn(ev); } catch (x) { setTimeout(function () { throw x; }); } });
       } else if (m.type === 'backend') {
+        if (m.windows && typeof m.windows === 'object') windows = { language: tag(m.windows.language), format: tag(m.windows.format) };
         setState(m.state, m.detail);
       }
     }
@@ -112,6 +117,9 @@
       state: function () { return state || 'ready'; },
       known: function () { return state !== null; },   // false until the shell's first state message (the loading screen waits for it)
       detail: function () { return lastDetail; },
+      // m9 §20.7: the language tag the page writes dates, counts and sizes in: Windows' regional format, else its display
+      // language; null until the shell names one (the page then uses its own).
+      windowsLocale: function () { return windows ? windows.format || windows.language : null; },
       dispose: function () { if (webview.removeEventListener) webview.removeEventListener('message', onMessage); }
     };
   }

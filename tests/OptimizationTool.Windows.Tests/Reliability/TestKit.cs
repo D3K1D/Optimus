@@ -19,7 +19,8 @@ internal static class TestKit
     public static void AssertCard(FindingDraft f)
     {
         Assert.NotEmpty(f.EvidenceIds);
-        Assert.Equal(new[] { "View steps", "Ask about this", "Ignore" }, f.Card.Options);
+        // m9 §20.2: a card with its own linked change offers "Preview change" first.
+        Assert.Equal(f.Card.ActionId is null ? new[] { "View steps", "Ask about this", "Ignore" } : ["Preview change", "Ask about this", "Ignore"], f.Card.Options);
         Assert.InRange(f.Card.Guide!.Count, 2, 4);
         Assert.Contains("Would you like", f.Card.Text);
         string[] catalog = ["windowsdefender://threat", "windowsdefender://network", "ms-settings:windowsdefender", "ms-settings:startupapps",

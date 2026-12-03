@@ -151,3 +151,16 @@ test('startup details reach the page; shell.retryBackend is posted at once while
   wv.deliver({ type: 'rpc.result', id: wv.sent[1].id, result: { step: 'complete' } });
   assert.deepEqual(await held, { step: 'complete' });
 });
+
+test('m9 §20.7: Windows\' language from the shell\'s backend message: the regional format, else the display language; null before', () => {
+  const wv = fakeWebview(), be = createDesktopAdapter(wv);
+  assert.equal(be.windowsLocale(), null);
+  wv.deliver({ type: 'backend', state: 'connecting' });
+  assert.equal(be.windowsLocale(), null, 'a message without windows changes nothing');
+  wv.deliver({ type: 'backend', state: 'ready', windows: { language: 'fr-FR', format: 'de-CH' } });
+  assert.equal(be.windowsLocale(), 'de-CH');
+  wv.deliver({ type: 'backend', state: 'ready', windows: { language: 'fr-FR' } });
+  assert.equal(be.windowsLocale(), 'fr-FR');
+  wv.deliver({ type: 'backend', state: 'ready', windows: { language: 'x"; alert(1)', format: 42 } });
+  assert.equal(be.windowsLocale(), null, 'anything that is not a language tag is dropped');
+});

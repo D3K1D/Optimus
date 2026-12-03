@@ -73,25 +73,25 @@
       // detail (m3 §9): auth | quota | network | unavailable | not_eligible | storage | callback_timeout | cancelled; connected may say not_saved.
       if (st === 'connected') {
         out.row = 'connected'; out.word = 'Connected'; out.tone = 'connected'; out.usable = true;
-        if (d === 'not_saved') out.hint = 'Works now, but this PC didn’t save the key. You’ll add it again next time.';
+        if (d === 'not_saved') out.hint = plan ? 'Works now, but this PC didn’t save your sign-in. You’ll sign in again next time.' : 'Works now, but this PC didn’t save the key. You’ll add it again next time.';
       }
       else if (st === 'checking') { out.row = 'checking'; out.word = 'Checking…'; out.disconnect = !plan; } // nothing to sign out of mid sign-in
-      else if (plan && bad && d === 'not_eligible') { err('not_eligible', 'Not available', null, 'This ChatGPT account can’t be used here. Try another account or pick another AI.'); out.disconnect = false; }
-      else if (plan && bad && d === 'auth') err('auth', 'Signed out', 'signIn', 'Sign in to ChatGPT again.');
-      else if (plan && bad && d === 'quota') err('quota', 'Limit reached', 'retry', 'Your ChatGPT plan’s limit is used up for now.');
-      else if (plan && bad && d === 'callback_timeout') { err('callback_timeout', 'Not finished', 'signIn', 'The browser didn’t come back to the app. Try again, or pick another AI.'); out.disconnect = false; }
+      else if (plan && bad && d === 'not_eligible') { err('not_eligible', 'Not available', null, 'This ChatGPT account can’t be used here. Sign in with another account, or pick another AI.'); out.disconnect = false; }
+      else if (plan && bad && d === 'auth') err('auth', 'Signed out', 'signIn', null);
+      else if (plan && bad && d === 'quota') err('quota', 'Limit reached', 'retry', 'Your ChatGPT plan’s limit is used up for now. Try again later.');
+      else if (plan && bad && d === 'callback_timeout') { err('callback_timeout', 'Sign-in didn’t finish', 'signIn', 'The browser didn’t come back to Optimus. Try again, or pick another AI.'); out.disconnect = false; }
       else if (plan && bad && d === 'cancelled') { err('cancelled', 'Not signed in', 'signIn', null); out.tone = 'local'; out.disconnect = false; }
-      else if (plan && bad && d === 'storage') { err('storage', 'Not saved', 'signIn', 'Signed in, but this PC didn’t let the app save it. Try again.'); out.disconnect = false; }
+      else if (plan && bad && d === 'storage') { err('storage', 'Not saved', 'signIn', 'You signed in, but this PC didn’t let Optimus save it. Try again.'); out.disconnect = false; }
       else if (plan && st === 'not_configured') { out.row = 'not_configured'; out.word = 'Not signed in'; out.action = 'signIn'; out.disconnect = false; }
-      else if (bad && d === 'auth') err('auth', 'Key rejected', 'updateKey', 'The key wasn’t accepted. Check it and try again.');
-      else if (bad && d === 'quota') err('quota', 'No credit', 'updateKey', 'The account has no credit left.');
-      else if (bad && d === 'not_eligible') err('not_eligible', 'Not available', 'updateKey', 'This account can’t use it here.');
-      else if (bad && d === 'storage') { err('storage', 'Not saved', 'addKey', 'This PC didn’t let the app save the key. Try again.'); out.disconnect = false; }
-      else if (bad && d === 'unavailable') err('busy', 'Busy', 'retry', 'The service didn’t answer. Try again in a moment.');
-      else if (bad && d === 'network') err('offline', 'Offline', 'retry', 'Can’t reach it. Check your internet and try again.');
+      else if (bad && d === 'auth') err('auth', 'Key rejected', 'updateKey', 'The key was turned down. Check it and add it again.');
+      else if (bad && d === 'quota') err('quota', 'No credit', 'updateKey', 'This account has no credit left. Add credit, or use another key.');
+      else if (bad && d === 'not_eligible') err('not_eligible', 'Not available', 'updateKey', 'This account can’t use it here. Use another key, or pick another AI.');
+      else if (bad && d === 'storage') { err('storage', 'Not saved', 'addKey', 'This PC didn’t let Optimus save the key. Try again.'); out.disconnect = false; }
+      else if (bad && d === 'unavailable') err('busy', 'Busy right now', 'retry', 'Try again in a minute.');
+      else if (bad && d === 'network') err('offline', 'Can’t reach it', 'retry', 'Check your internet connection.');
       // design v87/v88: an error Optimus doesn't recognise, or with no reason: Not working (pill, panel, tile, chat answer).
       else if (bad) err('unknown_error', 'Not working', 'retry', 'Something went wrong, and Optimus doesn’t know why. Try again, or pick another AI.');
-      else { out.row = 'not_configured'; out.word = 'Not set up'; out.action = 'addKey'; out.disconnect = false; }
+      else { out.row = 'not_configured'; out.word = 'Needs a key'; out.action = 'addKey'; out.disconnect = false; }
     } else if (isMcp(kind)) {
       var ms = e.status, md = e.detail;
       // An MCP task that is active counts as active even if the entry lags behind (older backends said "paired").
@@ -99,9 +99,9 @@
       out.disconnect = true;
       // A headless task (m5 §3) is asked in the app, whatever the entry says while it runs.
       if (live && s.task.recipient.mode === 'headless' && (ms === 'active' || ms === 'paired' || ms === 'connected')) { out.row = 'connected'; out.word = 'Connected'; out.tone = 'connected'; out.usable = true; }
-      else if (ms === 'pending') { out.row = 'pending'; out.word = 'Approve' + (e.code ? ' ' + e.code : ''); out.tone = 'expired'; out.action = 'approve'; }
-      else if (ms === 'client_closed') { out.row = 'client_closed'; out.word = 'Closed'; out.tone = 'expired'; out.action = 'askAgain'; out.hint = 'Ask ' + out.client + ' again'; }
-      else if (ms === 'error' && md === 'bridge_rejected') { out.row = 'bridge_rejected'; out.word = 'Setup issue'; out.tone = 'expired'; out.action = 'showCommand'; out.command = true; }
+      else if (ms === 'pending') { out.row = 'pending'; out.word = 'Wants to pair'; out.tone = 'expired'; out.action = 'approve'; }
+      else if (ms === 'client_closed') { out.row = 'client_closed'; out.word = 'Window closed'; out.tone = 'expired'; out.action = 'askAgain'; out.hint = 'Ask ' + out.client + ' again'; }
+      else if (ms === 'error' && md === 'bridge_rejected') { out.row = 'bridge_rejected'; out.word = 'Couldn’t connect'; out.tone = 'expired'; out.action = 'showCommand'; out.command = true; }
       else if (ms === 'active' || (live && ms === 'paired')) { out.row = 'active'; out.word = 'Active'; out.tone = 'live'; out.action = 'activity'; }
       else if (ms === 'paired') { out.row = 'paired'; out.word = 'Connected'; out.tone = 'connected'; out.action = 'start'; }
       // m5 §1: the CLI is installed and signed in, so the app runs it in the background (headless).
@@ -114,7 +114,7 @@
       else if (ms === 'waiting' && md === 'never_seen') { out.row = 'not_set_up'; out.word = 'Not set up'; out.action = 'install'; out.disconnect = false; }
       else {
         // waiting (never_seen / idle), and error pairing_expired / denied, which go back to waiting.
-        out.row = 'waiting'; out.word = 'Waiting'; out.action = 'showCommand'; out.command = true; out.hint = 'Ask ' + out.client + ' about your PC';
+        out.row = 'waiting'; out.word = 'Not connected yet'; out.action = 'showCommand'; out.command = true; out.hint = 'Ask ' + out.client + ' about your PC';
       }
     }
     if (s.backend === 'reconnecting') { out.word = 'Reconnecting…'; out.action = null; out.usable = false; }
@@ -161,7 +161,7 @@
         t = by[id] = { turnId: id, status: 'running', firstSeq: e.seq || 0, at: e.at || null, message: null, tool: null, question: null, begun: false };
         out.push(t);
       }
-      if (e.type === 'agent.question') { t.question = { text: String(pl.text || ''), cardId: pl.cardId || null }; return; }
+      if (e.type === 'agent.question') { t.question = { text: String(pl.text || ''), cardId: pl.cardId || null, intent: pl.intent || null }; return; }
       t.begun = true;
       if (e.type === 'agent.message') { t.status = 'answered'; t.message = pl; t.tool = null; }
       else if (e.type === 'agent.tool') { if (t.status === 'running') t.tool = pl.status === 'running' ? pl : null; }
@@ -202,7 +202,9 @@
     function asked(a, t) {
       if (!t.question) return a;
       var n = Object.assign({}, a);
-      if (n.q == null) n.q = t.question.text;
+      // m9 §20.5 (design v94): a first look's question is the user's words (empty: a plain first look); it keeps its grey line.
+      if (t.question.intent === 'first_look') { n.firstLook = true; n.scan = true; if (t.question.text) n.kept = n.kept || t.question.text; }
+      if (n.q == null) n.q = t.question.text || null;
       if (n.cardId == null) n.cardId = t.question.cardId;
       if (!n.at && t.at) n.at = t.at;
       return n;
@@ -352,63 +354,57 @@
 
   /* ---------- M9 §1: AI permissions (contracts/m9-ai-powers.md §1) ---------- */
   // The record before the user has answered the page (set:false).
+  // m9 §21.11 item 11: the permissions model commands (record version 2, do {checks, change, admin, web}).
   function permDefaults() {
-    return { version: 1, revision: 0, set: false, see: { specs: true, history: true, names: false },
-      'do': { checks: true, changes: 'off', scripts: false, web: false, admin: false } };
+    return { version: 2, revision: 0, set: false, see: { specs: true, history: true, names: false },
+      'do': { checks: true, change: false, admin: false, web: false } };
   }
-  var CHANGES = { off: 0, ask: 1, fix: 2 };
-  // Record → the page's toggles {specs, history, names, checks, ask, fix, scripts, web}. Before the user answered,
-  // the page pre-selects single changes and multi-step fixes; online lookups and scripts stay off (D3).
+  // A record's change, also from a version 1 record (changes ask|fix → on) an older host might still send.
+  function recChange(d) { return d.change != null ? d.change === true : !!d.changes && d.changes !== 'off'; }
+  // Record → the page's toggles {specs, history, names, checks, change, admin, web} (the design's row ids). Before the
+  // user answered, the page pre-selects changes; online lookups and administrator rights stay off (D3, design v75).
   function permToggles(rec) {
     rec = rec || permDefaults();
     var see = rec.see || {}, d = rec['do'] || {}, set = !!rec.set;
-    var ch = CHANGES[d.changes] != null ? d.changes : 'off';
     return { specs: see.specs !== false, history: see.history !== false, names: !!see.names, checks: d.checks !== false,
-      ask: set ? ch !== 'off' : true, fix: set ? ch === 'fix' : true,
-      scripts: set ? !!d.scripts && ch === 'fix' : false, web: set ? !!d.web : false,
+      change: set ? recChange(d) : true, web: set ? !!d.web : false,
       // m9 §17.1 (design v75 AdminRights): never pre-selected; absent reads as off.
       admin: set ? d.admin === true : false };
   }
   // The page's toggles → the record ai.setPermissions takes (revision from the record it was read from).
   function permRecord(v, base) {
     base = base || permDefaults();
-    var changes = v.fix ? 'fix' : v.ask ? 'ask' : 'off';
-    return { version: 1, revision: base.revision || 0, set: !!base.set,
+    return { version: 2, revision: base.revision || 0, set: !!base.set,
       see: { specs: !!v.specs, history: !!v.history, names: !!v.names },
-      // m9 §17.1 review: admin is always sent (the host requires it): the toggle when the page has one, else the stored value.
-      'do': { checks: !!v.checks, changes: changes, scripts: changes === 'fix' && !!v.scripts, web: !!v.web,
-        admin: v.admin != null ? !!v.admin : !!(base['do'] && base['do'].admin === true) } };
+      // admin is always sent (the host requires every field): the toggle when the page has one, else the stored value.
+      'do': { checks: !!v.checks, change: !!v.change,
+        admin: v.admin != null ? !!v.admin : !!(base['do'] && base['do'].admin === true), web: !!v.web } };
   }
   // The one line under the ask box (design PermissionsSummary), for the effective grant: an account without tools
   // explains only. "Change" is the line's button, not part of the text.
   function permissionLine(rec, available) {
     var v = permToggles(rec && rec.set ? rec : Object.assign({}, rec || permDefaults(), { set: true }));
     var explain = !!(available && available.tools === false);
+    // design CommandPermissions "In chat": the commands model's words.
     var parts = ['Reads your report'];
-    if (v.checks && !explain) parts.push('runs checks');
-    parts.push(explain || !(v.ask || v.fix) ? 'explains only' : 'asks before changes');
-    if (v.scripts && !explain && !(available && available.scripts === false)) parts.push('runs approved scripts');
-    // design v75: the summary adds administrator rights when they are on (and available in this version).
-    if (v.admin && !explain && !(available && available.admin === false)) parts.push('can ask for administrator rights');
+    if (v.checks && !explain) parts.push('looks around with read-only commands');
+    parts.push(explain || !v.change ? 'explains only' : 'asks before changes');
+    // design v75: the summary adds administrator rights when they are on (and available in this version) and changes are on.
+    if (v.admin && v.change && !explain && !(available && available.admin === false)) parts.push('can ask for administrator rights');
     if (v.web && !explain && !(available && available.web === 'no')) parts.push('looks things up');
     return parts.join(' · ');
   }
-  // The page's linking (design PERM_DO): scripts on turns multi-step fixes and single changes on; fixes on turns single
-  // changes on; single changes off turns fixes and scripts off; fixes off turns scripts off (§1.1: scripts need changes:"fix").
+  // One toggle changes; the commands model has no linked rows (m9 §21.11 item 11: one change switch).
   function permSet(cur, id, val) {
     var n = Object.assign({}, cur); n[id] = val;
-    if (id === 'scripts' && val) { n.fix = true; n.ask = true; }
-    if (id === 'fix' && val) n.ask = true;
-    if (id === 'ask' && !val) { n.fix = false; n.scripts = false; }
-    if (id === 'fix' && !val) n.scripts = false;
     return n;
   }
   // The pairing panel's choices → an agent.start grant (diagnostics: every available one when checks is on).
   function grantFromToggles(v, diagnostics) {
     var r = permRecord(v);
     return { diagnostics: r['do'].checks ? (diagnostics || []).slice() : [], share: { names: r.see.names },
-      see: { specs: r.see.specs, history: r.see.history }, changes: r['do'].changes, scripts: r['do'].scripts, web: r['do'].web, admin: r['do'].admin,
-      canRequestChanges: r['do'].changes !== 'off' };
+      see: { specs: r.see.specs, history: r.see.history }, checks: r['do'].checks, change: r['do'].change, web: r['do'].web, admin: r['do'].admin,
+      canRequestChanges: r['do'].change };
   }
   // Is it an AI the permissions page is for? local / later (no kind) never see it.
   function isAiKind(k) { return isApi(k) || isMcp(k); }
@@ -526,8 +522,10 @@
   //   tile 'claude': cs is shell.clientStatus (undefined: not checked yet), st its connectionState row.
   //   other tiles:   st only (ChatGPT, API keys): the m3 §9 rows from connectionState.
   // Rows with no designed word (busy, a sign-in that was cancelled, timed out or not saved, not set up) show none.
-  var PLAN_WORD = { auth: 'Signed out', quota: 'Limit reached', not_eligible: 'Not available for this account', offline: 'Offline', unknown_error: 'Not working' };
-  var KEY_WORD = { auth: 'Key rejected', quota: 'No credit', not_eligible: 'Not available for this account', offline: 'Offline', unknown_error: 'Not working' };
+  // design v91 (FailureWords): the tile says the pill's word for the same state (Offline is retired).
+  var PLAN_WORD = { auth: 'Signed out', quota: 'Limit reached', not_eligible: 'Not available', offline: 'Can’t reach it', busy: 'Busy right now', storage: 'Not saved',
+    unknown_error: 'Not working', callback_timeout: 'Sign-in didn’t finish', cancelled: 'Not signed in' };
+  var KEY_WORD = { auth: 'Key rejected', quota: 'No credit', not_eligible: 'Not available', offline: 'Can’t reach it', busy: 'Busy right now', storage: 'Not saved', unknown_error: 'Not working' };
   function tileStatus(tile, cs, st) {
     var row = st && st.row;
     if (row === 'connected' || row === 'paired' || row === 'active' || row === 'client_closed') return 'Connected';

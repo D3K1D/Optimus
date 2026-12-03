@@ -207,10 +207,17 @@ public sealed partial class AgentService
         return new JsonArray(Diagnostics.All
             .Where(d => d.Admin ? AdminChecksAvailable
                 : d.Id == Diagnostics.SensorsSnapshot ? Bench?.SensorsAvailable == true
+                : d.Id == Diagnostics.StorageFolders ? _options.UserFiles is not null // m9 §20.7: read through the file seam
                 : d.TakesTarget ? Diagnostics.EventTargets.Any(t => ids.Contains($"win.events.{t}")) : d.CollectorIds.Any(ids.Contains))
-            .Select(d => (JsonNode?)new JsonObject
+            .Select(d =>
             {
-                ["id"] = d.Id, ["description"] = d.Description, ["arguments"] = ArgumentSchema(d, all, runSchema), ["tier"] = d.Tier,
+                var entry = new JsonObject
+                {
+                    ["id"] = d.Id, ["description"] = d.Description, ["arguments"] = ArgumentSchema(d, all, runSchema), ["tier"] = d.Tier,
+                };
+                // m9 §20.7 (Design System Version 90): the check's own name and line for the app.
+                if (d.Id == Diagnostics.StorageFolders) { entry["label"] = Storage.UserFoldersCollector.Label; entry["summary"] = Storage.UserFoldersCollector.Summary; }
+                return (JsonNode?)entry;
             }).ToArray());
     }
 

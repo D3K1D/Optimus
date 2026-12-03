@@ -135,6 +135,10 @@ internal static class Migrations
         CREATE INDEX continuations_task ON continuations (task_id, state);
         CREATE INDEX continuations_attempt ON continuations (attempt_id, state);
         """,
+        // v10 (M9 §20.4 "Resolved"): who concluded a resolved disposition (the AI's label); null for every other status.
+        """
+        ALTER TABLE dispositions ADD COLUMN by_label TEXT;
+        """,
     ];
 
     /// <summary>
@@ -164,6 +168,18 @@ internal static class Migrations
             severity TEXT NOT NULL, item TEXT NOT NULL, researched_at TEXT NOT NULL, PRIMARY KEY (report_id, finding_id));
         CREATE TABLE IF NOT EXISTS research_sources (source_id TEXT PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL, domain TEXT NOT NULL, run_id TEXT NOT NULL,
             product_key TEXT NOT NULL, created_at TEXT NOT NULL);
+        """;
+
+    /// <summary>
+    /// M9 §21 phase 1 the command trail (created if missing on every open like <see cref="ScriptTables"/>, so no schema
+    /// version is taken): one row per free command a task ran, its trail item as JSON (filtered output only), in run order.
+    /// m9 §21.11 item 6: admin_read_items, one row per command item of an administrator read request (its agent_operations
+    /// row): the exact command (real values, as shown and run), its why, and its trail item's id.
+    /// </summary>
+    internal const string CommandTables = """
+        CREATE TABLE IF NOT EXISTS agent_commands (command_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, body TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS agent_commands_task ON agent_commands (task_id);
+        CREATE TABLE IF NOT EXISTS admin_read_items (operation_id TEXT PRIMARY KEY, command TEXT NOT NULL, why TEXT NOT NULL, trail_id TEXT NOT NULL);
         """;
 
     public static int Latest => Steps.Length;

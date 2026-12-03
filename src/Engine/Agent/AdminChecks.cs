@@ -9,7 +9,8 @@ namespace OptimizationTool.Engine.Agent;
 // carry their own version constants; a test asserts they list the same ids and versions as this catalog. The helper shapes
 // every item through Shape() before anything leaves the elevated process; the host checks the same field list with
 // Conforms() at intake. Labels and "what it reads" lines are the design's words (Design System v79, "Windows dialogs",
-// "Administrator checks"); the helper shows them from this compiled table, never from the host.
+// "Administrator checks"); the helper shows them from this compiled table, never from the host. m9 §21.11 item 6: Disk health and
+// Drive encryption status became fixed commands of the admin list (Commands.AdminReads); Defender history stays compiled here.
 
 /// <summary>The type of one output field. Minute = UTC ISO time to the minute, "yyyy-MM-ddTHH:mmZ".</summary>
 public enum AdminFieldType { Text, Integer, Boolean, Minute, TextList }
@@ -47,7 +48,13 @@ public static partial class AdminChecks
     /// <summary>The helper's watchdog per check (§17.2).</summary>
     public static readonly TimeSpan CheckTimeout = TimeSpan.FromSeconds(60);
 
-    public const string DefenderHistory = "security.defender_history", Encryption = "security.encryption", StorageHealth = "storage.health";
+    public const string DefenderHistory = "security.defender_history";
+
+    /// <summary>
+    /// m9 §21.11 item 6: the two checks that became entries of the manifest's admin list (Commands.AdminReads.Entries): still
+    /// administrator diagnostics by these ids, read as fixed commands in the helper's locked worker, not compiled here.
+    /// </summary>
+    public const string Encryption = "security.encryption", StorageHealth = "storage.health";
 
     // ---- closed value sets (the adapters map Windows' numeric codes onto these; anything unknown is "unknown")
 
@@ -65,14 +72,6 @@ public static partial class AdminChecks
     public static readonly IReadOnlyList<string> DetectionSources =
         ["user", "system", "real_time", "downloads_and_attachments", "network_inspection", "early_launch", "local_attestation", "remote_attestation", "unknown"];
 
-    public static readonly IReadOnlyList<string> ProtectionStates = ["on", "off", "unknown"];
-    public static readonly IReadOnlyList<string> ConversionStates =
-        ["fully_decrypted", "fully_encrypted", "encrypting", "decrypting", "encryption_paused", "decryption_paused", "unknown"];
-    public static readonly IReadOnlyList<string> EncryptionMethods =
-        ["none", "aes_128_diffuser", "aes_256_diffuser", "aes_128", "aes_256", "hardware", "xts_aes_128", "xts_aes_256", "unknown"];
-    public static readonly IReadOnlyList<string> ProtectorTypes =
-        ["tpm", "external_key", "recovery_password", "tpm_pin", "tpm_startup_key", "tpm_pin_startup_key", "public_key", "passphrase", "tpm_certificate", "account", "unknown"];
-
     public static readonly IReadOnlyList<AdminCheckDef> All =
     [
         new(DefenderHistory, "1", "Defender detection history", "Threats Microsoft Defender found and what it did about them.",
@@ -86,26 +85,6 @@ public static partial class AdminChecks
             new("succeeded", AdminFieldType.Boolean, true),
             new("foundBy", AdminFieldType.Text, false, MaxLength: 32, Values: DetectionSources),
             new("affectedItems", AdminFieldType.Integer, false, Min: 0, Max: 100_000),
-        ]),
-        new(Encryption, "1", "Drive encryption status", "Whether BitLocker protects each drive.", null, 26,
-        [
-            new("drive", AdminFieldType.Text, false, MaxLength: 2, Pattern: "^[A-Z]:$"),
-            new("protection", AdminFieldType.Text, false, MaxLength: 8, Values: ProtectionStates),
-            new("conversion", AdminFieldType.Text, false, MaxLength: 24, Values: ConversionStates),
-            new("percent", AdminFieldType.Integer, true, Min: 0, Max: 100),
-            new("method", AdminFieldType.Text, false, MaxLength: 24, Values: EncryptionMethods),
-            new("protectorTypes", AdminFieldType.TextList, false, Values: ProtectorTypes, MaxCount: 11),
-        ]),
-        new(StorageHealth, "1", "Disk health", "Your drives’ own health reports and warnings.", null, 16,
-        [
-            new("disk", AdminFieldType.Integer, false, Min: 0, Max: 4096),
-            new("model", AdminFieldType.Text, true, MaxLength: 80, Free: AdminFreeText.Model),
-            new("counters", AdminFieldType.Boolean, false),
-            new("temperatureC", AdminFieldType.Integer, true, Min: 1, Max: 149),
-            new("wearPercent", AdminFieldType.Integer, true, Min: 0, Max: 100),
-            new("readErrors", AdminFieldType.Integer, true, Min: 0, Max: long.MaxValue),
-            new("writeErrors", AdminFieldType.Integer, true, Min: 0, Max: long.MaxValue),
-            new("powerOnHours", AdminFieldType.Integer, true, Min: 0, Max: 10_000_000),
         ]),
     ];
 
@@ -138,7 +117,8 @@ public static partial class AdminChecks
     public static string HostLabel(AdminCheckDef def, int? days) => def.Window is not null && days is { } d ? $"{def.Label} · last {Span(d)}" : def.Label;
 
     /// <summary>By id; null for an id not in the catalog. <paramref name="resolvedWindow"/> as ResolveWindow returned it.</summary>
-    public static string? HostLabel(string id, int? resolvedWindow) => Find(id) is { } d ? HostLabel(d, resolvedWindow) : null;
+    public static string? HostLabel(string id, int? resolvedWindow) =>
+        Find(id) is { } d ? HostLabel(d, resolvedWindow) : Commands.AdminReads.Entry(id)?.Label; // m9 §21.11 item 6: an entry of the admin list keeps its label
 
     /// <summary>By id; null for an id not in the catalog.</summary>
     public static string? WindowLine(string id, int? resolvedWindow) => Find(id) is { } d ? WindowLine(d, resolvedWindow) : null;

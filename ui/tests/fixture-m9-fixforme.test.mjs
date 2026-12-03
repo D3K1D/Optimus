@@ -20,7 +20,7 @@ const setup = () => createFixtureAdapter({ fixture, extras, storage: memStore(),
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---- the small schema validator of fixture-host-parity.test.mjs (no dependency), with fix.schema.json ---------------
-const FILES = ['action-plan', 'operation', 'event', 'tool-result', 'permissions', 'agent-task', 'scan', 'research', 'report', 'provider-list', 'followup', 'onboarding', 'fix']
+const FILES = ['action-plan', 'operation', 'event', 'tool-result', 'permissions', 'agent-task', 'scan', 'research', 'report', 'provider-list', 'followup', 'onboarding', 'fix', 'evidence']
   .map((n) => n + '.schema.json');
 const SCHEMAS = Object.fromEntries(FILES.map((f) => [f, JSON.parse(readFileSync(new URL('../../contracts/schemas/' + f, import.meta.url), 'utf8'))]));
 function schemaErrors(name, value, ptr) {
@@ -188,7 +188,9 @@ test('card.fix precedence: plan_ready over running, the last plan decides, every
   await be.call('fixture.setPlanStatus', { planId: p1, status: 'verified' });
   // The attempt's last plan decides once nothing waits or runs.
   const want = { verified: 'fixed', partial: 'partly_fixed', completed: 'finished', failed: 'failed', stopped: 'stopped', timed_out: 'stopped', not_run: 'failed',
-    indeterminate: 'unclear', declined: null, expired: null, cancelled: null };
+    indeterminate: 'unclear', declined: null, expired: null, cancelled: null,
+    // m9 §21.3 (as the host): a paused checklist is still running for the card; a done one (never verified) is finished.
+    paused: 'running', done: 'finished' };
   for (const [status, state] of Object.entries(want)) {
     await be.call('fixture.setPlanStatus', { planId: p2, status });
     const f = await fixOf(be, reportId, cards[0]);
@@ -219,7 +221,7 @@ test('an opinion (note_card outcome) never changes the card\'s status and never 
   await be.call('fixture.setFixReply', { mode: 'hold' });
   await fixAsk(be, t, cards[0]);
   const bad = await tool(be, t, 'note_card', { cardId: cards[0], text: 'x', outcome: 'fixed' });
-  assert.deepEqual(bad.error, { code: 'invalid_arguments', message: 'outcome must be one of: needs_user, nothing_to_fix.' });
+  assert.deepEqual(bad.error, { code: 'invalid_arguments', message: 'outcome must be one of: needs_user, nothing_to_fix, looks_fixed, still_happening.' });
   assert.equal((await tool(be, t, 'note_card', { cardId: cards[0], text: 'Only you can do this.', outcome: 'needs_user' })).status, 'noted');
   assert.equal(await stateOf(be, reportId, cards[0]), 'working', 'the turn still runs');
   await be.call('fixture.finishTurn', { taskId: t.taskId });
@@ -276,32 +278,6 @@ test('the slot rule: one pending AI plan per card across tasks, three per task w
   const t2 = await be.call('agent.start', { idempotencyKey: key(), goal: 'x', recipientKind: 'claude_code_mcp', pairingId: pr.pairingId, scope: { reportId },
     grant: { diagnostics: [], changes: 'fix' } });
   assert.deepEqual((await tool(be, t2, 'request_action', { actionId: 'network.flush_dns', cardRef: { cardId: cards[2] } })).error, { code: 'not_allowed', message: CARD_TAKEN });
-  validEvents(evs);
-});
-
-test('the slot rule with scripts: the pending script in the same slot comes back uncharged; another occupied slot or three pending is not_allowed', async () => {
-  const { be, evs, t, cards } = await world({ changes: 'fix', scripts: true });
-  const S = { title: 'Flush DNS', why: 'Clears the cache.', script: 'Clear-DnsClientCache', parts: [{ fromLine: 1, toLine: 1, explains: 'Clears the DNS cache.' }] };
-  const s1 = await tool(be, t, 'propose_script', S);
-  assert.equal(s1.status, 'awaiting_user');
-  const again = await tool(be, t, 'propose_script', S);
-  valid('tool-result', again, 'the pending script');
-  assert.deepEqual([again.planId, again.summary], [s1.planId, NO_CARD]);
-  assert.equal((await be.call('agent.get', { taskId: t.taskId })).scriptProposals, 1, 'uncharged');
-  assert.deepEqual((await tool(be, t, 'request_action', { actionId: 'network.flush_dns' })).error, { code: 'not_allowed', message: NO_CARD });
-  const s2 = await tool(be, t, 'propose_script', Object.assign({ cardRef: { cardId: cards[0] } }, S));
-  assert.notEqual(s2.planId, s1.planId);
-  const p2 = await getPlan(be, s2.planId);
-  valid('action-plan', p2, 'a card-bound script plan');
-  assert.equal(p2.cardId, cards[0]);
-  assert.equal((await tool(be, t, 'propose_script', Object.assign({ cardRef: { cardId: cards[0] } }, S))).planId, s2.planId, 'same card: the same plan back');
-  assert.equal((await be.call('agent.get', { taskId: t.taskId })).scriptProposals, 2);
-  // A fix plan holds card 1: a script there is not this task's script slot → not_allowed.
-  assert.equal((await tool(be, t, 'request_action', { actionId: 'network.flush_dns', cardRef: { cardId: cards[1] } })).status, 'awaiting_user');
-  assert.deepEqual((await tool(be, t, 'propose_script', Object.assign({ cardRef: { cardId: cards[2] } }, S))).error, { code: 'not_allowed', message: THREE });
-  assert.equal((await be.call('agent.get', { taskId: t.taskId })).scriptProposals, 2, 'a refusal by the slot rule is not charged');
-  // A bad cardRef is invalid_arguments (Diagnostics.Validate).
-  assert.equal((await tool(be, t, 'propose_script', Object.assign({ cardRef: { cardId: 'nope' } }, S))).error.code, 'invalid_arguments');
   validEvents(evs);
 });
 
@@ -469,23 +445,190 @@ test('action.narrow finding drift ends the parent as an approval does (ineligibl
   assert.deepEqual([f.state, f.code, f.planId], ['blocked', 'stale_plan', parentId]);
 });
 
-test('card.fix stopped from a real run (as the host): a card script stopped by the user, or out of time; dismissable once ended', async () => {
-  const S = { title: 'Flush DNS', why: 'Clears the cache.', script: 'Clear-DnsClientCache', parts: [{ fromLine: 1, toLine: 1, explains: 'Clears the DNS cache.' }] };
-  const OK = { ticked: true, readToEnd: true, options: { restorePoint: false } };
-  for (const how of ['stop', 'timeout']) {
-    const { be, reportId, t, cards } = await world({ changes: 'fix', scripts: true });
-    const planId = (await tool(be, t, 'propose_script', Object.assign({ cardRef: { cardId: cards[0] } }, S))).planId;
-    await be.call('fixture.setScriptRun', how === 'stop' ? { outcome: 'completed', seconds: 30 } : { outcome: 'timeout' });
-    const running = until(be, (e) => e.type === 'operation.state' && e.payload.planId === planId && e.payload.state === 'running');
-    const end = until(be, (e) => e.type === 'operation.state' && e.payload.planId === planId && FIX.scriptEnded(e.payload.state));
-    const a = await be.call('shell.approvePlan', Object.assign({ planId }, OK));
-    assert.equal(a.status, 'approved', how);
-    if (how === 'stop') { await running; assert.equal((await be.call('operation.stop', { operationId: a.operationId })).state, 'stopped'); }
-    const op = (await end).payload;
-    assert.equal(op.state, how === 'stop' ? 'stopped' : 'timed_out', how);
-    const f = await fixOf(be, reportId, cards[0]);
-    valid('fix', f, 'card.fix ' + how);
-    assert.deepEqual([f.state, f.planId], ['stopped', planId], how);
-    assert.equal((await be.call('fix.dismiss', { cardId: cards[0] })).fix, null, how + ': an ended script can be dismissed');
+test('m9 §21 phase 4: needs_scripts is retired with propose_script: the fixture refuses it (with or without change) and never shows it', async () => {
+  for (const change of [false, true]) {
+    const { be, evs, reportId, t, cards } = await world({ change });
+    await be.call('fixture.setFixReply', { mode: 'hold' });
+    await fixAsk(be, t, cards[0]);
+    const bad = await tool(be, t, 'note_card', { cardId: cards[0], text: 'A short script could do this.', outcome: 'needs_scripts' });
+    assert.deepEqual(bad.error, { code: 'invalid_arguments', message: 'outcome must be one of: needs_user, nothing_to_fix, looks_fixed, still_happening.' });
+    await be.call('fixture.finishTurn', { taskId: t.taskId });
+    assert.equal(await stateOf(be, reportId, cards[0]), 'no_fix');
+    assert.ok(!JSON.stringify(evs.filter((e) => e.type === 'card.fix')).includes('needs_scripts'), 'no card.fix carries needs_scripts');
+    await assert.rejects(be.call('fixture.setFixReply', { mode: 'needs_scripts' }));
+    validEvents(evs);
   }
+});
+
+// ---- m9 §20.4 "Resolved" (as the host's Followups.Resolve / CheckResolve; ResolvedTests) --------------------------------
+const respond = (be, fu, cardId, option) => be.call('followup.respond', { idempotencyKey: key(), reportId: fu.reportId, expectedRevision: fu.revision, scope: 'card', cardId, option });
+const visibleOf = (fu) => [fu.card].concat(fu.upcoming).filter(Boolean);
+
+test('Resolved: needs the AI\'s nothing_to_fix opinion; a cross-scan disposition with by, shown by get_cards and get_findings; restorable', async () => {
+  const { be, reportId, t, cards } = await world();
+  const target = cards[1];
+  let fu = await be.call('followup.get', { reportId });
+  assert.ok(visibleOf(fu).every((c) => c.resolvable === false));
+  await rejects(respond(be, fu, target, 'resolved'), -32013, { reason: 'no_opinion' });
+  assert.equal((await tool(be, t, 'note_card', { cardId: target, text: 'Needs you.', outcome: 'needs_user' })).status, 'noted');
+  fu = await be.call('followup.get', { reportId }); // a note moves the revision
+  await rejects(respond(be, fu, target, 'resolved'), -32013, { reason: 'no_opinion' });
+  assert.equal((await tool(be, t, 'note_card', { cardId: target, text: 'Fine as it is.', outcome: 'nothing_to_fix' })).status, 'noted');
+  fu = await be.call('followup.get', { reportId });
+  valid('followup', fu, 'followup.get');
+  assert.equal(visibleOf(fu).find((c) => c.id === target).resolvable, true);
+  const findingId = visibleOf(fu).find((c) => c.id === target).findingId;
+
+  fu = await respond(be, fu, target, 'resolved');
+  valid('followup', fu, 'followup.respond resolved');
+  assert.ok(!visibleOf(fu).some((c) => c.id === target));
+  assert.deepEqual(fu.decisions.filter((d) => d.cardId === target).map((d) => [d.status, d.findingId]), [['resolved', findingId]]);
+  const rep = await be.call('report.get', { reportId });
+  for (const f of rep.findings) valid('report', f, 'a report.get finding', '/$defs/finding');
+  assert.deepEqual(rep.findings.find((f) => f.id === findingId).disposition, { status: 'resolved', scope: 'finding', expiresAt: null, by: 'Claude' });
+  await assert.rejects(be.call('finding.setDisposition', { idempotencyKey: key(), reportId, findingId, status: 'resolved', scope: 'finding' }),
+    (e) => e.code === -32602 && e.data.field === 'status');
+
+  const gc = await tool(be, t, 'get_cards', {});
+  assert.equal(gc.cards.find((c) => c.cardId === target).status, 'resolved');
+  const gf = await tool(be, t, 'get_findings', {});
+  assert.deepEqual(gf.findings.find((f) => f.id === findingId).disposition, { status: 'resolved', scope: 'finding', expiresAt: null, by: 'Claude' });
+
+  // A later scan keeps it out of the cards, listed as resolved; Restore brings it back at the front.
+  const fin = until(be, (e) => e.type === 'scan.finished');
+  await be.call('scan.start', { idempotencyKey: key(), intent: 'audit.full', text: 'Begin scan' });
+  const r2 = (await fin).payload.reportId;
+  let fu2 = await be.call('followup.get', { reportId: r2 });
+  const rep2 = await be.call('report.get', { reportId: r2 });
+  const f2 = rep2.findings.find((f) => f.ruleId === rep.findings.find((x) => x.id === findingId).ruleId);
+  assert.equal(f2.disposition.status, 'resolved');
+  const d2 = fu2.decisions.find((d) => d.findingId === f2.id);
+  assert.equal(d2.status, 'resolved');
+  assert.ok(!visibleOf(fu2).some((c) => c.id === d2.cardId));
+  fu2 = await be.call('finding.clearDisposition', { idempotencyKey: key(), reportId: r2, findingId: f2.id });
+  assert.equal(fu2.card.id, d2.cardId);
+  assert.equal((await be.call('report.get', { reportId: r2 })).findings.find((f) => f.id === f2.id).disposition, null);
+});
+
+test('Resolved: a card without a finding just leaves, as Ignore does; threats and highest-severity security findings are vetoed', async () => {
+  const { be, reportId, t } = await world();
+  const added = await tool(be, t, 'add_card', { title: 'App A starts with Windows', why: 'It starts with Windows.', category: 'performance' });
+  const ai = added.cardId;
+  let fu = await be.call('followup.get', { reportId });
+  while (!visibleOf(fu).some((c) => c.id === ai)) fu = await respond(be, fu, fu.card.id, 'ignore');
+  await rejects(respond(be, fu, ai, 'resolved'), -32013, { reason: 'no_opinion' });
+  await tool(be, t, 'note_card', { cardId: ai, text: 'Fine.', outcome: 'nothing_to_fix' });
+  fu = await be.call('followup.get', { reportId });
+  assert.equal(visibleOf(fu).find((c) => c.id === ai).resolvable, true);
+  fu = await respond(be, fu, ai, 'resolved');
+  valid('followup', fu, 'followup.respond resolved (AI card)');
+  assert.deepEqual(fu.decisions.filter((d) => d.cardId === ai).map((d) => [d.status, d.findingId]), [['ignored', null]]);
+  assert.ok((await be.call('report.get', { reportId })).findings.every((f) => !f.disposition || f.disposition.status !== 'resolved'));
+
+  // The veto, as ResearchPolicy.IsThreat and the highest-severity rule (ResolvedTests.IsThreat_FollowsTheResearchVetoList).
+  const veto = createFixtureAdapter.resolveVeto;
+  const report = { evidence: [
+    { id: 'ev-1', value: { resourceFiles: ['C:\\Users\\x\\Downloads\\Bad.exe'] } },
+    { id: 'ev-2', value: { image: 'C:\\Program Files\\Tool\\bad.EXE' } },
+    { id: 'ev-3', value: { payload: '"C:\\Apps\\good.exe" --start', image: 'C:\\Apps\\good.exe' } },
+    { id: 'ev-4', value: { payload: 'C:\\Temp\\bad.exe' } }] };
+  const F = (ruleId, ids, category, severity) => ({ ruleId, evidenceIds: ids || [], category: category || 'performance', severity: severity || 'low' });
+  assert.equal(veto(report, F('av.active_threat')), 'threat');
+  assert.equal(veto(report, F('x.rule', ['ev-1'])), 'threat');
+  assert.equal(veto(report, F('startup.many_entries', ['ev-2'])), 'threat');
+  assert.equal(veto(report, F('startup.many_entries', ['ev-4'])), 'threat');
+  assert.equal(veto(report, F('startup.many_entries', ['ev-3'])), null);
+  assert.equal(veto(report, F('fw.public_off', [], 'security', 'critical')), 'highest_severity');
+  assert.equal(veto(report, F('fw.public_off', [], 'security', 'high')), null);
+  assert.equal(veto(report, F('storage.system_low', [], 'storage', 'critical')), null);
+});
+
+test('Resolved, then Bring back (design v96, as the host): a plain card, not resolvable, no fix panel, no note', async () => {
+  const { be, reportId, t, cards } = await world();
+  const target = cards[1];
+  await tool(be, t, 'note_card', { cardId: target, text: 'Fine as it is.', outcome: 'nothing_to_fix' });
+  let fu = await be.call('followup.get', { reportId });
+  const before = visibleOf(fu).find((c) => c.id === target);
+  assert.deepEqual([before.resolvable, before.note, !!before.fix], [true, 'Fine as it is.', true]);
+  fu = await respond(be, fu, target, 'resolved');
+  fu = await be.call('finding.clearDisposition', { idempotencyKey: key(), reportId, findingId: before.findingId });
+  valid('followup', fu, 'finding.clearDisposition');
+  assert.equal(fu.card.id, target);
+  assert.deepEqual([fu.card.resolvable, fu.card.fix, fu.card.note, fu.card.noteBy], [false, null, null, null]);
+  await rejects(respond(be, fu, target, 'resolved'), -32013, { reason: 'no_opinion' });
+});
+
+test('Resolved: an AI card naming a threat or a highest-severity security finding is vetoed (every finding it names, before the AI-card shortcut), as the host', async () => {
+  const storage = memStore();
+  const be = createFixtureAdapter({ fixture, extras, storage, timeScale: 0.01 });
+  const reportId = await scanned(be);
+  await be.call('shell.requestApiKey', { kind: 'anthropic_api' });
+  const t = await be.call('agent.start', { idempotencyKey: key(), goal: 'Fix things', recipientKind: 'anthropic_api', scope: { reportId }, grant: { diagnostics: [], changes: 'fix' } });
+  const rep = await be.call('report.get', { reportId });
+  const fw = rep.findings.find((f) => f.ruleId === 'fw.public_off');
+  const others = rep.findings.filter((f) => f.id !== fw.id && f.evidenceIds && f.evidenceIds.length);
+  const [clean, bad] = [others[0], others[1]];
+  const add = async (title, findingIds) => (await tool(be, t, 'add_card', { title, why: 'It looks fine.', category: 'security', findingIds })).cardId;
+  const onThreat = await add('Check this file', [clean.id, bad.id]);
+  const onCritical = await add('Firewall', [fw.id]);
+  const plain = await add('App A starts with Windows', []);
+  for (const id of [onThreat, onCritical, plain]) await tool(be, t, 'note_card', { cardId: id, text: 'Fine.', outcome: 'nothing_to_fix' });
+
+  // In the stored report: the second finding's evidence names a threat file, the firewall finding is raised to critical.
+  const S = JSON.parse(storage.getItem('ot.fixture.v1'));
+  const stored = S.reports[reportId];
+  stored.findings.find((f) => f.id === fw.id).severity = 'critical';
+  stored.evidence.find((e) => e.id === bad.evidenceIds[0]).value.resourceFiles = ['C:\\Users\\x\\Downloads\\Bad.exe'];
+  storage.setItem('ot.fixture.v1', JSON.stringify(S));
+  const be2 = createFixtureAdapter({ fixture, extras, storage, timeScale: 0.01 }); // the app reloads
+
+  let fu = await be2.call('followup.get', { reportId });
+  const want = [onThreat, onCritical, plain];
+  while (!want.every((id) => visibleOf(fu).some((c) => c.id === id))) fu = await respond(be2, fu, fu.card.id, 'ignore');
+  const view = (id) => visibleOf(fu).find((c) => c.id === id);
+  assert.deepEqual([view(onThreat).resolvable, view(onCritical).resolvable, view(plain).resolvable], [false, false, true]);
+  await rejects(respond(be2, fu, onThreat, 'resolved'), -32013, { reason: 'threat' });
+  await rejects(respond(be2, fu, onCritical, 'resolved'), -32013, { reason: 'highest_severity' });
+  fu = await respond(be2, fu, plain, 'resolved');
+  valid('followup', fu, 'followup.respond resolved (AI card without a finding)');
+  assert.deepEqual(fu.decisions.filter((d) => d.cardId === plain).map((d) => [d.status, d.findingId]), [['ignored', null]]);
+  assert.ok(visibleOf(fu).some((c) => c.id === onThreat) && visibleOf(fu).some((c) => c.id === onCritical), 'the vetoed cards stay');
+  assert.ok((await be2.call('report.get', { reportId })).findings.every((f) => !f.disposition || f.disposition.status !== 'resolved'));
+});
+
+// ---- m9 §20.5: the first look is a host intent (as the host's FirstLookTests) -----------------------------------------
+test('first look: agent.ask intent first_look; the stored question is the user\'s words (empty = a plain first look), kept across a reload', async () => {
+  const storage = memStore();
+  const be = createFixtureAdapter({ fixture, extras, storage, timeScale: 0.01 });
+  const evs = recordEvents(be);
+  const reportId = await scanned(be);
+  await be.call('shell.requestApiKey', { kind: 'anthropic_api' });
+  const t = await be.call('agent.start', { idempotencyKey: key(), goal: 'First look', recipientKind: 'anthropic_api', scope: { reportId }, grant: { diagnostics: [] } });
+  const plainDone = until(be, (e) => e.type === 'agent.message');
+  const plain = await be.call('agent.ask', { idempotencyKey: key(), taskId: t.taskId, intent: 'first_look' });
+  await plainDone;
+  const words = await be.call('agent.ask', { idempotencyKey: key(), taskId: t.taskId, intent: 'first_look', text: '  Why is it loud?  ' });
+  await until(be, (e) => e.type === 'agent.message' && e.payload.turnId === words.turnId);
+  const qs = evs.filter((e) => e.type === 'agent.question').map((e) => e.payload);
+  assert.deepEqual(qs.map((q) => [q.turnId, q.text, q.cardId, q.intent]), [[plain.turnId, '', null, 'first_look'], [words.turnId, 'Why is it loud?', null, 'first_look']]);
+  validEvents(evs);
+  // The first look ran (its tools, then the three things) for both.
+  const got = await be.call('agent.get', { taskId: t.taskId });
+  assert.ok(got.activity.filter((a) => a.type === 'agent.tool' && a.payload.tool === 'get_cards').length >= 2);
+
+  const be2 = createFixtureAdapter({ fixture, extras, storage, timeScale: 0.01 }); // the app reloads
+  const stored = (await be2.call('agent.get', { taskId: t.taskId })).activity.filter((a) => a.type === 'agent.question').map((a) => [a.payload.text, a.payload.intent]);
+  assert.deepEqual(stored, [['', 'first_look'], ['Why is it loud?', 'first_look']]);
+});
+
+test('first look: a card, revise or context with intent first_look is -32602 (as the host), and nothing is asked', async () => {
+  const { be, evs, reportId, t, cards } = await world();
+  const cases = { cardId: cards[0], revise: 'plan-0000000000000000', context: { benchRunId: 'bench-0000000000000000', part: 'cpu' } };
+  for (const [field, value] of Object.entries(cases)) {
+    await assert.rejects(be.call('agent.ask', { idempotencyKey: key(), taskId: t.taskId, intent: 'first_look', text: 'words', [field]: value }),
+      (e) => e.code === -32602 && e.data.field === field, field);
+  }
+  await assert.rejects(be.call('agent.ask', { idempotencyKey: key(), taskId: t.taskId, intent: 'look' }), (e) => e.code === -32602 && e.data.field === 'intent');
+  assert.equal(evs.filter((e) => e.type === 'agent.question').length, 0);
+  assert.ok(reportId);
 });

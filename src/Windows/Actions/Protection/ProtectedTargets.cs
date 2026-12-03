@@ -15,7 +15,7 @@ public sealed record Protection(string Code, string Reason)
 /// "MSIAfterburner.EXE" are the same name, and a renamed file still matches on its publisher. Best effort by design:
 /// the hardware list is a second line behind §0.2 (no operation sets voltages, clocks or fans).
 /// </summary>
-public static class ProtectedTargets
+public static partial class ProtectedTargets
 {
     // ---------------------------------------------------------------- lists
 
@@ -177,6 +177,67 @@ public static class ProtectedTargets
         if (OwnProcessPrefixes.Any(p => Compact(name).Contains(p, StringComparison.Ordinal)) || OwnProcessPrefixes.Any(p => Compact(displayName ?? "").StartsWith(p, StringComparison.Ordinal)))
             return new(Protection.ProtectedCode, "This is part of Optimus.");
         return Common(name + " " + Fold(displayName), publisher, securityProducts);
+    }
+
+    // ---------------------------------------------------------------- installed programs (m9 §20.7, §20.12 decision (e))
+
+    /// <summary>
+    /// Shared runtimes and frameworks other programs need (folded name fragments, whole words): the installed-apps collector's
+    /// runtime words plus the additions of the §20.7 design note. A match is protected, never uninstalled by Optimus.
+    /// </summary>
+    internal static readonly System.Text.RegularExpressions.Regex RuntimeNames = new(
+        // Lookarounds, not \b: ".net" and "vc++" start or end with a non-word character.
+        @"(?<![\p{L}\p{N}])(redistributable|runtime|runtimes|redist|\.net|sdk|targeting pack|desktop runtime|vc\+\+|visual c\+\+|webview2|directx|shared framework"
+        + @"|vulkan|windows app runtime|windows app sdk|gameinput|openal|physx|update health tools|microsoft edge|edge webview|visual studio tools for office runtime|vsto)(?![\p{L}\p{N}])",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>Driver packages and driver installers by name (whole words).</summary>
+    internal static readonly System.Text.RegularExpressions.Regex DriverNames = new(
+        @"^windows driver package\b|\bdrivers?\b|\bchipset\b|\bfirmware\b",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>Hardware vendors whose installer components are driver parts (folded publisher prefixes, whole words).</summary>
+    internal static readonly string[] DriverVendors = ["nvidia", "advanced micro devices", "amd", "intel", "realtek", "qualcomm", "mediatek", "broadcom", "synaptics", "elan", "conexant", "dolby"];
+
+    /// <summary>Component words that make a driver vendor's entry a driver part, not an app (whole words).</summary>
+    internal static readonly System.Text.RegularExpressions.Regex DriverParts = new(
+        @"\b(graphics|display|audio|hd audio|sound|chipset|installer|install|component|management engine|serial io|rapid storage|optane|bluetooth|wireless|wi-?fi|wlan|ethernet|lan|network|usb|thunderbolt|sata|nvme|raid|touchpad|pointing|precision|platform|telemetry|control panel|hdmi|frameview|usbc|container|ppm|dch|gpio|i2c|sensor|software|radeon|adrenalin)\b",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    private static readonly System.Text.RegularExpressions.Regex KbNumber = new(@"\bKB\d{6,8}\b",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// An installed classic desktop program (an Uninstall registration) that program.uninstall would remove (m9 §20.7, the
+    /// §20.12 decision (e)). Protected, in this order: Optimus itself; Windows components (SystemComponent=1, NoRemove=1),
+    /// updates (a parent entry, a KB number, an update or hotfix release type), publisher "Microsoft Windows", an uninstall
+    /// target under the Windows folder; drivers and driver installers; shared runtimes; then the shared security, backup,
+    /// management and hardware-tool checks. Unlike the other kinds a hardware tool is <c>protected</c> here as well (§20.7:
+    /// "security software, drivers and hardware tools"), with the hardware reason. <paramref name="targetUnderWindows"/> is
+    /// the handler's reading of the uninstall command (never the msiexec Optimus builds itself for a Windows Installer product).
+    /// </summary>
+    public static Protection? Program(string? displayName, string? publisher, string? keyName, bool systemComponent = false, bool noRemove = false,
+        bool hasParent = false, string? releaseType = null, bool targetUnderWindows = false, IReadOnlyList<string>? securityProducts = null)
+    {
+        var name = Fold(displayName);
+        if (name.Length == 0) return new(Protection.ProtectedCode, "Optimus can't tell what this program is.");
+        var compactName = Compact(name);
+        var compactKey = Compact(keyName ?? "");
+        if (OwnProcessPrefixes.Any(p => compactName.StartsWith(p, StringComparison.Ordinal) || compactKey.StartsWith(p, StringComparison.Ordinal)))
+            return new(Protection.ProtectedCode, "This is part of Optimus.");
+        if (systemComponent || noRemove) return new(Protection.ProtectedCode, "Windows marks this as part of the system.");
+        if (hasParent || KbNumber.IsMatch(name) || KbNumber.IsMatch(keyName ?? "")
+            || releaseType is { } rt && System.Text.RegularExpressions.Regex.IsMatch(rt, "update|hotfix", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+            return new(Protection.ProtectedCode, "This is an update, not a program.");
+        var pub = Fold(publisher);
+        if (StartsWithWord(pub, "microsoft windows")) return new(Protection.ProtectedCode, "This is part of Windows.");
+        if (targetUnderWindows) return new(Protection.ProtectedCode, "Its uninstaller is part of Windows.");
+        if (DriverNames.IsMatch(name)) return new(Protection.ProtectedCode, "This is a driver; Optimus never removes drivers.");
+        if (RuntimeNames.IsMatch(name)) return new(Protection.ProtectedCode, "Other programs need this; Optimus never removes shared runtimes.");
+        if (pub.Length > 0 && DriverVendors.Any(v => StartsWithWord(pub, v)) && DriverParts.IsMatch(name))
+            return new(Protection.ProtectedCode, "This is part of a driver; Optimus never removes drivers.");
+        var common = Common(name + " " + Fold(keyName), publisher, securityProducts);
+        return common is { Code: Protection.HardwareLimitCode } hw ? new(Protection.ProtectedCode, hw.Reason) : common;
     }
 
     /// <summary>Words that say what kind of product it is, never whose (left out when a Security Center name is matched).</summary>

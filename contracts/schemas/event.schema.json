@@ -53,7 +53,7 @@
         "properties": {
           "turnId": { "type": "string", "pattern": "^turn-" }, "n": { "type": "integer", "minimum": 0 },
           "status": { "enum": ["started", "finished", "failed"] },
-          "code": { "type": "string", "description": "failed only: auth|quota|rate_limited|overloaded|incomplete|network|bad_request|timeout|cancelled|unavailable|revoked|expired|exhausted|internal|interrupted (m5: the host stopped mid-ask; written on restart or by agent.cancel)|client_error (m5 headless: the CLI exited with no answer)|tool_blocked (m6 §0 headless: the run tried a tool it must not have and was killed)" },
+          "code": { "type": "string", "description": "failed only: auth|quota|rate_limited|overloaded|incomplete|network|bad_request|timeout|cancelled|unavailable|revoked|expired|exhausted|internal|interrupted (m5: the host stopped mid-ask; written on restart or by agent.cancel)|client_error (m5 headless: the CLI exited with no answer)|tool_blocked (m6 §0 headless: the run tried a tool it must not have and was killed)|too_many_commands (m9 §21.11 item 8: runaway protection: the ask used its 16 round trips (24 for a fix), its 40 free commands, or the task its 200 round trips; the app shows failWord('tooManyCommands'))" },
           "usage": { "type": "object", "required": ["inputTokens", "outputTokens"],
                      "properties": { "inputTokens": { "type": "integer" }, "outputTokens": { "type": "integer" } } } } } } }
     },
@@ -92,13 +92,17 @@
         "required": ["turnId", "text", "cardId"],
         "if": { "not": { "anyOf": [{ "required": ["intent"] }, { "required": ["checks"] }] } }, "then": { "properties": { "text": { "minLength": 1 } } },
         "properties": {
-          "turnId": { "type": "string", "pattern": "^turn-" }, "text": { "type": "string", "maxLength": 2000, "description": "The user's words; empty only on a fix ask without words (intent fix)." },
-          "intent": { "const": "fix", "description": "m9 §17.3: a Fix for me ask on cardId." }, "attemptId": { "type": "string", "pattern": "^fix-", "description": "m9 §17.3: the fix attempt the ask started." },
+          "turnId": { "type": "string", "pattern": "^turn-" }, "text": { "type": "string", "maxLength": 2000, "description": "The user's words; empty only on a fix ask without words (intent fix) or a plain first look (intent first_look)." },
+          "intent": { "enum": ["fix", "first_look", "recheck"], "description": "m9 §17.3: fix, a Fix for me ask on cardId. m9 §20.5: first_look, the host-written first look (cardId null). m9 §21 phase 6: recheck, Check again on cardId's AI guide." }, "attemptId": { "type": "string", "pattern": "^fix-", "description": "m9 §17.3: the fix attempt the ask started." },
           "revise": { "type": "string", "pattern": "^plan-", "description": "m9 §17.3: the plan the user asked to change (cancelled, revised)." },
           "checks": { "$ref": "checks.schema.json#/$defs/requestId", "description": "m9 §17.2: the host's continuation after this request of administrator checks ended (text empty; the turn is the host's fixed message)." },
           "cardId": { "type": ["string", "null"] },
           "context": { "type": "object", "required": ["benchRunId", "part"], "additionalProperties": false,
             "properties": { "benchRunId": { "type": "string", "pattern": "^bench-" }, "part": { "enum": ["cpu", "gpu", "ram", "disk"] } } } } } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "agent.command" } } },
+      "then": { "properties": { "stream": { "pattern": "^task:task-" }, "payload": { "$ref": "agent-task.schema.json#/$defs/command" } } }
     },
     {
       "if": { "properties": { "type": { "const": "agent.task" } } },
@@ -129,13 +133,16 @@
         "properties": {
           "operationId": { "type": "string", "pattern": "^op-" }, "planId": { "type": "string", "pattern": "^plan-" },
           "state": { "$ref": "operation.schema.json#/properties/state" },
-          "receipt": { "oneOf": [{ "$ref": "operation.schema.json#/$defs/receipt" }, { "$ref": "operation.schema.json#/$defs/scriptReceipt" }] },
-          "progress": { "type": "string", "description": "Provider operations: a progress line. Fix operations (m9 §4.1): Step n of k on step events. Scripts (m9 §5.7): Making a restore point, then Running · m:ss." },
+          "receipt": { "$ref": "operation.schema.json#/$defs/receipt" },
+          "progress": { "type": "string", "description": "Provider operations: a progress line. Fix operations (m9 §4.1): Step n of k on step events." },
+          "itemList": { "$ref": "operation.schema.json#/properties/itemList" },
+          "adminSession": { "$ref": "operation.schema.json#/properties/adminSession" },
           "manualUri": { "type": "string" },
           "settingsPath": { "type": "string", "description": "Design v59: the page as Windows names it in English (e.g. Settings › Apps › Startup), sent beside manualUri only when Windows’ display language is English and the page has a known path; absent otherwise." },
           "result": { "type": "string", "description": "A provider operation's own result name (operation.schema.json result), on its final event." },
-          "step": { "type": "object", "required": ["n", "state"], "additionalProperties": false, "description": "m9 §4.1: a fix step transition; the final event of a fix has no step.",
-            "properties": { "n": { "type": "integer", "minimum": 1 }, "state": { "$ref": "operation.schema.json#/$defs/fixStep/properties/state" } } } } } } }
+          "step": { "type": "object", "required": ["n", "state"], "additionalProperties": false, "description": "m9 §4.1: a fix step transition; the final event of a fix has no step. m9 §21.3: a checklist step transition (queued, running, done, verified, failed, skipped, notTicked, undone, paused; undone after an undo); its plan-level events have no step.",
+            "properties": { "n": { "type": "integer", "minimum": 1 },
+              "state": { "anyOf": [{ "$ref": "operation.schema.json#/$defs/fixStep/properties/state" }, { "$ref": "operation.schema.json#/$defs/checklistStep/properties/state" }] } } } } } } }
     },
     {
       "if": { "properties": { "type": { "const": "provider.status" } } },

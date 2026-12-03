@@ -22,6 +22,7 @@ public sealed class AliasMap : IAliasMap
         ["app"] = "App", ["process"] = "Process", ["device"] = "Device", ["publisher"] = "Publisher",
         ["display"] = "Display", ["volume"] = "Volume", ["service"] = "Service", ["task"] = "Task",
         ["module"] = "Module", ["threat"] = "Threat", ["product"] = "Product", ["provider"] = "Provider", ["item"] = "Item",
+        ["file"] = "File", ["folder"] = "Folder", // m9 §20.7: storage.folders items
     };
 
     private readonly object _gate = new();

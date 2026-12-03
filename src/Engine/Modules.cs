@@ -43,6 +43,27 @@ public interface IRule
     /// malware detections and Defender threats never declare it.
     /// </summary>
     string? Research => null;
+
+    /// <summary>
+    /// m9 §20.2: how this rule's card usually ends in something the AI or the user can do: a linked change (the card's own
+    /// ActionId, previewed without an AI), suggestions (catalog action ids or setting ids the host adds to the fix turn as
+    /// a hint), or manual with the reason. Every card-producing rule declares one (a test enforces it).
+    /// </summary>
+    CardWay? Way => null;
+}
+
+/// <summary>
+/// m9 §20.2: a rule's way. <see cref="Kind"/> linked | suggests | manual. <see cref="ActionId"/> is the linked change;
+/// <see cref="Suggests"/> are hints (catalog action ids or setting ids; a linked rule may add more); <see cref="Reason"/>
+/// says why a manual card has no change, and what is missing for a suggestion that does not exist yet.
+/// </summary>
+public sealed record CardWay(string Kind, string? ActionId, IReadOnlyList<string> Suggests, string? Reason)
+{
+    public const string LinkedKind = "linked", SuggestsKind = "suggests", ManualKind = "manual";
+
+    public static CardWay Linked(string actionId, params string[] suggests) => new(LinkedKind, actionId, suggests, null);
+    public static CardWay Suggesting(string[] suggests, string? missing = null) => new(SuggestsKind, null, suggests, missing);
+    public static CardWay Manual(string reason) => new(ManualKind, null, [], reason);
 }
 
 /// <summary>One committed evidence item as rules see it.</summary>
@@ -82,9 +103,11 @@ public sealed record FindingDraft(
 /// in M2. <see cref="SettingsUri"/> is an ms-settings: or windowsdefender: destination from the reviewed catalog.
 /// From M4 a card can offer "Preview change" for a catalog action: <see cref="ActionId"/> names it and
 /// <see cref="ActionParameters"/> is the request the engine passes to that handler's ResolveAsync.
+/// m9 §20.2: <see cref="Suggests"/> are the changes that usually fit this card (catalog action ids or setting ids), a hint the
+/// host adds to the fix turn; null takes the rule's <see cref="IRule.Way"/>.
 /// </summary>
 public sealed record CardDraft(string Text, IReadOnlyList<string> Options, IReadOnlyList<string>? Guide = null, string? SettingsUri = null,
-    string? ActionId = null, System.Text.Json.Nodes.JsonObject? ActionParameters = null);
+    string? ActionId = null, System.Text.Json.Nodes.JsonObject? ActionParameters = null, IReadOnlyList<string>? Suggests = null);
 
 /// <summary>A consented, local, no-AI inventory step (onboarding "Check this PC"). Group = UI row name.</summary>
 public interface IInventoryStep

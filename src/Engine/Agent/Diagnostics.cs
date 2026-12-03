@@ -23,7 +23,7 @@ public static class Diagnostics
     /// <summary>network.listeners: exposed (default) = a summary plus what other devices can reach; all = every endpoint row.</summary>
     public static readonly string[] ListenerTargets = ["exposed", "all"];
     public static readonly string[] AllTargets = [.. EventTargets, .. ListenerTargets];
-    public const string Listeners = "network.listeners", SensorsSnapshot = "sensors.snapshot";
+    public const string Listeners = "network.listeners", SensorsSnapshot = "sensors.snapshot", StorageFolders = "storage.folders";
     public const int DefaultSampleSeconds = 15, MinSampleSeconds = 5, DefaultLookbackDays = 7, MaxLookbackDays = 7;
 
     /// <summary>m9 §17.2: the diagnostic tiers.</summary>
@@ -48,11 +48,16 @@ public static class Diagnostics
         new("security.status", "Antivirus, Defender and firewall status.", ["win.security.wsc", "win.security.defender", "win.security.firewall"], 4, false, false),
         // m6 §8: driver-free sensors at 1 Hz for a few seconds (CPU, then GPU). Refused while a benchmark, scan or change runs.
         new(SensorsSnapshot, "Reads CPU and GPU sensors (clocks, GPU temperature, power and fan) at 1 Hz for up to 10 seconds. Refused while a benchmark runs.", [], 8, false, false),
+        // m9 §20.7: the user's own folders, read in the host through IUserFiles (AgentOptions.UserFiles); never part of a scan.
+        new(StorageFolders, "The biggest folders and files in the user's own folders (Downloads, Desktop, Documents, Pictures, Videos, Music) and temporary files, biggest first: " +
+            "where each is (which folder, how deep), folder or file, a type from the extension, size, number of files, last changed and last used where Windows records it. " +
+            "Names follow the names setting (otherwise aliases); paths are never shared. Cloud items and links are listed but not opened.", [], 8, false, false),
         // m9 §17.2: administrator checks. They do not run when called: the user approves them in Optimus first (one Windows
         // prompt), then the elevated helper reads them. The call returns {operationId, status: awaiting_user}.
         new(AdminChecks.DefenderHistory, "Administrator check: threats Microsoft Defender found and what it did, over a window of days (1-90, default 30). Runs after the user approves it.", [], 60, true, false, AdminTier),
-        new(AdminChecks.StorageHealth, "Administrator check: each drive's own health counters (temperature, wear, read and write errors, hours on). Runs after the user approves it.", [], 60, false, false, AdminTier),
-        new(AdminChecks.Encryption, "Administrator check: whether BitLocker protects each drive, and with which kinds of protector. Runs after the user approves it.", [], 60, false, false, AdminTier),
+        // m9 §21.11 item 6: these two run as fixed commands of the admin list (Commands.AdminReads); their result is the command's filtered output.
+        new(AdminChecks.StorageHealth, "Administrator check: each drive's own health counters (temperature, wear, read and write errors, hours on), as the output of a fixed read-only command. Runs after the user approves it.", [], 60, false, false, AdminTier),
+        new(AdminChecks.Encryption, "Administrator check: whether BitLocker protects each drive (status, protection, percent encrypted, method), as the output of a fixed read-only command. Runs after the user approves it.", [], 60, false, false, AdminTier),
     ];
 
     public static DiagnosticDef? Find(string id) => All.FirstOrDefault(d => d.Id == id);
@@ -63,10 +68,20 @@ public static class Diagnostics
     public const string ProposeFix = "propose_fix";
     /// <summary>M9 (contracts/m9-ai-powers.md §7): an online lookup of one research-eligible finding. Needs web; limits.webLookups.</summary>
     public const string WebLookup = "web_lookup";
-    /// <summary>M9 (contracts/m9-ai-powers.md §5): a PowerShell script the user reads and approves. Needs scripts and changes:"fix".</summary>
-    public const string ProposeScript = "propose_script";
-    public const int MaxScriptTitle = 80, MaxScriptWhy = 400, MaxScriptChars = 8192, MaxScriptParts = 12, MaxPartExplains = 200, MaxScriptLine = 200;
     public const int MaxFixTitle = 80, MaxFixWhy = 400, MaxStepWhy = 200, MaxActionWhy = 400, MaxParametersBytes = 2048;
+
+    /// <summary>m9 §21.3: a command step's title, what line and command (or undo command) text.</summary>
+    public const int MaxStepTitle = Actions.ActionService.StepTitle, MaxStepWhat = Actions.ActionService.StepWhat, MaxStepCommand = Actions.ActionService.MaxStepCommand;
+    /// <summary>
+    /// m9 §21 phase 1 (contracts/m9-ai-powers.md §21.11): one free read-only command. The host expands placeholders, parses
+    /// and classifies it, and runs it only when it is read-only; anything else comes back with the reason. Needs the
+    /// "Look around with read-only commands" permission (<see cref="CommandsAllowed"/>).
+    /// </summary>
+    public const string RunCommand = "run_command";
+    public const int MaxCommandChars = Commands.CommandClassifier.MaxTextLength, MaxCommandWhy = 200;
+
+    /// <summary>m9 §21.11 item 6: the commands one administrator read request may list (one Windows prompt; the helper's 1–4 items).</summary>
+    public const int MaxAdminCommands = AdminChecks.MaxChecksPerRequest;
 
     /// <summary>M5 (contracts/m5-chat.md §5): always allowed, read-only or deck-only, no diagnostic budget.</summary>
     public const string GetCards = "get_cards", GetPcSpecs = "get_pc_specs", GetReportHistory = "get_report_history", NoteCard = "note_card", AddCard = "add_card";
@@ -75,8 +90,19 @@ public static class Diagnostics
     public const int MaxBenchmarks = 5, DefaultBenchmarks = 1;
     /// <summary>M9 (contracts/m9-ai-powers.md §2): the app guide; always allowed, no diagnostic budget, bytes counted.</summary>
     public const string GetAppGuide = "get_app_guide";
-    public static readonly string[] ContextTools = [GetCards, GetPcSpecs, GetReportHistory, NoteCard, AddCard, GetBenchmarks, GetFanGuidance, GetAppGuide];
-    public static readonly string[] ToolNames = [ListCapabilities, GetFindings, RunDiagnostic, GetOperation, RequestAction, ProposeFix, ProposeScript, WebLookup, .. ContextTools];
+    /// <summary>m9 §21.11 item 12 (phase 6): the AI's explanation and its how-to guide on a card (deck-only, no budget).</summary>
+    public const string ExplainCard = "explain_card", GuideCard = "guide_card";
+    public static readonly string[] ContextTools = [GetCards, GetPcSpecs, GetReportHistory, NoteCard, AddCard, ExplainCard, GuideCard, GetBenchmarks, GetFanGuidance, GetAppGuide];
+
+    /// <summary>note_card outcomes: a fix request's (FixAttempts) and, after Check again on a guide, the opinions that change no status.</summary>
+    public static readonly string[] NoteOutcomes = [.. FixAttempts.Outcomes, .. Transport.AiCardSchemas.RecheckOutcomes];
+    public static readonly string[] ToolNames = [ListCapabilities, GetFindings, RunDiagnostic, GetOperation, RequestAction, ProposeFix, WebLookup, RunCommand, .. ContextTools];
+
+    /// <summary>
+    /// m9 §21 phase 1: the one permission check for run_command: the row "Look around with read-only commands" of the
+    /// permissions model <c>commands</c> (do.checks, carried by the grant as <c>checks</c>; §21.11 item 11).
+    /// </summary>
+    public static bool CommandsAllowed(Grant grant) => grant.Checks;
 
     public const int MaxNoteChars = 600, MaxCardTitle = 120, MaxCardWhy = 400, MaxCardRefs = 5, MaxHistory = 10, DefaultHistory = 5;
     public const int MaxFindingIds = 50, MaxCursor = 16, MaxTopic = 80, MaxActionId = 64;
@@ -85,7 +111,7 @@ public static class Diagnostics
     public static string IdPattern(string prefix) => "^" + prefix + "-[A-Za-z0-9-]{1,80}$";
 
     /// <summary>get_app_guide topics: the fixed ones, changes:&lt;group&gt; and action:&lt;actionId&gt; (the host checks the name).</summary>
-    public const string TopicPattern = @"^(overview|features|tools|permissions|changes|web|changes:[a-z0-9_]{1,32}|action:[a-z0-9_.]{1,64})$";
+    public const string TopicPattern = @"^(overview|features|tools|permissions|changes|fixing|commands|plans|network|drivers|cards|web|changes:[a-z0-9_]{1,32}|action:[a-z0-9_.]{1,64})$";
 
     /// <summary>The shape of a catalog action ID (request_action.actionId in the MCP catalog; the host checks it is a real one).</summary>
     public const string ActionIdPattern = @"^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$";
@@ -94,7 +120,8 @@ public static class Diagnostics
     public static readonly string[] Categories = ["security", "performance", "storage", "privacy_telemetry", "diagnostics", "customization", "misc"];
 
     /// <summary>
-    /// The tools for a grant: run_diagnostic's enum lists only granted diagnostics; request_action only with changes != off;
+    /// The tools for a grant: run_diagnostic's enum lists only granted diagnostics; request_action and propose_fix only
+    /// with change; run_command only with checks;
     /// get_pc_specs only with see.specs; get_report_history and get_benchmarks only with see.history (get_benchmarks also
     /// when the ask is about a benchmark run, <paramref name="benchContext"/>, m9 §1.1).
     /// </summary>
@@ -146,16 +173,16 @@ public static class Diagnostics
                 },
                 ["additionalProperties"] = false,
             }),
-            .. grant.CanRequestChanges ? new[] { RequestActionSpec(actionIds ?? []) } : [],
-            .. grant.Changes == "fix" ? new[] { ProposeFixSpec(grant.Limits.FixSteps) } : [],
-            .. grant.Changes == "fix" && grant.Scripts ? new[] { ProposeScriptSpec() } : [],
+            .. grant.Change ? new[] { RequestActionSpec(actionIds ?? []) } : [],
+            .. grant.Change ? new[] { ProposeFixSpec(grant.Limits.FixSteps) } : [],
             .. grant.Web ? new[] { WebLookupSpec() } : [],
+            .. CommandsAllowed(grant) ? new[] { RunCommandSpec(grant.Admin) } : [],
             .. ContextToolSpecs(grant, benchContext),
         ];
     }
 
-    /// <summary>A grant with everything on (every diagnostic, multi-step fixes, see all), default limits: the full tool specs.</summary>
-    public static Grant FullGrant { get; } = new([.. All.Select(d => d.Id)], true, new Limits(), 900, "fix", SeeSpecs: true, SeeHistory: true, Scripts: true, Web: true, Admin: true);
+    /// <summary>A grant with everything on (every diagnostic, commands, changes, see all), default limits: the full tool specs.</summary>
+    public static Grant FullGrant { get; } = new([.. All.Select(d => d.Id)], true, new Limits(), 900, Change: true, SeeSpecs: true, SeeHistory: true, Web: true, Admin: true, Checks: true);
 
     /// <summary>Every model-facing tool as offered under <see cref="FullGrant"/> (the guide, its version and the MCP comparison).</summary>
     public static IReadOnlyList<ToolSpec> FullTools(IReadOnlyList<string> actionIds) => Tools(FullGrant, actionIds, benchContext: true);
@@ -182,9 +209,9 @@ public static class Diagnostics
 
     private static IReadOnlyList<ToolSpec> AllContextToolSpecs() =>
     [
-        new(GetCards, "Returns the suggestion cards the user sees, in order, with their status and any AI note.", Empty()),
-        new(GetPcSpecs, "Returns this PC's specs from the onboarding inventory (CPU, GPU, memory, storage, Windows, displays).", Empty()),
-        new(GetReportHistory, "Returns recent reports with their counts, and what changed between the current report and the previous one.", new JsonObject
+        new(GetCards, "Returns the suggestion cards the user sees, with their status and any AI note. They come in order.", Empty()),
+        new(GetPcSpecs, "Returns this PC's specs (CPU, GPU, memory, storage, Windows, displays). They come from the onboarding inventory.", Empty()),
+        new(GetReportHistory, "Returns recent reports with their counts, and what changed since the previous one.", new JsonObject
         {
             ["type"] = "object",
             ["properties"] = new JsonObject { ["limit"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = MaxHistory, ["default"] = DefaultHistory } },
@@ -197,7 +224,11 @@ public static class Diagnostics
             {
                 ["cardId"] = new JsonObject { ["type"] = "string", ["pattern"] = IdPattern("card") },
                 ["text"] = new JsonObject { ["type"] = "string", ["maxLength"] = MaxNoteChars },
-                ["outcome"] = new JsonObject { ["type"] = "string", ["enum"] = Json.Array(FixAttempts.Outcomes), ["description"] = "Only when you end a fix request without a plan: needs_user (the user has to do it) or nothing_to_fix. The note says why." },
+                ["outcome"] = new JsonObject
+                {
+                    ["type"] = "string", ["enum"] = Json.Array(NoteOutcomes),
+                    ["description"] = "Only when you end a fix request without a plan: needs_user (only when Windows offers no way at all) or nothing_to_fix. After Check again on your guide: looks_fixed or still_happening (your opinion; it changes no status). The note says why.",
+                },
             },
             ["required"] = new JsonArray("cardId", "text"),
             ["additionalProperties"] = false,
@@ -212,10 +243,15 @@ public static class Diagnostics
                 ["category"] = new JsonObject { ["type"] = "string", ["enum"] = Json.Array(Categories) },
                 ["findingIds"] = IdList(IdPattern("fnd")),
                 ["evidenceIds"] = IdList(IdPattern("ev")),
+                ["found"] = Transport.AiCardSchemas.Found(), // m9 §21 phase 6
             },
             ["required"] = new JsonArray("title", "why", "category"),
             ["additionalProperties"] = false,
         }),
+        // m9 §21.11 item 12 (phase 6): an explanation or a how-to guide on a card; the user sees it in the card.
+        new(ExplainCard, "Puts your explanation on a card. The user opens it from the card; it changes nothing on the PC.", Transport.AiCardSchemas.Explain()),
+        new(GuideCard, "Puts a how-to guide on a card. Up to 8 steps the user does; a step may open a Settings page or a Windows tool. It changes nothing on the PC.",
+            Transport.AiCardSchemas.Guide(Transport.GuidePlaces.Ids)),
         new(GetBenchmarks, "Returns benchmark results (scores, verdicts, observations, evidence): one run by runId, or the latest runs (limit 1-5, default 1). You cannot start a benchmark.", new JsonObject
         {
             ["type"] = "object",
@@ -226,14 +262,14 @@ public static class Diagnostics
             },
             ["additionalProperties"] = false,
         }),
-        new(GetFanGuidance, "Returns Optimus's cooling guidance for one part (text tips only; there are no fan curves to set).", new JsonObject
+        new(GetFanGuidance, "Returns Optimus's cooling tips for one part (there are no fan curves to set).", new JsonObject
         {
             ["type"] = "object",
             ["properties"] = new JsonObject { ["part"] = new JsonObject { ["type"] = "string", ["enum"] = Json.Array(["cpu", "gpu", "ram", "disk"]) } },
             ["required"] = new JsonArray("part"),
             ["additionalProperties"] = false,
         }),
-        new(GetAppGuide, "Returns Optimus's guide: what the app and you can do now. Topics: overview (default), features, tools, permissions, changes, changes:<group>, action:<actionId>, web.", new JsonObject
+        new(GetAppGuide, "Returns Optimus's guide: what the app and you can do now. Topics: overview (default), features, tools, permissions, changes, fixing, commands, plans, network, drivers, cards, changes:<group>, action:<actionId>, web.", new JsonObject
         {
             ["type"] = "object",
             ["properties"] = new JsonObject { ["topic"] = new JsonObject { ["type"] = "string", ["maxLength"] = MaxTopic, ["pattern"] = TopicPattern } },
@@ -242,7 +278,7 @@ public static class Diagnostics
     ];
 
     /// <summary>
-    /// cardRef (m9 §17.3) on request_action, propose_fix and propose_script: {cardId} of an open card in the task's report, so the
+    /// cardRef (m9 §17.3) on request_action and propose_fix: {cardId} of an open card in the task's report, so the
     /// plan belongs to that card (a paired window's way; inside a fix request the plan already belongs to the card asked about).
     /// </summary>
     public static JsonObject CardRefSchema() => new()
@@ -293,8 +329,9 @@ public static class Diagnostics
     /// orders them and refuses the whole fix when any step can't be made. It never approves anything itself.
     /// </summary>
     private static ToolSpec ProposeFixSpec(int maxSteps) => new(ProposeFix,
-        "Proposes a fix as a short list of catalog changes the user approves once in the app. Optimus checks every step first; " +
-        "if one can't be made, nothing is proposed and you get the reason per step. Poll get_operation with the returned planId.",
+        "Proposes a fix as a short list of steps the user ticks and runs in the app. A step is a catalog change {kind:\"change\", actionId, …} " +
+        "or a PowerShell command {kind:\"command\", title, what, command, undoCommand?, undo, admin, needs?}. With a command step the steps run in " +
+        "your order and a failure stops the rest; Optimus refuses some commands and marks risky ones. Poll get_operation with the returned planId.",
         new JsonObject
         {
             ["type"] = "object",
@@ -312,57 +349,24 @@ public static class Diagnostics
                         ["type"] = "object",
                         ["properties"] = new JsonObject
                         {
+                            ["kind"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("change", "command") },
                             ["actionId"] = new JsonObject { ["type"] = "string", ["maxLength"] = MaxActionId, ["pattern"] = ActionIdPattern },
                             ["targetRef"] = TargetRefSchema(),
                             ["parameters"] = new JsonObject { ["type"] = "object" },
+                            ["title"] = new JsonObject { ["type"] = "string", ["maxLength"] = MaxStepTitle },
+                            ["what"] = new JsonObject { ["type"] = "string", ["maxLength"] = MaxStepWhat },
+                            ["command"] = new JsonObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = MaxStepCommand },
+                            ["undoCommand"] = new JsonObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = MaxStepCommand },
+                            ["undo"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("yes", "no", "none") },
+                            ["admin"] = new JsonObject { ["type"] = "boolean" },
+                            ["needs"] = new JsonObject { ["type"] = "array", ["maxItems"] = maxSteps, ["items"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1 } },
                             ["why"] = new JsonObject { ["type"] = "string", ["maxLength"] = MaxStepWhy },
                         },
-                        ["required"] = new JsonArray("actionId"),
                         ["additionalProperties"] = false,
                     },
                 },
             },
             ["required"] = new JsonArray("title", "why", "steps"),
-            ["additionalProperties"] = false,
-        });
-
-    /// <summary>
-    /// propose_script (m9 §5.2): a PowerShell script the user reads line by line and approves once in the app. Optimus checks
-    /// the text and screens it for known patterns first; it never runs before that approval, and the AI can never run it.
-    /// </summary>
-    private static ToolSpec ProposeScriptSpec() => new(ProposeScript,
-        "Proposes a PowerShell script the user reads and approves in Optimus. Use it only when no catalog change or fix fits. " +
-        "Plain ASCII, one purpose, every part explained. Optimus refuses scripts that touch voltage, clocks, fans, boot or disks, or that download, decode or build code; " +
-        "its screening is not a safety check. Nothing runs before the user approves. Poll get_operation with the returned planId.",
-        new JsonObject
-        {
-            ["type"] = "object",
-            ["properties"] = new JsonObject
-            {
-                ["findingRef"] = new JsonObject { ["type"] = "string", ["pattern"] = IdPattern("fnd") },
-                ["cardRef"] = CardRefSchema(),
-                ["title"] = new JsonObject { ["type"] = "string", ["maxLength"] = MaxScriptTitle },
-                ["why"] = new JsonObject { ["type"] = "string", ["maxLength"] = MaxScriptWhy },
-                ["script"] = new JsonObject { ["type"] = "string", ["maxLength"] = MaxScriptChars },
-                ["parts"] = new JsonObject
-                {
-                    ["type"] = "array", ["minItems"] = 1, ["maxItems"] = MaxScriptParts,
-                    ["items"] = new JsonObject
-                    {
-                        ["type"] = "object",
-                        ["properties"] = new JsonObject
-                        {
-                            ["fromLine"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = MaxScriptLine },
-                            ["toLine"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = MaxScriptLine },
-                            ["explains"] = new JsonObject { ["type"] = "string", ["maxLength"] = MaxPartExplains },
-                        },
-                        ["required"] = new JsonArray("fromLine", "toLine", "explains"),
-                        ["additionalProperties"] = false,
-                    },
-                },
-                ["elevated"] = new JsonObject { ["type"] = "boolean" },
-            },
-            ["required"] = new JsonArray("title", "why", "script", "parts"),
             ["additionalProperties"] = false,
         });
 
@@ -381,6 +385,61 @@ public static class Diagnostics
             ["additionalProperties"] = false,
         });
 
+    /// <summary>
+    /// run_command (m9 §21.11): one PowerShell command line that only reads. Optimus classifies it and runs it at once only
+    /// when it is read-only; the user sees exactly what ran and its output in the app.
+    /// </summary>
+    private static ToolSpec RunCommandSpec(bool admin)
+    {
+        var properties = new JsonObject
+        {
+            ["command"] = new JsonObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = MaxCommandChars },
+            ["why"] = new JsonObject { ["type"] = "string", ["maxLength"] = MaxCommandWhy },
+        };
+        // m9 §21.11 item 6: with administrator rights in the grant, an administrator read request instead of one command.
+        if (admin) properties["admin"] = AdminCommandsSchema();
+        return new(RunCommand,
+            "Runs one read-only command and returns its output. The command is PowerShell; Optimus checks it first: only commands on its read-only list run, " +
+            "at once and without the user's approval; anything that changes something comes back unrun with the reason. The user sees each command and its output. " +
+            "Names in the output are placeholders such as <user> or %USERPROFILE%; you may write them back into a command." + (admin ? " " + AdminCommandsLine : ""),
+            new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = properties,
+                // With admin: command and why, or admin (the host refuses both or neither).
+                ["required"] = admin ? new JsonArray() : new JsonArray("command", "why"),
+                ["additionalProperties"] = false,
+            });
+    }
+
+    /// <summary>run_command's <c>admin</c> property (m9 §21.11 item 6); the MCP catalog uses the same schema.</summary>
+    public static JsonObject AdminCommandsSchema() => new()
+    {
+        ["type"] = "array", ["minItems"] = 1, ["maxItems"] = MaxAdminCommands,
+        ["description"] = AdminCommandsDescription,
+        ["items"] = new JsonObject
+        {
+            ["type"] = "object",
+            ["properties"] = new JsonObject
+            {
+                ["command"] = new JsonObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = MaxCommandChars },
+                ["why"] = new JsonObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = MaxCommandWhy },
+            },
+            ["required"] = new JsonArray("command", "why"),
+            ["additionalProperties"] = false,
+        },
+    };
+
+    /// <summary>
+    /// m9 §21.11 item 6, model-facing (design words): how a read that needs administrator rights is asked for.
+    /// </summary>
+    public const string AdminCommandsLine =
+        "A read that needs administrator rights comes back unrun with reason needs_admin. Ask for it again in admin [{command, why}] instead of command and why; the user approves it in a Windows window first.";
+
+    public const string AdminCommandsDescription =
+        "Instead of command and why: read-only commands that need administrator rights, each with why. They don't run now: the user approves them in Optimus, " +
+        "Windows asks once, and Optimus's administrator window lists them exactly. Each item gets an operationId; the results come back to you when they end.";
+
     /// <summary>Validated arguments, or an error message. Unknown properties, wrong types and out-of-range values are rejected.</summary>
     public static (JsonObject? Args, string? Error) Validate(string tool, JsonObject? raw, Grant grant)
     {
@@ -393,14 +452,16 @@ public static class Diagnostics
             GetOperation => ["operationId", "planId"],
             RequestAction => ["actionId", "targetRef", "parameters", "findingRef", "why", "cardRef"],
             ProposeFix => ["findingRef", "title", "why", "steps", "cardRef"],
-            ProposeScript => ["findingRef", "title", "why", "script", "parts", "elevated", "cardRef"],
             WebLookup => ["findingRef"],
+            RunCommand => ["command", "why", "admin"],
             GetReportHistory => ["limit"],
             GetBenchmarks => ["runId", "limit"],
             GetFanGuidance => ["part"],
             GetAppGuide => ["topic"],
             NoteCard => ["cardId", "text", "outcome"],
-            AddCard => ["title", "why", "category", "findingIds", "evidenceIds"],
+            AddCard => ["title", "why", "category", "findingIds", "evidenceIds", "found"],
+            ExplainCard => ["cardRef", "text"],
+            GuideCard => ["cardRef", "title", "intro", "steps"],
             _ => [],
         };
         if (!ToolNames.Contains(tool)) return (null, $"Unknown tool {tool}.");
@@ -446,6 +507,178 @@ public static class Diagnostics
                 || !System.Text.RegularExpressions.Regex.IsMatch(cid, IdPattern("card")))
                 throw new ArgumentException("cardRef must be {\"cardId\": \"card-…\"} naming a card from get_cards.");
             args["cardRef"] = new JsonObject { ["cardId"] = cid };
+        }
+        // m9 §21.11 item 11: needs = earlier steps (1-based, distinct, before step n) this step uses.
+        static JsonArray? Needs(JsonObject so, int n)
+        {
+            if (so["needs"] is null) return null;
+            if (so["needs"] is not JsonArray a || a.Count > n - 1) throw new ArgumentException($"Step {n}: needs lists earlier step numbers.");
+            var list = new List<int>();
+            foreach (var x in a)
+            {
+                if (x is not JsonValue v || Json.Number(v) is not double d || d != Math.Floor(d) || d < 1 || d >= n || list.Contains((int)d))
+                    throw new ArgumentException($"Step {n}: needs lists earlier step numbers.");
+                list.Add((int)d);
+            }
+            return new JsonArray([.. list.Order().Select(i => (JsonNode?)JsonValue.Create(i))]);
+        }
+        // m9 §21.3: a command step; the command and undo command are kept EXACTLY (they are shown and run as written once the
+        // host expanded the placeholders), the title and what are plain display text.
+        static JsonObject CommandStep(JsonObject so, int n)
+        {
+            if (so.Select(kv => kv.Key).FirstOrDefault(k => k is not ("kind" or "title" or "what" or "command" or "undoCommand" or "undo" or "admin" or "needs" or "why")) is { } bad)
+                throw new ArgumentException($"Step {n}: unknown command step argument {bad}.");
+            string Plain(string key, int max)
+            {
+                if (so[key] is not JsonValue v || !v.TryGetValue<string>(out var s) || s.Length > max || Actions.ActionService.PlainText(s) is not { } clean)
+                    throw new ArgumentException($"Step {n}: {key} must be text of at most {max} characters.");
+                return clean;
+            }
+            string? Exact(string key)
+            {
+                if (so[key] is null) return null;
+                if (so[key] is not JsonValue v || !v.TryGetValue<string>(out var s) || s.Trim().Length == 0 || s.Length > MaxStepCommand)
+                    throw new ArgumentException($"Step {n}: {key} must be a command of at most {MaxStepCommand} characters.");
+                return s;
+            }
+            var step = new JsonObject
+            {
+                ["kind"] = "command", ["title"] = Plain("title", MaxStepTitle), ["what"] = Plain("what", MaxStepWhat),
+                ["command"] = Exact("command") ?? throw new ArgumentException($"Step {n}: command is required."),
+            };
+            var undo = so["undo"] is JsonValue uv && uv.TryGetValue<string>(out var us) && us is "yes" or "no" or "none" ? us
+                : throw new ArgumentException($"Step {n}: undo is yes, no or none.");
+            var undoCommand = Exact("undoCommand");
+            if ((undo == "yes") != (undoCommand is not null))
+                throw new ArgumentException($"Step {n}: give undoCommand exactly when undo is yes.");
+            step["undoCommand"] = undoCommand;
+            step["undo"] = undo;
+            step["admin"] = so["admin"] is JsonValue av && av.TryGetValue<bool>(out var admin) ? admin
+                : throw new ArgumentException($"Step {n}: admin is true or false.");
+            if (Needs(so, n) is { } needs) step["needs"] = needs;
+            if (so["why"] is not null)
+            {
+                if (so["why"] is not JsonValue wv || !wv.TryGetValue<string>(out var ws) || ws.Length > MaxStepWhy)
+                    throw new ArgumentException($"A step's why must be text of at most {MaxStepWhy} characters.");
+                if (Actions.ActionService.PlainText(ws) is { } cleanWhy) step["why"] = cleanWhy;
+            }
+            return step;
+        }
+        // m9 §21 phase 6: plain text in a nested object (the same cleaning as Text), null when absent and not required.
+        static string? Plain(JsonObject o, string key, string where, int max, bool required = false)
+        {
+            if (o[key] is null) return required ? throw new ArgumentException($"{where}: {key} is required.") : null;
+            if (o[key] is not JsonValue v || !v.TryGetValue<string>(out var s) || s.Length > max) throw new ArgumentException($"{where}: {key} must be text of at most {max} characters.");
+            var clean = new string(s.Where(ch => char.GetUnicodeCategory(ch) is not (System.Globalization.UnicodeCategory.Control or System.Globalization.UnicodeCategory.Format) || ch == '\n').ToArray()).Trim();
+            if (clean.Length == 0) return required ? throw new ArgumentException($"{where}: {key} must not be empty.") : null;
+            return clean;
+        }
+        static void Only(JsonObject o, string where, params string[] keys)
+        {
+            if (o.Select(kv => kv.Key).FirstOrDefault(k => !keys.Contains(k)) is { } bad) throw new ArgumentException($"{where}: unknown argument {bad}.");
+        }
+        static string? OneOf(JsonObject o, string key, string where, string[] values)
+        {
+            if (o[key] is null) return null;
+            return o[key] is JsonValue v && v.TryGetValue<string>(out var s) && values.Contains(s) ? s
+                : throw new ArgumentException($"{where}: {key} must be one of: {string.Join(", ", values)}.");
+        }
+        static double? Number(JsonObject o, string key, string where, bool required = false)
+        {
+            if (o[key] is null) return required ? throw new ArgumentException($"{where}: {key} is required.") : null;
+            return o[key] is JsonValue v && Json.Number(v) is double d && double.IsFinite(d) && d >= 0 && d <= Transport.AiCardSchemas.MaxMeterNumber ? d
+                : throw new ArgumentException($"{where}: {key} must be a number from 0 to {Transport.AiCardSchemas.MaxMeterNumber}.");
+        }
+        static JsonArray List(JsonNode? node, string key, int max)
+        {
+            if (node is null) return [];
+            if (node is not JsonArray a || a.Count > max || a.Any(x => x is not JsonObject)) throw new ArgumentException($"{key} must be a list of up to {max} objects.");
+            return a;
+        }
+        // add_card found (m9 §21.11 item 12): plain text, capped; sources keep only their reference (the host resolves and checks them).
+        static JsonObject Found(JsonNode node)
+        {
+            const string F = "found";
+            if (node is not JsonObject f) throw new ArgumentException("found must be an object.");
+            Only(f, F, "summary", "facts", "meter", "eventsTitle", "events", "sources", "next");
+            var S = Transport.AiCardSchemas.MaxSummary;
+            var found = new JsonObject();
+            if (Plain(f, "summary", F, S) is { } summary) found["summary"] = summary;
+            var facts = new JsonArray();
+            foreach (JsonObject x in List(f["facts"], "found.facts", Transport.AiCardSchemas.MaxFacts).Cast<JsonObject>())
+            {
+                Only(x, "A fact", "label", "value", "tone");
+                var fact = new JsonObject { ["label"] = Plain(x, "label", "A fact", Transport.AiCardSchemas.MaxFactLabel, true), ["value"] = Plain(x, "value", "A fact", Transport.AiCardSchemas.MaxFactValue, true) };
+                if (OneOf(x, "tone", "A fact", Transport.AiCardSchemas.FactTones) is { } tone) fact["tone"] = tone;
+                facts.Add(fact);
+            }
+            if (facts.Count > 0) found["facts"] = facts;
+            if (f["meter"] is { } mn)
+            {
+                if (mn is not JsonObject m) throw new ArgumentException("found.meter must be an object.");
+                Only(m, "The meter", "label", "value", "max", "unit", "mark", "markLabel", "note");
+                var max = Number(m, "max", "The meter", true)!.Value;
+                if (max <= 0) throw new ArgumentException("The meter: max must be more than 0.");
+                var meter = new JsonObject { ["label"] = Plain(m, "label", "The meter", Transport.AiCardSchemas.MaxMeterLabel, true), ["value"] = Number(m, "value", "The meter", true), ["max"] = max };
+                if (Plain(m, "unit", "The meter", Transport.AiCardSchemas.MaxMeterUnit) is { } unit) meter["unit"] = unit;
+                if (Number(m, "mark", "The meter") is { } mark) meter["mark"] = mark;
+                if (Plain(m, "markLabel", "The meter", Transport.AiCardSchemas.MaxMeterLabel) is { } markLabel) meter["markLabel"] = markLabel;
+                if (Plain(m, "note", "The meter", Transport.AiCardSchemas.MaxMeterNote) is { } note) meter["note"] = note;
+                found["meter"] = meter;
+            }
+            if (Plain(f, "eventsTitle", F, Transport.AiCardSchemas.MaxEventsTitle) is { } eventsTitle) found["eventsTitle"] = eventsTitle;
+            var events = new JsonArray();
+            foreach (JsonObject x in List(f["events"], "found.events", Transport.AiCardSchemas.MaxEvents).Cast<JsonObject>())
+            {
+                Only(x, "An event", "at", "text", "tone");
+                var ev = new JsonObject { ["at"] = Plain(x, "at", "An event", Transport.AiCardSchemas.MaxEventAt, true), ["text"] = Plain(x, "text", "An event", Transport.AiCardSchemas.MaxEventText, true) };
+                if (OneOf(x, "tone", "An event", Transport.AiCardSchemas.EventTones) is { } tone) ev["tone"] = tone;
+                events.Add(ev);
+            }
+            if (events.Count > 0) found["events"] = events;
+            var sources = new JsonArray();
+            foreach (JsonObject x in List(f["sources"], "found.sources", Transport.AiCardSchemas.MaxSources).Cast<JsonObject>())
+            {
+                Only(x, "A source", "label", "kind", "commandId", "operationId", "evidenceId");
+                var refs = new[] { ("commandId", "cmd"), ("operationId", "op"), ("evidenceId", "ev") }.Where(r => x[r.Item1] is not null).ToList();
+                if (refs.Count != 1) throw new ArgumentException("A source names exactly one of commandId, operationId or evidenceId.");
+                var (refKey, prefix) = refs[0];
+                if (x[refKey] is not JsonValue rv || !rv.TryGetValue<string>(out var refId) || !System.Text.RegularExpressions.Regex.IsMatch(refId, IdPattern(prefix)))
+                    throw new ArgumentException($"A source's {refKey} must be an ID starting with {prefix}-.");
+                var src = new JsonObject { ["label"] = Plain(x, "label", "A source", Transport.AiCardSchemas.MaxSourceLabel, true), [refKey] = refId };
+                if (OneOf(x, "kind", "A source", Transport.AiCardSchemas.SourceKinds) is { } kind) src["kind"] = kind;
+                sources.Add(src);
+            }
+            if (sources.Count > 0) found["sources"] = sources;
+            if (OneOf(f, "next", F, Transport.AiCardSchemas.Next) is { } next) found["next"] = next;
+            return found;
+        }
+        // guide_card steps (m9 §21.11 item 12): 1–8, plain text; open only from the host's allowlist.
+        static JsonArray GuideSteps(JsonNode? node, string? cardId)
+        {
+            if (node is not JsonArray a || a.Count is 0 || a.Count > Transport.AiCardSchemas.MaxGuideSteps || a.Any(x => x is not JsonObject))
+                throw new ArgumentException($"steps must be a list of 1-{Transport.AiCardSchemas.MaxGuideSteps} steps.");
+            var steps = new JsonArray();
+            foreach (var x in a.Cast<JsonObject>())
+            {
+                var where = $"Step {steps.Count + 1}";
+                Only(x, where, "text", "detail", "open");
+                var step = new JsonObject { ["text"] = Plain(x, "text", where, Transport.AiCardSchemas.MaxGuideStepText, true) };
+                if (Plain(x, "detail", where, Transport.AiCardSchemas.MaxGuideStepDetail) is { } detail) step["detail"] = detail;
+                if (x["open"] is not null)
+                {
+                    if (x["open"] is not JsonValue ov || !ov.TryGetValue<string>(out var open) || !Transport.GuidePlaces.Ids.Contains(open))
+                    {
+                        // Never the place the AI wrote: the card and the step only.
+                        Transport.Logging.AppLog.Current.Warn($"agent: guide_card refused reason=bad_open_place card={Ids.LogId(cardId, "card")} step={steps.Count + 1}",
+                            Transport.Logging.ErrorSites.CardToolRefused);
+                        throw new ArgumentException($"{where}: open must be a place from the list in the tool's schema.");
+                    }
+                    step["open"] = open;
+                }
+                steps.Add(step);
+            }
+            return steps;
         }
         int? Int(string key)
         {
@@ -541,9 +774,20 @@ public static class Diagnostics
                     foreach (var item in stepList)
                     {
                         if (item is not JsonObject so) throw new ArgumentException("Each step must be an object.");
-                        if (so.Select(kv => kv.Key).FirstOrDefault(k2 => k2 is not ("actionId" or "targetRef" or "parameters" or "why")) is { } bad)
+                        // m9 §21.3: a command step {kind:"command", title, what, command, undoCommand?, undo, admin, needs?, why?}.
+                        var kind = so["kind"] is null ? (so["command"] is not null ? "command" : "change")
+                            : so["kind"] is JsonValue kv0 && kv0.TryGetValue<string>(out var k0) && k0 is "change" or "command" ? k0
+                            : throw new ArgumentException("A step's kind is change or command.");
+                        if (kind == "command")
+                        {
+                            outSteps.Add(CommandStep(so, outSteps.Count + 1));
+                            continue;
+                        }
+                        if (so.Select(kv => kv.Key).FirstOrDefault(k2 => k2 is not ("kind" or "actionId" or "targetRef" or "parameters" or "why" or "needs")) is { } bad)
                             throw new ArgumentException($"Unknown step argument {bad}.");
                         var step = new JsonObject();
+                        if (so["kind"] is not null) step["kind"] = "change";
+                        if (Needs(so, outSteps.Count + 1) is { } changeNeeds) step["needs"] = changeNeeds;
                         if (so["actionId"] is not JsonValue av || !av.TryGetValue<string>(out var stepAction) || stepAction.Length > MaxActionId
                             || !System.Text.RegularExpressions.Regex.IsMatch(stepAction, ActionIdPattern))
                             throw new ArgumentException("Each step needs an actionId from the catalog.");
@@ -561,33 +805,38 @@ public static class Diagnostics
                     args["steps"] = outSteps;
                     CardRef();
                     break;
-                case ProposeScript:
-                    // Only the JSON shapes are checked here (generous bounds): the text, the parts, title and why are judged by the
-                    // host when it builds the plan, and anything wrong there is a refused (ineligible) plan with its rule (m9 §5.7).
-                    if (Str("findingRef", 64) is { } scriptFinding)
-                    {
-                        if (!System.Text.RegularExpressions.Regex.IsMatch(scriptFinding, IdPattern("fnd"))) throw new ArgumentException("findingRef must be a finding ID.");
-                        args["findingRef"] = scriptFinding;
-                    }
-                    args["title"] = Str("title", 2000) ?? throw new ArgumentException("title is required.");
-                    args["why"] = Str("why", 8000) ?? throw new ArgumentException("why is required.");
-                    args["script"] = Str("script", 65536) ?? throw new ArgumentException("script is required.");
-                    if (raw["parts"] is not JsonArray partList || partList.Count > 64 || partList.Any(x => x is not JsonObject po
-                            || po.Any(kv => kv.Key is not ("fromLine" or "toLine" or "explains"))
-                            || (po["explains"] is JsonValue ev && ev.TryGetValue<string>(out var es) && es.Length > 2000)))
-                        throw new ArgumentException("parts must be a list of {fromLine, toLine, explains}.");
-                    args["parts"] = partList.DeepClone();
-                    if (raw["elevated"] is { } el)
-                    {
-                        if (el is not JsonValue elv || !elv.TryGetValue<bool>(out var elevated)) throw new ArgumentException("elevated must be true or false.");
-                        args["elevated"] = elevated;
-                    }
-                    CardRef();
-                    break;
                 case WebLookup:
                     var lookupFinding = Str("findingRef", 64) ?? throw new ArgumentException("findingRef is required.");
                     if (!System.Text.RegularExpressions.Regex.IsMatch(lookupFinding, IdPattern("fnd"))) throw new ArgumentException("findingRef must be a finding ID.");
                     args["findingRef"] = lookupFinding;
+                    break;
+                case RunCommand when raw["admin"] is not null:
+                    // m9 §21.11 item 6: an administrator read request, 1–4 {command, why} items (the texts kept exactly as sent).
+                    if (raw["command"] is not null || raw["why"] is not null) throw new ArgumentException("Send command and why, or admin, not both.");
+                    if (raw["admin"] is not JsonArray adminItems || adminItems.Count is 0 or > MaxAdminCommands)
+                        throw new ArgumentException($"admin must be a list of 1-{MaxAdminCommands} {{command, why}} items.");
+                    var outItems = new JsonArray();
+                    foreach (var node in adminItems)
+                    {
+                        if (node is not JsonObject ai || ai.Any(kv => kv.Key is not ("command" or "why"))
+                            || ai["command"] is not JsonValue acv || !acv.TryGetValue<string>(out var adminCommand) || adminCommand.Length is 0 or > MaxCommandChars
+                            || ai["why"] is not JsonValue awv || !awv.TryGetValue<string>(out var adminWhy) || adminWhy.Length > MaxCommandWhy)
+                            throw new ArgumentException($"Each admin item is {{command, why}}: a command of 1-{MaxCommandChars} characters and a why of at most {MaxCommandWhy}.");
+                        // The why is shown in the helper's own window: one plain line.
+                        var cleanAdminWhy = new string([.. adminWhy.Select(ch => ch is '\n' or '\r' or '\t' ? ' ' : ch)
+                            .Where(ch => char.GetUnicodeCategory(ch) is not (System.Globalization.UnicodeCategory.Control or System.Globalization.UnicodeCategory.Format))]).Trim();
+                        if (cleanAdminWhy.Length == 0) throw new ArgumentException("Each admin item needs a why.");
+                        outItems.Add(new JsonObject { ["command"] = adminCommand, ["why"] = cleanAdminWhy });
+                    }
+                    args["admin"] = outItems;
+                    break;
+                case RunCommand:
+                    // The text is kept exactly as sent (no trimming or stripping): the host refuses forbidden characters itself,
+                    // with a result the AI can read (m9 §21.11 item 7).
+                    var command = Str("command", MaxCommandChars) ?? throw new ArgumentException("command is required.");
+                    if (command.Length == 0) throw new ArgumentException("command must not be empty.");
+                    args["command"] = command;
+                    args["why"] = Text("why", MaxCommandWhy) ?? throw new ArgumentException("why is required.");
                     break;
                 case GetReportHistory:
                     var limit = Int("limit") ?? DefaultHistory;
@@ -621,7 +870,7 @@ public static class Diagnostics
                     if (!cardId.StartsWith("card-", StringComparison.Ordinal)) throw new ArgumentException("cardId must be a card ID.");
                     args["cardId"] = cardId;
                     args["text"] = Text("text", MaxNoteChars) ?? throw new ArgumentException("text is required.");
-                    if (Str("outcome", 16, FixAttempts.Outcomes) is { } outcome) args["outcome"] = outcome; // m9 §17.3: an opinion, never the card's status
+                    if (Str("outcome", 16, NoteOutcomes) is { } outcome) args["outcome"] = outcome; // m9 §17.3: an opinion, never the card's status
                     break;
                 case AddCard:
                     args["title"] = Text("title", MaxCardTitle) ?? throw new ArgumentException("title is required.");
@@ -635,6 +884,19 @@ public static class Diagnostics
                             throw new ArgumentException($"{key} must be up to {MaxCardRefs} IDs starting with {prefix}.");
                         args[key] = Json.Array(Json.Strings(a).Distinct());
                     }
+                    if (raw["found"] is { } found) args["found"] = Found(found); // m9 §21 phase 6
+                    break;
+                case ExplainCard:
+                    CardRef();
+                    if (args["cardRef"] is null) throw new ArgumentException("cardRef is required.");
+                    args["text"] = Text("text", Transport.AiCardSchemas.MaxExplain) ?? throw new ArgumentException("text is required.");
+                    break;
+                case GuideCard:
+                    CardRef();
+                    if (args["cardRef"] is null) throw new ArgumentException("cardRef is required.");
+                    args["title"] = Text("title", Transport.AiCardSchemas.MaxGuideTitle) ?? throw new ArgumentException("title is required.");
+                    args["intro"] = Text("intro", Transport.AiCardSchemas.MaxGuideIntro) ?? throw new ArgumentException("intro is required.");
+                    args["steps"] = GuideSteps(raw["steps"], args["cardRef"]?["cardId"]?.GetValue<string>());
                     break;
             }
         }

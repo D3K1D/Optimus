@@ -371,7 +371,7 @@ public sealed partial class AgentService
         }
         var dr = r.Dropped;
         if (dr.NotSent + dr.NoSource + dr.BadShape + dr.OverCap > 0)
-            CheckupLog($"{plan.RunId} {area}: results kept={r.Kept.Count} dropped not_sent={dr.NotSent} url_not_observed={dr.NoSource} bad_shape={dr.BadShape} over_cap={dr.OverCap}",
+            CheckupLog($"{plan.RunId} {area}: results kept={r.Kept.Count} dropped not_sent={dr.NotSent} url_not_observed={dr.NoSource} bad_shape={dr.BadShape} over_cap={dr.OverCap} observed={answer.Observed.Count} searches={answer.Searches}",
                 ErrorSites.CheckupResultsDropped, LogLevel.Info);
         else
             CheckupLog($"{plan.RunId} {area}: results kept={r.Kept.Count} observed={answer.Observed.Count} searches={answer.Searches}");

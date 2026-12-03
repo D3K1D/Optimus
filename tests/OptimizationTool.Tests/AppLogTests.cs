@@ -367,7 +367,7 @@ public class AppLogTests
 
     // ---- error sites ----
 
-    private static readonly string[] Areas = ["RES", "CHK", "PRV", "ACT", "FIX", "SCR", "BEN", "SCN", "HST", "APP", "MCP", "BRK", "UNH"];
+    private static readonly string[] Areas = ["RES", "CHK", "PRV", "ACT", "FIX", "BEN", "SCN", "HST", "APP", "MCP", "BRK", "UNH", "FIL", "UNI", "STO", "CMD", "AGT"];
 
     [Fact]
     public void ErrorSites_are_unique_and_well_formed()

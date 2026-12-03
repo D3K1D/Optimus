@@ -9,13 +9,14 @@
     var set = function (kind, status, detail, code) { return OT.backend.call('fixture.setProviderState', { kind: kind, status: status, detail: detail || null, code: code || null }); };
     // Startup states (protocol-v1 §7):  OT_fixture.setBackendState('connecting', 'needs_update')  ·  ?fixtureBackend=connecting:cant_start[:recover]
     var setBackend = function (state, detail, recover) { return OT.backend.call('fixture.setBackendState', { state: state, detail: detail || null, recoverOnRetry: !!recover }); };
-    // M9: what the selected provider offers on the permissions page:  OT_fixture.setAvailable({ tools: false, web: 'no', scripts: true })
+    // M9: what the selected provider offers on the permissions page:  OT_fixture.setAvailable({ tools: false, web: 'no' })
     var setAvailable = function (a) { return OT.backend.call('fixture.setAvailable', a || {}); };
     // M9 §4 fix plans:  OT_fixture.proposeFix('risky')  (startup | risky | ineligible | conflict | admin)  ·  OT_fixture.failStep(3, 'indeterminate')
     //   OT_fixture.setApproval({ tick: false })  ·  OT_fixture.resetFixPc()
     //   OT_fixture.setAdminAvailable(true)  administrator steps (off by default, as the host: such a fix is ineligible, admin_unavailable;
     //   on, 'risky' gets its admin step, run last)
-    var proposeFix = function (sample) { return OT.backend.call('fixture.proposeFix', typeof sample === 'object' ? { args: sample } : { sample: sample || 'startup' }); };
+    //   OT_fixture.proposeFix({ title, why, steps: [{ kind: 'command', … }] }, { admin: true })  a checklist; the grant stands in for the task's
+    var proposeFix = function (sample, grant) { var p = typeof sample === 'object' ? { args: sample } : { sample: sample || 'startup' }; if (grant) p.grant = grant; return OT.backend.call('fixture.proposeFix', p); };
     var failStep = function (n, outcome) { return OT.backend.call('fixture.failStep', { n: n, outcome: outcome || 'failed' }); };
     var setApproval = function (a) { return OT.backend.call('fixture.setApproval', a || {}); };
     var resetFixPc = function () { return OT.backend.call('fixture.resetFixPc'); };
@@ -32,18 +33,6 @@
     var checkupTick = function (days) { return OT.backend.call('fixture.checkupTick', { days: days || 0 }); };
     var setCheckup = function (o) { return OT.backend.call('fixture.setCheckup', o || {}); };
     var getCheckup = function () { return OT.backend.call('fixture.getCheckup'); };
-    // M9 §5 scripts (simulated; nothing runs):  OT_fixture.proposeScript('plain')  (plain | warnings | elevated | long | refused | non_ascii,
-    //   or {title, why, script, parts, elevated}; a second argument names a task, which applies its gates)
-    //   OT_fixture.setScriptRun({ outcome: 'failed' })  (completed | failed | timeout | interrupted | not_started | declined | helper; truncated, bigOutput, seconds,
-    //   policy: bypass | default | managed, parser: false → unchecked)
-    //   As the host until the broker batch, elevated scripts are refused and no restore point is offered (flag_off):
-    //   OT_fixture.setAdminAvailable(true) lets elevated ones through; OT_fixture.setRestorePoint({ available: 'available' | 'protection_off', result: 'failed' })
-    //   OT_fixture.getOperationTool(operationId)  (or { planId }): get_operation as the AI gets it
-    //   OT_fixture.setAvailable({ scripts: false }) stands in for a build without scripts (the row hides; propose_script is refused).
-    var proposeScript = function (sample, taskId) { return OT.backend.call('fixture.proposeScript', Object.assign(typeof sample === 'object' ? { args: sample } : { sample: sample || 'warnings' }, taskId ? { taskId: taskId } : {})); };
-    var setScriptRun = function (o) { return OT.backend.call('fixture.setScriptRun', o || {}); };
-    var setRestorePoint = function (o) { return OT.backend.call('fixture.setRestorePoint', o || {}); };
-    var getOperationTool = function (id) { return OT.backend.call('fixture.getOperationTool', typeof id === 'object' ? id : { operationId: id }); };
     // Design v54 one-step cards:  OT_fixture.setLongScan()  the next Defender scan takes ~8 s with progress (Stop ends it)
     //   OT_fixture.failSingle()  the next single change fails (Check again, Open settings)
     //   guided task: View steps, or Preview change on a card without a catalog action (manual.open); Check again is "still the same" once, then verified
@@ -54,12 +43,43 @@
     //   OT_fixture.setWindowsLanguage(false)  Windows in another language: no Settings path on guided steps (plans now, cards from the next scan)
     var requestAction = function (actionId, findingId) { return OT.backend.call('fixture.requestAction', { actionId: actionId, findingId: findingId || null }); };
     var setReportResult = function (result) { return OT.backend.call('fixture.setReportResult', { result: result || null }); };
-    var setWindowsLanguage = function (english) { return OT.backend.call('fixture.setWindowsLanguage', { english: english !== false }); };
-    window.OT_fixture = { setLongScan: setLongScan, failSingle: failSingle, requestAction: requestAction, setReportResult: setReportResult, setWindowsLanguage: setWindowsLanguage,
+    var setWindowsLanguage = function (english) { return OT.backend.call('fixture.setWindowsLanguage', typeof english === 'string' ? { locale: english } : { english: english !== false }); };
+    // m9 §20.3/§20.12 Fix for me outcomes:  OT_fixture.setFixReply('nothing_to_fix')  (none | hold | plan | plan_admin | needs_user | nothing_to_fix |
+    //   recycle | uninstall; nothing_to_fix on a resolvable card offers Resolved)  ·  OT_fixture.failAdminSession('broker_missing')  the next approved
+    //   administrator fix never runs its helper (broker_missing → helperMissing, bad_nonce → internal, uac_cancelled / broker_cancelled → the user's own cancel)
+    var setFixReply = function (mode) { return OT.backend.call('fixture.setFixReply', { mode: mode || 'plan' }); };
+    // m9 §20.7 removals:  OT_fixture.setFixReply('recycle' | 'uninstall')  the card's plan  ·  OT_fixture.proposeRecycle()  beside the chat
+    //   OT_fixture.recycleState('setup-installer.exe', { inUse: true })  (deleted | fail | leftOutAtRun: 'noRecycleBin' | taken | binEmptied | folderGone)
+    //   OT_fixture.proposeUninstall('studio')  (msi | unsigned | driver | script)  ·  OT_fixture.uninstallStart('win32')  (cancelled | failed | open | changed)
+    //   OT_fixture.uninstallFinish('timeout')  (gone | still)  ·  OT_fixture.setInstalled(false)  ·  OT_fixture.setTreeState({ unavailable: true, gone: ['DCIM'] })
+    //   OT_fixture.setWindowsLanguage('de-DE')  dates, counts and sizes in that language (true / false: English or not, as before)
+    var lastReport = function () { return OT.backend.call('report.list', {}).then(function (r) { var l = (r && (r.reports || r.items)) || []; return l.length ? l[0].reportId : null; }, function () { return null; }); };
+    var proposeRecycle = function (names) { return lastReport().then(function (rid) { return OT.backend.call('fixture.proposeRecycle', { reportId: rid, names: names || undefined }); }); };
+    var recycleState = function (name, flags) { return OT.backend.call('fixture.recycleState', Object.assign({ name: name }, flags || {})); };
+    var proposeUninstall = function (sample) { return OT.backend.call('fixture.proposeUninstall', { sample: sample || 'studio' }); };
+    var uninstallStart = function (result) { return OT.backend.call('fixture.uninstallStart', { result: result || 'started' }); };
+    var uninstallFinish = function (result) { return OT.backend.call('fixture.uninstallFinish', { result: result || 'gone' }); };
+    var setInstalled = function (installed) { return OT.backend.call('fixture.setInstalled', { installed: installed !== false }); };
+    var setTreeState = function (s) { return OT.backend.call('fixture.setTreeState', s || {}); };
+    var failAdminSession = function (code) { return OT.backend.call('fixture.failAdminSession', { code: code || 'broker_missing' }); };
+    // Browser checks (docs: the app tests' harness, ui/tests/app-full.mjs):  OT_fixture.call('fixture.adminSession', { hold: true })  any method
+    //   OT_fixture.plainCards()  open cards show Fix for me (no card is a question)  ·  OT_fixture.taskId()  the newest active task
+    //   OT_fixture.holdNext('operation.recheck') … OT_fixture.release('operation.recheck')  ·  OT_fixture.answerNext('shell.approvePlan', { status: 'declined' })
+    //   OT_fixture.uninstallSample('script')  the card's next uninstall is refused (optimus | script: Open Windows Settings)
+    var call = function (method, params) { return OT.backend.call(method, params || {}); };
+    var plainCards = function (on) { return call('fixture.setQuestions', { plain: on !== false }); };
+    var taskId = function () { return call('agent.active').then(function (r) { return r.tasks.length ? r.tasks[0].taskId : null; }); };
+    var holdNext = function (method) { return call('fixture.holdNext', { method: method }); };
+    var release = function (method) { return call('fixture.release', { method: method }); };
+    var answerNext = function (method, result) { return call('fixture.answerNext', { method: method, result: result }); };
+    var uninstallSample = function (sample) { return call('fixture.uninstallSample', { sample: sample || 'script' }); };
+    window.OT_fixture = { call: call, plainCards: plainCards, taskId: taskId, holdNext: holdNext, release: release, answerNext: answerNext, uninstallSample: uninstallSample,
+      proposeRecycle: proposeRecycle, recycleState: recycleState, proposeUninstall: proposeUninstall, uninstallStart: uninstallStart,
+      uninstallFinish: uninstallFinish, setInstalled: setInstalled, setTreeState: setTreeState,
+      setFixReply: setFixReply, failAdminSession: failAdminSession, setLongScan: setLongScan, failSingle: failSingle, requestAction: requestAction, setReportResult: setReportResult, setWindowsLanguage: setWindowsLanguage,
       setProviderState: set, setBackendState: setBackend, setAvailable: setAvailable,
       proposeFix: proposeFix, failStep: failStep, setApproval: setApproval, resetFixPc: resetFixPc, setAdminAvailable: setAdminAvailable,
-      setResearch: setResearch, setResearchVerdict: setResearchVerdict, checkupTick: checkupTick, setCheckup: setCheckup, getCheckup: getCheckup,
-      proposeScript: proposeScript, setScriptRun: setScriptRun, setRestorePoint: setRestorePoint, getOperationTool: getOperationTool };
+      setResearch: setResearch, setResearchVerdict: setResearchVerdict, checkupTick: checkupTick, setCheckup: setCheckup, getCheckup: getCheckup };
     var m = /[?&]fixtureState=([^&]+)/.exec(location.search);
     if (m) decodeURIComponent(m[1]).split(',').forEach(function (one) { var a = one.split(':'); set(a[0], a[1], a[2], a[3]).catch(function () {}); });
     var b = /[?&]fixtureBackend=([^&]+)/.exec(location.search);

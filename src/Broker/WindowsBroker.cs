@@ -51,9 +51,9 @@ internal sealed class WindowsPublicFirewallWriter : IPublicFirewallWriter
 /// deadlock. If it can't be taken, or isn't a secret, nothing is moved or written and this throws (journal_failed).
 /// The lock file itself is never quarantined.
 /// </summary>
-internal sealed class ProtectedJournal(string trustRoot, string root, SecurityIdentifier user, ITrustedFileSystem? files = null,
+internal sealed partial class ProtectedJournal(string trustRoot, string root, SecurityIdentifier user, ITrustedFileSystem? files = null,
     TimeSpan? lockTimeout = null, TimeProvider? time = null, Action<TimeSpan>? sleep = null)
-    : IBrokerJournal, IBrokerScriptJournal, IBrokerReadJournal, IDisposable
+    : IBrokerJournal, IBrokerReadJournal, IDisposable
 {
     private readonly ITrustedFileSystem _files = files ?? new WindowsTrustedFileSystem(user);
     private readonly TimeSpan _lockTimeout = lockTimeout ?? FileNonceLedger.DefaultLockTimeout;
@@ -72,29 +72,8 @@ internal sealed class ProtectedJournal(string trustRoot, string root, SecurityId
 
     private void Reject(string _) => Interlocked.Increment(ref _rejected);
 
-    // ---- elevated scripts (m9 §5.4): <id>.script.json before the run, <id>.script-end.json after it.
-
-    public bool Seen(string operationId)
-    {
-        var key = Key();
-        foreach (var file in Directory.EnumerateFiles(root, "rcpt-*.script.json").Take(5000))
-            if (BrokerJournalFiles.Authentic(root, Path.GetFileName(file), key, Reject) is { } o && o["operationId"] is JsonValue v
-                && v.TryGetValue<string>(out var id) && id == operationId) return true;
-        return false;
-    }
-
-    public string Begin(BrokerScriptRequest request, DateTimeOffset at)
-    {
-        var id = BrokerProtocol.NewReceiptId();
-        Create(id + ".script.json", new JsonObject
-        {
-            ["receiptId"] = id, ["planId"] = request.PlanId, ["operationId"] = request.OperationId, ["sha256"] = request.Sha256, ["at"] = At(at), ["userSid"] = user.Value,
-        });
-        return id;
-    }
-
-    public void End(string receiptId, string state, int? exitCode, DateTimeOffset at) =>
-        Create(receiptId + ".script-end.json", new JsonObject { ["receiptId"] = receiptId, ["state"] = state, ["exitCode"] = exitCode, ["at"] = At(at) });
+    /// <summary>The account the records name (also the plan records, ProtectedJournal.Plan.cs).</summary>
+    private string UserSid => user.Value;
 
     // ---- administrator checks (m9 §17.2): <id>.read.json before the first check, <id>.read-end.json after the last.
     // Neither matches the host's "rcpt-*.session.json" enumeration (BrokerJournalFiles.Read).
@@ -105,7 +84,7 @@ internal sealed class ProtectedJournal(string trustRoot, string root, SecurityId
         Create(id + ".read.json", new JsonObject
         {
             ["receiptId"] = id, ["requestId"] = request.RequestId, ["at"] = At(at), ["userSid"] = user.Value,
-            ["checks"] = new JsonArray([.. request.Checks.Select(c => (JsonNode?)new JsonObject { ["n"] = c.N, ["id"] = c.Id, ["handlerVersion"] = c.HandlerVersion, ["window"] = c.Window })]),
+            ["checks"] = new JsonArray([.. request.Checks.Select(c => (JsonNode?)new JsonObject { ["n"] = c.N, ["id"] = c.Id, ["handlerVersion"] = c.HandlerVersion, ["window"] = c.Window, ["command"] = c.Command })]), // m9 §21.11 item 6: the exact command shown and run
         });
         return id;
     }
@@ -176,7 +155,7 @@ internal sealed class ProtectedJournal(string trustRoot, string root, SecurityId
         // m9 review S3b: under the journal lock, so brokers provisioning at once end with one key. Released on return,
         // before anything (the nonce ledger) takes it again.
         using var held = JournalLock.Hold(_files, Path.Combine(root, FileNonceLedger.LockName), _lockTimeout, _time, _sleep)
-            ?? throw new IOException("The journal lock is held by another broker.");
+            ?? throw new JournalBusyException();
         if (!TrustPolicy.IsSecret(held.Facts)) throw new IOException("The journal lock is not the broker's own.");
         // One handle: validated, then read. A path swap after the open can't change what is used. Read under the lock, so a
         // key another broker created a moment ago is found and adopted here.
@@ -223,21 +202,6 @@ internal sealed class ProtectedJournal(string trustRoot, string root, SecurityId
 }
 
 /// <summary>
-/// The broker's run folders for elevated scripts (m9 §5.4): %ProgramData%\OptimizationTool\script-runs. The root (and
-/// <c>parse</c> below it) is a <see cref="TrustedChain"/> like the journal's: created with its security at creation, or
-/// validated through a held handle, an untrusted one retired and replaced, never re-secured; it stays held until the run
-/// ends. Each run gets a new random folder inside it (inheriting its security), and ScriptStage still refuses a reparse
-/// point anywhere on the path. Nothing already in it is ever read or adopted.
-/// </summary>
-internal static class BrokerRunFolders
-{
-    public static string Root => Path.Combine(TrustedChain.ProgramData, "OptimizationTool", "script-runs");
-
-    /// <summary>For ScriptStage: opens the trusted chain to the given runs root and holds it until disposed.</summary>
-    public static Func<string, IDisposable> Trusted(ITrustedFileSystem files, string trustRoot) => path => TrustedChain.Open(files, trustRoot, path);
-}
-
-/// <summary>
 /// Hashes of used nonces (the last 1000), in <c>nonces.log</c> in the trusted journal folder (m9 §13 R1). The ledger is a
 /// secret file (SYSTEM and Administrators only, security applied at creation, like the key). Its last line is
 /// <c>mac:&lt;hex&gt;</c>: HMAC-SHA256 with the journal key over the file name, a newline and the hash lines joined by newlines.
@@ -270,7 +234,7 @@ internal sealed class FileNonceLedger(ProtectedJournal journal, TimeSpan? lockTi
         {
             journal.EnsureDirectory(); // the chain is held and the key loaded before anything in the folder is opened
             using var held = Lock();
-            if (held is null) return NonceConsume.Failed; // another broker kept it past the timeout: fail closed
+            if (held is null) return NonceConsume.Busy; // another broker kept it past the timeout: refused, a passing case (m9 §20.12)
             if (!TrustPolicy.IsSecret(held.Facts)) return NonceConsume.Failed; // not the broker's own lock: refuse, write nothing
             if (Load() is not { } hashes)
             {
@@ -282,6 +246,10 @@ internal sealed class FileNonceLedger(ProtectedJournal journal, TimeSpan? lockTi
             hashes.Add(hash);
             Write(hashes.TakeLast(Keep).ToList());
             return NonceConsume.Consumed;
+        }
+        catch (JournalBusyException)
+        {
+            return NonceConsume.Busy; // the key's provisioning waited for the same lock
         }
         catch (Exception)
         {
@@ -340,6 +308,9 @@ internal sealed class FileNonceLedger(ProtectedJournal journal, TimeSpan? lockTi
 
 /// <summary>The journal lock (m9 review S3, S3b), retried every 25 ms until the timeout; null when another broker kept it.
 /// Not re-entrant: a holder never asks for it again before releasing it.</summary>
+/// <summary>The journal lock stayed held by another helper past its wait (journal_busy, not journal_failed: m9 §20.12).</summary>
+internal sealed class JournalBusyException() : IOException("The journal lock is held by another broker.");
+
 internal static class JournalLock
 {
     private static readonly TimeSpan Retry = TimeSpan.FromMilliseconds(25);

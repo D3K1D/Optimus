@@ -14,7 +14,7 @@ namespace OptimizationTool.Engine;
 internal sealed class Followups(Store store, Fixture fixture)
 {
     public static readonly string[] Scopes = ["card", "report"];
-    public static readonly string[] Options = ["ignore", "later", "done", "decline", "restore", "intended"];
+    public static readonly string[] Options = ["ignore", "later", "done", "decline", "restore", "intended", "resolved"];
 
     /// <summary>Cards shown at once (v1.4): the card plus up to two upcoming; any of them can be answered.</summary>
     public const int VisibleCards = 3;
@@ -37,7 +37,7 @@ internal sealed class Followups(Store store, Fixture fixture)
         card["options"] = Json.Array(labels);
     }
     /// <summary>Stored card fields the renderer never gets (m9 §5.5 taint marks included): removed from every card view.</summary>
-    internal static readonly string[] Internal = ["key", "ruleId", "fingerprint", "severity", "subject", "ruleOrder", "noteTaskId", "aiTaskId", "noteTainted", "aiTainted", "checkupKey"];
+    internal static readonly string[] Internal = ["key", "ruleId", "fingerprint", "severity", "subject", "ruleOrder", "noteTaskId", "aiTaskId", "noteTainted", "aiTainted", "checkupKey", "suggests"];
 
     public static JsonObject CardFromFixture(RuleDef rule, string reportId, JsonObject finding)
     {
@@ -50,13 +50,15 @@ internal sealed class Followups(Store store, Fixture fixture)
         return card;
     }
 
-    public static JsonObject CardFromDraft(string reportId, JsonObject finding, FindingDraft draft)
+    public static JsonObject CardFromDraft(string reportId, JsonObject finding, FindingDraft draft, CardWay? way = null)
     {
         var card = Base(reportId, finding, draft.Title, draft.Card.Text, Json.Array(draft.Card.Options),
             draft.Card.Guide is null ? null : Json.Array(draft.Card.Guide), draft.Card.SettingsUri);
         // M4: a catalog action the card can preview, with the parameters the rule chose.
         card["actionId"] = draft.Card.ActionId;
         card["actionParameters"] = draft.Card.ActionParameters?.DeepClone();
+        // m9 §20.2: the changes that usually fit this card (a hint for the fix turn; never shown to the renderer).
+        if ((draft.Card.Suggests ?? way?.Suggests) is { Count: > 0 } suggests) card["suggests"] = Json.Array(suggests);
         OfferIntended(card, finding.Text("ruleId"));
         return card;
     }
@@ -192,6 +194,7 @@ internal sealed class Followups(Store store, Fixture fixture)
 
             if (scope == "report") Rerank(state, text!);
             else if (option == "intended") Intend(db, state, reportId, cardId!);
+            else if (option == "resolved") Resolve(db, state, reportId, cardId!);
             else if (option is not null) Decide(state, cardId!, option);
             else Ask(db, state, reportId, cardId!, text!);
 
@@ -275,6 +278,17 @@ internal sealed class Followups(Store store, Fixture fixture)
                 .Where(c => Dispositions.Active(db, c.Text("fingerprint"), c.Text("ruleId"), c.Text("severity")) is null)
                 .OrderBy(c => c.Text("findingId") == findingId ? 0 : 1)
                 .Select(c => c.Text("id")).ToList();
+            // Design v96: a card that comes back from "resolved" is a plain card: its fix attempt ends and its opinion and note go
+            // (as fix.dismiss), so Resolved is not offered again until the AI looks again. An attempt still in progress is kept.
+            var wasResolved = Decisions(state).Where(d => d.Text("via") == "disposition" && d.Text("status") == Dispositions.Resolved)
+                .Select(d => d.Text("cardId")).ToHashSet();
+            foreach (var cardId in reentering.Where(wasResolved.Contains))
+            {
+                if (FixAttempts.Current(db, cardId) is { } attempt && !FixAttempts.Active(db, cardId) && FixAttempts.CheckRequestOf(db, attempt.Id) is null)
+                    FixAttempts.Dismiss(db, attempt);
+                var card = cards.First(c => c.Text("id") == cardId);
+                foreach (var field in new[] { "note", "noteBy", "noteTaskId", "noteTainted" }) card.Remove(field);
+            }
             foreach (var cardId in reentering) SetDecision(state, cardId, "restored", via: null);
             var queue = IdList(Queue(state));
             SetQueue(state, reentering.Concat(queue.Where(id => !reentering.Contains(id))));
@@ -321,6 +335,14 @@ internal sealed class Followups(Store store, Fixture fixture)
         var card = (Json.Parse(text)?["cards"] as JsonArray)?.FirstOrDefault(c => c.Text("findingId") == findingId);
         return card?["guide"] is JsonArray lines
             && lines.Any(l => l is JsonValue v && v.TryGetValue<string>(out var s) && !string.IsNullOrWhiteSpace(s));
+    }
+
+    /// <summary>m9 §20.2: a card's linked change and the changes that usually fit it (by card id), or (null, []).</summary>
+    internal static (string? ActionId, IReadOnlyList<string> Suggests) CardHints(Db db, string reportId, string cardId)
+    {
+        if (db.Scalar("SELECT state FROM followups WHERE report_id = $r", ("$r", reportId)) is not string text) return (null, []);
+        var card = (Json.Parse(text)?["cards"] as JsonArray)?.OfType<JsonObject>().FirstOrDefault(c => c.Text("id") == cardId);
+        return (card?["actionId"]?.GetValue<string>(), card?["suggests"] is JsonArray s ? Json.Strings(s) : []);
     }
 
     internal static (string? ActionId, JsonObject? Parameters) CardAction(Db db, string reportId, string findingId)
@@ -409,7 +431,8 @@ internal sealed class Followups(Store store, Fixture fixture)
                 ["category"] = card.Text("category"),
                 ["status"] = status switch
                 {
-                    "ignored" or "declined" => "ignored", "done" or "verified" => "done", "intended" => "intended", "snoozed" or "later" => "later", _ => "open",
+                    "ignored" or "declined" => "ignored", "done" or "verified" => "done", "intended" => "intended", Dispositions.Resolved => "resolved",
+                    "snoozed" or "later" => "later", _ => "open",
                 },
                 ["origin"] = ai ? "ai" : "report",
             };
@@ -452,7 +475,7 @@ internal sealed class Followups(Store store, Fixture fixture)
 
     /// <summary>add_card: appends an origin "ai" card (no action) to the end of the queue. Null when the task already added <see cref="MaxAiCards"/>.</summary>
     internal static string? AddAiCard(Db db, string reportId, string taskId, string title, string why, string category,
-        IReadOnlyList<string> findingIds, IReadOnlyList<string> evidenceIds, string by, bool writerTainted = true)
+        IReadOnlyList<string> findingIds, IReadOnlyList<string> evidenceIds, string by, bool writerTainted = true, JsonObject? found = null)
     {
         if (db.Scalar("SELECT 1 FROM followups WHERE report_id = $r", ("$r", reportId)) is null) return null;
         var (revision, state) = Load(db, reportId);
@@ -468,10 +491,125 @@ internal sealed class Followups(Store store, Fixture fixture)
             ["origin"] = "ai", ["findingIds"] = Json.Array(findingIds), ["addedBy"] = by,
             ["aiTaskId"] = taskId, ["ruleId"] = "", ["fingerprint"] = "", ["severity"] = "info", ["subject"] = "",
             ["aiTainted"] = writerTainted, // m9 §5.5: the writer's web-taint mark at write time
+            ["found"] = found?.DeepClone(), // m9 §21 phase 6: sources hold references only; the view resolves them
         });
         SetQueue(state, IdList(Queue(state)).Append(cardId));
         Save(db, reportId, revision, state);
         return cardId;
+    }
+
+    /// <summary>m9 §21 phase 6: the AI's explanation on a card (one per card; a later one replaces it). False when the card is not in the deck.</summary>
+    internal static bool SetExplanation(Db db, string reportId, string cardId, JsonObject explanation, string by, string taskId, bool writerTainted) =>
+        SetAiPart(db, reportId, cardId, "explanation", explanation, by, taskId, writerTainted, clearRecheck: false);
+
+    /// <summary>m9 §21 phase 6: the AI's how-to guide on a card (a later one replaces it and clears the last Check again opinion).</summary>
+    internal static bool SetGuide(Db db, string reportId, string cardId, JsonObject guide, string by, string taskId, bool writerTainted) =>
+        SetAiPart(db, reportId, cardId, "aiGuide", guide, by, taskId, writerTainted, clearRecheck: true);
+
+    private static bool SetAiPart(Db db, string reportId, string cardId, string key, JsonObject part, string by, string taskId, bool writerTainted, bool clearRecheck)
+    {
+        if (db.Scalar("SELECT 1 FROM followups WHERE report_id = $r", ("$r", reportId)) is null) return false;
+        var (revision, state) = Load(db, reportId);
+        var card = state["cards"]!.AsArray().FirstOrDefault(c => c.Text("id") == cardId)?.AsObject();
+        if (card is null) return false;
+        var stored = (JsonObject)part.DeepClone();
+        stored["by"] = by;
+        stored["at"] = db.Now();
+        stored["taskId"] = taskId; // internal: removed from every view
+        stored["tainted"] = writerTainted; // m9 §5.5: the writer's web-taint mark at write time (internal)
+        card[key] = stored;
+        if (clearRecheck) card.Remove("recheck");
+        Save(db, reportId, revision, state);
+        return true;
+    }
+
+    /// <summary>
+    /// m9 §21 phase 6: the AI's opinion after Check again on a guide (looks_fixed | still_happening, with who and when). It
+    /// changes no status: not the card's, not its fix attempt's. False when the card is not in the deck.
+    /// </summary>
+    internal static bool SetRecheck(Db db, string reportId, string cardId, string outcome, string by)
+    {
+        if (db.Scalar("SELECT 1 FROM followups WHERE report_id = $r", ("$r", reportId)) is null) return false;
+        var (revision, state) = Load(db, reportId);
+        var card = state["cards"]!.AsArray().FirstOrDefault(c => c.Text("id") == cardId)?.AsObject();
+        if (card is null) return false;
+        card["recheck"] = new JsonObject { ["outcome"] = outcome, ["by"] = by, ["at"] = db.Now() };
+        Save(db, reportId, revision, state);
+        return true;
+    }
+
+    /// <summary>The longest command or reading output a source shows in the card (the full output stays in the task's trail).</summary>
+    internal const int MaxSourceOutputChars = 16 * 1024;
+
+    /// <summary>
+    /// m9 §21 phase 6: a card's found block for the renderer. Each source is resolved now from Optimus's own copy for the task
+    /// that added the card: a command (its exact text and the filtered output the AI got; an administrator read's item too),
+    /// a diagnostic (its evidence lines) or evidence (Open in report by id). A reference that no longer resolves is left out.
+    /// §21 review D7: each source's kind comes from the host's own record (command, reading, scan); a kind the AI sent is ignored.
+    /// </summary>
+    private static JsonObject? FoundView(Db db, JsonObject stored)
+    {
+        if (stored["found"] is not JsonObject f) return null;
+        var view = (JsonObject)f.DeepClone();
+        view["by"] = stored["addedBy"]?.DeepClone();
+        var taskId = stored["aiTaskId"]?.GetValue<string>();
+        if (view["sources"] is not JsonArray sources) return view;
+        static string Cap(string s) => s.Length <= MaxSourceOutputChars ? s : s[..(s.LastIndexOf('\n', MaxSourceOutputChars - 1) is var i and > 0 ? i : MaxSourceOutputChars)];
+        var shown = new JsonArray();
+        foreach (var s in sources.OfType<JsonObject>())
+        {
+            var label = s.Text("label");
+            if (s["evidenceId"] is JsonValue e)
+            {
+                shown.Add(new JsonObject { ["kind"] = "scan", ["label"] = label, ["evidenceId"] = e.GetValue<string>() });
+                continue;
+            }
+            if (taskId is null) continue;
+            JsonObject? item = null;
+            var kind = "command";
+            if (s["commandId"] is JsonValue c)
+                item = db.Query("SELECT body FROM agent_commands WHERE command_id = $c AND task_id = $t", r => Json.Parse(r.GetString(0)) as JsonObject, ("$c", c.GetValue<string>()), ("$t", taskId)).FirstOrDefault();
+            else if (s["operationId"] is JsonValue o)
+            {
+                var opId = o.GetValue<string>();
+                // An administrator read: its trail item. A diagnostic: the display lines of its evidence.
+                var trailId = db.Scalar("SELECT i.trail_id FROM admin_read_items i JOIN agent_operations p ON p.operation_id = i.operation_id WHERE i.operation_id = $o AND p.task_id = $t",
+                    ("$o", opId), ("$t", taskId)) as string;
+                if (trailId is not null)
+                    item = db.Query("SELECT body FROM agent_commands WHERE command_id = $c AND task_id = $t", r => Json.Parse(r.GetString(0)) as JsonObject, ("$c", trailId), ("$t", taskId)).FirstOrDefault();
+                else if (db.Scalar("SELECT result FROM agent_operations WHERE operation_id = $o AND task_id = $t", ("$o", opId), ("$t", taskId)) is string result
+                    && Json.Parse(result) is JsonObject meta)
+                {
+                    var ids = Json.Strings(meta["evidenceIds"]);
+                    var lines = db.Query("SELECT evidence_id, body FROM agent_evidence WHERE task_id = $t", r => (Id: r.GetString(0), Body: Json.Parse(r.GetString(1)) as JsonObject), ("$t", taskId))
+                        .Where(x => ids.Contains(x.Id)).OrderBy(x => ids.IndexOf(x.Id)).Select(x => x.Body?["display"]?.GetValue<string>()).OfType<string>();
+                    shown.Add(new JsonObject { ["kind"] = "reading", ["label"] = label, ["output"] = Cap(string.Join("\n", lines)) });
+                    continue;
+                }
+                else if (db.Scalar("SELECT 1 FROM agent_operations WHERE operation_id = $o AND task_id = $t", ("$o", opId), ("$t", taskId)) is not null)
+                {
+                    shown.Add(new JsonObject { ["kind"] = "reading", ["label"] = label });
+                    continue;
+                }
+            }
+            if (item is null) continue;
+            var src = new JsonObject { ["kind"] = kind, ["label"] = label, ["command"] = item.Text("command") };
+            if (item.Text("state") is not "running") src["output"] = Cap(item["output"]?.GetValue<string>() ?? "");
+            shown.Add(src);
+        }
+        if (shown.Count > 0) view["sources"] = shown; else view.Remove("sources");
+        return view;
+    }
+
+    /// <summary>m9 §21 phase 6: an explanation or guide for the renderer: its content and who wrote it (never the task or its mark).</summary>
+    private static JsonObject? AiPartView(JsonNode? part, JsonNode? recheck = null)
+    {
+        if (part is not JsonObject p) return null;
+        var view = (JsonObject)p.DeepClone();
+        view.Remove("taskId");
+        view.Remove("tainted");
+        if (recheck is JsonObject r) view["recheck"] = r.DeepClone();
+        return view;
     }
     /// <summary>
     /// m9 §6.8: stores one check-up result as an origin "ai" card with no action, marked web-tainted, after the report's
@@ -570,6 +708,67 @@ internal sealed class Followups(Store store, Fixture fixture)
         SetDecision(state, cardId, "intended", via: "disposition");
     }
 
+    /// <summary>Highest severity: a security finding of it is never Resolved (m9 §20.4).</summary>
+    private static readonly string HighestSeverity = ReportBuilder.Severities[^1];
+
+    /// <summary>CheckResolve's marker for a card whose finding is not in the report (its message is the finding ID).</summary>
+    private const string NotFound = "not_found";
+
+    /// <summary>
+    /// m9 §20.4 followup.respond option "resolved": the user accepts the AI's conclusion (the opinion nothing_to_fix on the
+    /// card's current fix attempt; none → -32013 no_opinion). A card without a finding (AI-added, check-up) just leaves, as
+    /// Ignore does. A report card's finding gets the cross-scan disposition resolved (finding scope, no expiry, ends on a
+    /// severity rise, by = the AI's label) unless the host treats it as a threat (-32013 threat) or it is a security finding
+    /// of the highest severity (-32013 highest_severity): a misled AI must not get a real problem hidden for good.
+    /// </summary>
+    private static void Resolve(Db db, JsonObject state, string reportId, string cardId)
+    {
+        var card = Card(state, cardId);
+        if (!IdList(Queue(state)).Take(VisibleCards).Contains(cardId))
+            throw RpcError.State("card_not_visible", "That card is not one of the visible cards.");
+        JsonObject? report = null;
+        var check = CheckResolve(db, card, () => report ??= ReportService.Load(db, reportId));
+        if (check.Refusal is { } refusal)
+            throw refusal.Reason == NotFound ? RpcError.NotFound("finding", refusal.Message) : RpcError.State(refusal.Reason, refusal.Message);
+        if (check.Finding is not { } finding)
+        {
+            Decide(state, cardId, "ignore"); // a card without a finding just leaves
+            return;
+        }
+        Dispositions.Set(db, finding, Dispositions.Resolved, "finding", null, check.By);
+        SetQueue(state, IdList(Queue(state)).Where(x => x != cardId));
+        SetDecision(state, cardId, Dispositions.Resolved, via: "disposition");
+    }
+
+    /// <summary>
+    /// Whether the card may be marked resolved (m9 §20.4), read without writing: the refusal (reason, message) or null; the
+    /// finding to dispose (null: a card without a finding, which just leaves); who concluded it (the opinion's by).
+    /// </summary>
+    private static ((string Reason, string Message)? Refusal, JsonObject? Finding, string? By) CheckResolve(Db db, JsonObject card, Func<JsonObject> report)
+    {
+        var opinion = FixAttempts.Current(db, card.Text("id"))?.Opinion;
+        if (opinion?["outcome"]?.GetValue<string>() != "nothing_to_fix")
+            return (("no_opinion", "Resolved needs the AI's conclusion that there is nothing to fix on this card."), null, null);
+        var by = opinion["by"]?.GetValue<string>();
+        var findingId = card.Text("findingId");
+        // Every finding the card refers to (findingId and findingIds) is vetoed first, AI-added cards included: an AI card
+        // pointing at a threat must not leave as "resolved" either. Only a card with no finding reference just leaves.
+        var refs = (findingId.Length > 0 ? [findingId] : Array.Empty<string>()).Concat(Json.Strings(card["findingIds"])).Where(x => x.Length > 0).Distinct().ToList();
+        JsonObject? first = null;
+        foreach (var id in refs)
+        {
+            var finding = report()["findings"]!.AsArray().FirstOrDefault(f => f.Text("id") == id)?.AsObject();
+            if (finding is null) return ((NotFound, id), null, by);
+            if (Agent.ResearchPolicy.IsThreat(report(), finding))
+                return (("threat", "A threat cannot be marked resolved."), finding, by);
+            if (finding.Text("category") == "security" && finding.Text("severity") == HighestSeverity)
+                return (("highest_severity", "A security finding of the highest severity cannot be marked resolved."), finding, by);
+            if (id == findingId) first = finding;
+        }
+        if (card.Text("origin") == "ai" || findingId.Length == 0) return (null, null, by);
+        return (null, first, by);
+    }
+
     private static void Decide(JsonObject state, string cardId, string option)
     {
         Card(state, cardId);
@@ -628,14 +827,50 @@ internal sealed class Followups(Store store, Fixture fixture)
         };
     }
 
+    /// <summary>
+    /// m9 §20.3: whether a card asks the user a question (the UI offers Yes and No). A report card asks in its text; an
+    /// AI-added or check-up card in its title or its reason (why, else text).
+    /// </summary>
+    internal static bool IsQuestion(JsonObject card) =>
+        card["origin"]?.GetValue<string>() == "ai"
+            ? EndsInQuestion(card["title"]?.GetValue<string>()) || EndsInQuestion(card["why"]?.GetValue<string>() ?? card["text"]?.GetValue<string>())
+            : EndsInQuestion(card["text"]?.GetValue<string>());
+
+    /// <summary>Question marks of any script: ASCII, full-width, small and vertical forms, Arabic, Greek, Ethiopic, reversed, interrobangs, the emoji.</summary>
+    private const string QuestionMarks = "?？﹖︖؟;፧⸮‽⁇⁈⁉❓❔";
+
+    /// <summary>
+    /// m9 §20.3: true when the text's last meaningful character is a question mark. Trailing whitespace, exclamation marks, quotes (straight,
+    /// curly, guillemets), closing brackets of any script, invisible format characters and combining marks (an emoji's
+    /// variation selector) are skipped first; the mark may be
+    /// any script's (<see cref="QuestionMarks"/>). Null, empty or only those characters: false.
+    /// </summary>
+    internal static bool EndsInQuestion(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return false;
+        for (var i = text.Length - 1; i >= 0; i--)
+        {
+            var ch = text[i];
+            if (char.IsWhiteSpace(ch) || ch is '"' or '\'' or '`' or '!' or '！') continue; // "?!" still asks
+            var cat = char.GetUnicodeCategory(ch);
+            if (cat is System.Globalization.UnicodeCategory.ClosePunctuation or System.Globalization.UnicodeCategory.FinalQuotePunctuation
+                or System.Globalization.UnicodeCategory.InitialQuotePunctuation or System.Globalization.UnicodeCategory.Format
+                or System.Globalization.UnicodeCategory.NonSpacingMark or System.Globalization.UnicodeCategory.EnclosingMark) continue;
+            return QuestionMarks.Contains(ch);
+        }
+        return false;
+    }
+
     private static JsonObject View(Db db, string reportId, (long Revision, JsonObject State) loaded)
     {
         var (revision, state) = loaded;
         var cards = state["cards"]!.AsArray();
         var queue = IdList(Queue(state));
+        JsonObject? report = null;
         JsonObject? CardView(string id)
         {
-            var view = (JsonObject)Card(state, id).DeepClone();
+            var stored = Card(state, id);
+            var view = (JsonObject)stored.DeepClone();
             var sourceTaskId = view["aiTaskId"]?.GetValue<string>(); // m5 §5: the task that added an AI card (its evidence lives there)
             foreach (var field in Internal) view.Remove(field);
             view["settingsUri"] ??= null;
@@ -646,6 +881,15 @@ internal sealed class Followups(Store store, Fixture fixture)
             view["noteBy"] = view["note"] is null ? null : view["noteBy"]?.DeepClone();
             view["reply"] = state["replies"]![id]?.DeepClone();
             view["fix"] = FixAttempts.Derive(db, id); // m9 §17.3: derived on read, never stored (null: no fix on this card)
+            view["question"] = IsQuestion(view); // m9 §20.3: derived on read from the card's own text
+            // m9 §20.4: the card offers Resolved (the AI concluded nothing_to_fix and the host does not veto it).
+            view["resolvable"] = CheckResolve(db, stored, () => report ??= ReportService.Load(db, reportId)).Refusal is null;
+            // m9 §21 phase 6: what the AI found (sources from Optimus's own copy), its explanation and its guide (with the
+            // last Check again opinion, which changes no status). Absent: null.
+            view["found"] = FoundView(db, stored);
+            view["explanation"] = AiPartView(stored["explanation"]);
+            view["aiGuide"] = AiPartView(stored["aiGuide"], stored["recheck"]);
+            view.Remove("recheck");
             return view;
         }
         var card = queue.Count > 0 ? CardView(queue[0]) : null;

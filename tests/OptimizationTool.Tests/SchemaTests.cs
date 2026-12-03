@@ -60,7 +60,7 @@ public class SchemaTests
     [Fact]
     public void AllSchemaFiles_Load()
     {
-        Assert.Equal(["action-plan", "agent-task", "bench-run", "checks", "compare", "event", "evidence", "finding", "fix", "followup", "hello", "onboarding", "operation", "permissions", "provider-list", "report", "research", "review", "scan", "tool-result"],
+        Assert.Equal(["action-plan", "agent-task", "bench-run", "checks", "compare", "event", "evidence", "finding", "fix", "followup", "hello", "onboarding", "operation", "permissions", "provider-list", "report", "research", "review", "scan", "storage-tree", "tool-result"],
             Schemas.Value.Keys.Order(StringComparer.Ordinal));
     }
 

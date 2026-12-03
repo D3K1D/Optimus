@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json.Nodes;
+using OptimizationTool.Transport.Logging;
 
 namespace OptimizationTool.Engine.Agent;
 
@@ -123,7 +124,14 @@ public sealed partial class AgentService
 
             case Diagnostics.NoteCard:
                 // m9 §17.3: an outcome is the AI's attributed opinion on the card's attempt, stored apart from the card's status.
-                if (args["outcome"]?.GetValue<string>() is { } outcome)
+                // m9 §21 phase 6: after Check again on a guide, the AI's opinion looks_fixed | still_happening: stored on the card
+                // beside its guide, never the card's status or its fix attempt.
+                if (args["outcome"]?.GetValue<string>() is { } recheck && Transport.AiCardSchemas.RecheckOutcomes.Contains(recheck))
+                {
+                    if (ScopedCard(db, task, args.Text("cardId")) is null) return (null, "", ToolError("invalid_arguments", "Unknown cardId for this report."));
+                    Followups.SetRecheck(db, reportId, args.Text("cardId"), recheck, AiName(task["recipient"].Text("kind"), "in_app"));
+                }
+                else if (args["outcome"]?.GetValue<string>() is { } outcome)
                 {
                     if (Followups.AgentCards(db, reportId, true, taskId)?.OfType<JsonObject>().Any(c => c.Text("cardId") == args.Text("cardId")) != true)
                         return (null, "", ToolError("invalid_arguments", "Unknown cardId for this report."));
@@ -133,6 +141,28 @@ public sealed partial class AgentService
                 return Followups.NoteCard(db, reportId, args.Text("cardId"), args.Text("text"), taskId, label, IsWebTainted(task))
                     ? (new JsonObject { ["cardId"] = args.Text("cardId"), ["status"] = "noted" }, "", null)
                     : (null, "", ToolError("invalid_arguments", "Unknown cardId for this report."));
+
+            case Diagnostics.ExplainCard or Diagnostics.GuideCard:
+            {
+                // m9 §21.11 item 12: an explanation or a guide on a card of this task's report and scope (a later one replaces it).
+                var target = args["cardRef"].Text("cardId");
+                if (ScopedCard(db, task, target) is null)
+                {
+                    AppLog.Current.Warn($"agent: task {taskId} {tool} refused reason=unknown_card card={Ids.LogId(target, "card")}", ErrorSites.CardToolRefused);
+                    return (null, "", ToolError("invalid_arguments", "Unknown cardId for this report."));
+                }
+                var by = AiName(task["recipient"].Text("kind"), "in_app");
+                var stored = tool == Diagnostics.ExplainCard
+                    ? Followups.SetExplanation(db, reportId, target, new JsonObject { ["text"] = args.Text("text") }, by, taskId, IsWebTainted(task))
+                    : Followups.SetGuide(db, reportId, target, new JsonObject { ["title"] = args.Text("title"), ["intro"] = args.Text("intro"), ["steps"] = args["steps"]!.DeepClone() },
+                        by, taskId, IsWebTainted(task));
+                if (!stored)
+                {
+                    AppLog.Current.Warn($"agent: task {taskId} {tool} refused reason=not_stored card={Ids.LogId(target, "card")}", ErrorSites.CardToolRefused);
+                    return (null, "", ToolError("invalid_arguments", "Unknown cardId for this report."));
+                }
+                return (new JsonObject { ["cardId"] = target, ["status"] = tool == Diagnostics.ExplainCard ? "explained" : "guided" }, "", null);
+            }
 
             case Diagnostics.GetBenchmarks:
                 return Benchmarks(db, task, grant, args);
@@ -157,10 +187,42 @@ public sealed partial class AgentService
                 var dropped = wantFindings.Count - keptFindings.Count + wantEvidence.Count - keptEvidence.Count;
                 if (db.Scalar("SELECT 1 FROM followups WHERE report_id = $r", ("$r", reportId)) is null)
                     return (null, "", ToolError("unavailable", "The report for this task has no suggestion cards."));
-                var cardId = Followups.AddAiCard(db, reportId, taskId, args.Text("title"), args.Text("why"), args.Text("category"), keptFindings, keptEvidence, label, IsWebTainted(task));
+                // m9 §21.11 item 12: a found block's sources are references Optimus holds for THIS task (a command it ran, a
+                // diagnostic it ran, evidence of the report or released to it); anything else is dropped and counted.
+                JsonObject? found = null;
+                var droppedSources = 0;
+                if (args["found"] is JsonObject wantFound)
+                {
+                    found = (JsonObject)wantFound.DeepClone();
+                    if (found["sources"] is JsonArray wantSources)
+                    {
+                        var kept = new JsonArray();
+                        foreach (var s in wantSources.OfType<JsonObject>())
+                        {
+                            var ok = s["commandId"] is JsonValue c ? db.Scalar("SELECT 1 FROM agent_commands WHERE command_id = $c AND task_id = $t", ("$c", c.GetValue<string>()), ("$t", taskId)) is not null
+                                : s["operationId"] is JsonValue o ? db.Scalar("SELECT 1 FROM agent_operations WHERE operation_id = $o AND task_id = $t", ("$o", o.GetValue<string>()), ("$t", taskId)) is not null
+                                : s["evidenceId"] is JsonValue e && evidenceIds.Contains(e.GetValue<string>());
+                            // §21 review D7: the kind shown is the host's own (from the record the reference names), never the AI's.
+                            if (ok)
+                            {
+                                var copy = (JsonObject)s.DeepClone();
+                                copy.Remove("kind");
+                                kept.Add(copy);
+                            }
+                            else droppedSources++;
+                        }
+                        if (kept.Count > 0) found["sources"] = kept; else found.Remove("sources");
+                    }
+                }
+                var cardId = Followups.AddAiCard(db, reportId, taskId, args.Text("title"), args.Text("why"), args.Text("category"), keptFindings, keptEvidence, label, IsWebTainted(task), found);
                 if (cardId is null) return (null, "", ToolError("not_allowed", $"This task already added {Followups.MaxAiCards} cards."));
                 var added = new JsonObject { ["cardId"] = cardId, ["status"] = "added" };
                 if (dropped > 0) added["dropped"] = dropped;
+                if (droppedSources > 0)
+                {
+                    added["droppedSources"] = droppedSources;
+                    AppLog.Current.Info($"agent: task {taskId} add_card {cardId} sources dropped count={droppedSources}");
+                }
                 return (added, "", null);
         }
     }

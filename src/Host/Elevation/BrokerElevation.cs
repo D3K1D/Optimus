@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Runtime.CompilerServices;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
@@ -6,7 +7,6 @@ using System.Security.Principal;
 using System.Text.Json.Nodes;
 using Microsoft.Win32.SafeHandles;
 using OptimizationTool.Engine.Actions;
-using OptimizationTool.Engine.Actions.Scripts;
 using OptimizationTool.Engine.Agent;
 using OptimizationTool.Windows.Actions.Broker;
 using OptimizationTool.Transport.Logging;
@@ -48,7 +48,7 @@ public interface IBrokerLauncher
 /// stop frame when asked, and map its answer per step. UAC cancelled → declined/uac_cancelled (nothing sent). No answer
 /// after the request was sent → indeterminate with Dispatched (the engine reads the protected journal and live state).
 /// </summary>
-public sealed class BrokerElevation : IElevation, IElevatedReads
+public sealed partial class BrokerElevation : IElevation, IElevatedReads
 {
     private readonly string _brokerPath;
     private readonly IBrokerLauncher _launcher;
@@ -83,7 +83,7 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
 
     // ---- the one-helper exclusion (m9 §17.2, §17.6; review A6)
     //
-    // One helper at a time, for every connection type (request, script, read). Once a helper may have started, the
+    // One helper at a time, for every connection type (request, plan, read). Once a helper may have started, the
     // exclusion is held until its PROCESS has exited (SessionEnd), not until the pipe answers, bounded by the helper's own
     // lifetime budget so a hung helper, or one launched without a process handle, can't hold it forever. The helper's
     // budget (src/Broker/Program.cs) is 15 minutes from its start; once a session knows its work it sets it ONCE to that
@@ -94,7 +94,6 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
     // successful launch keeps tracking the process (a connection timeout or a rejected client included): no request was
     // sent there, so no plan locks follow it, but the exclusion does.
     //   request: 15 + (2 + Σ per step: 45 s, a long tool's deadline + 1, or 10 minutes for another long step) + 1 + 1 minutes
-    //   script:  15 + (max(the run's time limit, 10) + 2) + 1 + 1 minutes
     //   read:    15 + (checks × 60 s + 1) + 1 + 1 minutes   (window ≤ 3 minutes, then the 60 s watchdog per check)
     // The locks of an administrator plan still follow ElevatedResult.Ended (held until the process exits, or the host restarts
     // without a handle); only the exclusion is bounded.
@@ -106,17 +105,26 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
     public static TimeSpan RequestLifetime(IEnumerable<ElevatedStep> steps) =>
         Bound(steps.Aggregate(TimeSpan.FromMinutes(2), (sum, s) => sum + (s.Deadline is { } d ? d + TimeSpan.FromMinutes(1) : s.Long ? TimeSpan.FromMinutes(10) : TimeSpan.FromSeconds(45))));
 
-    public static TimeSpan ScriptLifetime(TimeSpan timeout) => Bound((timeout > TimeSpan.FromMinutes(10) ? timeout : TimeSpan.FromMinutes(10)) + TimeSpan.FromMinutes(2));
-
     public static TimeSpan ReadLifetime(int checks) => Bound(AdminChecks.CheckTimeout * checks + TimeSpan.FromMinutes(1));
+
+    /// <summary>m9 §21.11 item 6: the bound for a request with command items (their time limits and the worker's start).</summary>
+    public static TimeSpan ReadLifetime(ElevatedReadRequest request) =>
+        Bound(Engine.Commands.AdminReads.ReadWork([.. request.Checks.Select(c => c.Id)]) + TimeSpan.FromMinutes(1));
 
     /// <summary>One helper launch as the exclusion sees it: set once Windows reports the launch started.</summary>
     private sealed class HelperLife
     {
-        /// <summary>Completes when the helper process has exited; never without a process handle.</summary>
-        public Task? Ended;
+        /// <summary>Completes with the helper's exit code (null when unknown) once its process has exited; never without a process handle.</summary>
+        public Task<int?>? Ended;
         /// <summary>When the launch was reported (the bound's clock).</summary>
         public long Since;
+        /// <summary>
+        /// m9 §20.12: set right before the request frame is written to the helper (a frame cut off midway counts as sent).
+        /// Until then the helper has no request to write from, so an exit, whatever its code, is "not started"; from then on
+        /// only the helper's own nothing-written exit codes prove nothing was written. Every "not started" from an exit derives
+        /// from this flag, never from where in the code the exit was seen.
+        /// </summary>
+        public volatile bool RequestSent;
     }
 
     /// <summary>
@@ -160,6 +168,44 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
         return result;
     }
 
+    /// <summary>The log's words for a helper failure: its code and its case from the one table (none when it keeps its own words).</summary>
+    internal static string Why(string? code) => $"reason={code ?? "none"} adminCase={AdminFailCases.Of(code) ?? "none"}";
+
+    /// <summary>The log's name for a helper exit code: the broker's own codes by name, anything else as its number.</summary>
+    internal static string ExitName(int? code) => code switch
+    {
+        BrokerExit.Wrote => "wrote",
+        BrokerExit.NothingWritten => "nothing_written",
+        BrokerExit.BadArguments => "bad_arguments",
+        BrokerExit.Exception => "exception",
+        BrokerExit.ServerMismatch => "server_mismatch",
+        BrokerExit.SessionMismatch => "session_mismatch",
+        BrokerExit.SetupFailed => "setup_failed",
+        { } other => other.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        null => "unknown",
+    };
+
+    private static string YesNo(bool value) => value ? "yes" : "no";
+
+    /// <summary>A helper that sent no answer and whose exit proves nothing was written or run: the not-started code and the exit it came from.</summary>
+    private sealed record NoAnswerExit(string Code, int? Exit, bool RequestSent);
+
+    /// <summary>No answer after the request was sent, but the helper's exit proves nothing was written or run (m9 §20.12).</summary>
+    private static void LogNotStartedAfterRequest(string path, NoAnswerExit exit,
+        [System.Runtime.CompilerServices.CallerFilePath] string file = "", [System.Runtime.CompilerServices.CallerLineNumber] int line = 0,
+        [System.Runtime.CompilerServices.CallerMemberName] string member = "") =>
+        AppLog.Current.Write(LogLevel.Warn, $"broker: {path}not started after request {Why(exit.Code)} exit={ExitName(exit.Exit)} requestSent={YesNo(exit.RequestSent)}",
+            ErrorSites.BrokerNotStartedAfterRequest, null, file, line, member);
+
+    /// <summary>Administrator checks refused by the host before anything was launched (logged with the caller's line).</summary>
+    private static ElevatedReadResult ReadRefused(ElevatedReadRequest request, string code,
+        [System.Runtime.CompilerServices.CallerFilePath] string file = "", [System.Runtime.CompilerServices.CallerLineNumber] int line = 0,
+        [System.Runtime.CompilerServices.CallerMemberName] string member = "")
+    {
+        AppLog.Current.Write(LogLevel.Warn, $"broker: read refused {Why(code)}", ErrorSites.BrokerRefused, null, file, line, member);
+        return ReadAll(request, "not_started", code, "failed", code);
+    }
+
     private static ElevatedResult All(ElevatedRequest request, string state, string text, string code, string? message = null, bool dispatched = false) =>
         new([.. request.Steps.Select(s => (s.N, new ActionOutcome(state, new JsonObject(), text, code, message)))], null, dispatched);
 
@@ -167,19 +213,21 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
     {
         if (request.Steps.Count is 0 or > BrokerRequest.MaxSteps || request.Steps.Zip(request.Steps.Skip(1)).Any(p => p.First.N >= p.Second.N)
             || request.Steps.Any(s => s.N is < 1 or > BrokerRequest.MaxSteps))
-            return Logged(All(request, "failed", "Nothing changed.", "bad_request", "This change isn't supported."), "refused reason=bad_request", ErrorSites.BrokerRefused);
+            return Logged(All(request, "failed", "Nothing changed.", "bad_request", "This change isn't supported."), $"refused {Why("bad_request")}", ErrorSites.BrokerRefused);
         if (request.Steps.Any(s => !AllowedActions.Contains(s.ActionId)))
-            return Logged(All(request, "failed", "Nothing changed.", "action_not_allowed", "This change can't run with administrator rights."), "refused reason=action_not_allowed", ErrorSites.BrokerRefused);
+            return Logged(All(request, "failed", "Nothing changed.", "action_not_allowed", "This change can't run with administrator rights."), $"refused {Why("action_not_allowed")}", ErrorSites.BrokerRefused);
         if (!File.Exists(_brokerPath))
-            return Logged(All(request, "failed", "Nothing changed.", "broker_missing", "The helper that makes this change isn't installed."), "refused reason=broker_missing", ErrorSites.BrokerRefused);
+            return Logged(All(request, "failed", "Nothing changed.", "broker_missing", "The helper that makes this change isn't installed."), $"refused {Why("broker_missing")}", ErrorSites.BrokerRefused);
 
-        await _one.WaitAsync(ct).ConfigureAwait(false);
+        // m9 §20.12: the engine's deadline running out while another helper still holds the exclusion launched nothing.
+        try { await _one.WaitAsync(ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) { return Logged(NotStarted(request, "helper_busy"), $"not started {Why("helper_busy")}", ErrorSites.BrokerRefused); }
         var life = new HelperLife();
         try
         {
             var pipeName = BrokerProtocol.NewPipeName();
             var nonce = BrokerProtocol.NewNonce();
-            if (!_usedNonces.Add(nonce)) return Logged(All(request, "failed", "Nothing changed.", "nonce_reuse"), "refused reason=nonce_reuse", ErrorSites.BrokerRefused);
+            if (!_usedNonces.Add(nonce)) return Logged(NotStarted(request, "nonce_reuse"), $"refused {Why("nonce_reuse")}", ErrorSites.BrokerRefused);
             var wire = new BrokerRequest(nonce, request.PlanId, request.PlanHash, [.. request.Steps.Select(BrokerStepRequest.From)]);
             var timeout = _responseTimeout > TimeSpan.Zero ? _responseTimeout : ResponseWait(request.Steps);
             return await RunOnceAsync(pipeName, nonce, wire, request, timeout, life, stop, ct).ConfigureAwait(false);
@@ -204,9 +252,9 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
         switch (opened.Code)
         {
             case null: AppLog.Current.Debug($"broker: connected ms={ms}"); break;
-            case "uac_cancelled": AppLog.Current.Info($"broker: not started reason=uac_cancelled ms={ms}", ErrorSites.BrokerUacCancelled); break;
+            case "uac_cancelled": AppLog.Current.Info($"broker: not started {Why("uac_cancelled")} ms={ms}", ErrorSites.BrokerUacCancelled); break;
             case ReadStopped or ReadNotAdmitted: AppLog.Current.Info($"broker: not launched reason={opened.Code}"); break;
-            default: AppLog.Current.Warn($"broker: not started reason={opened.Code} ms={ms}", ErrorSites.BrokerNotConnected); break;
+            default: AppLog.Current.Warn($"broker: not started {Why(opened.Code)} ms={ms}", ErrorSites.BrokerNotConnected); break;
         }
         return opened;
     }
@@ -236,12 +284,21 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
             // From here a helper process exists: the exclusion follows it, whatever happens next (review item 4), and the
             // bound's clock starts now, after the UAC prompt (review item 3).
             life.Since = System.Diagnostics.Stopwatch.GetTimestamp();
-            life.Ended = SessionEnd(launch.Process);
+            life.Ended = SessionEnd(launch.Process, life);
 
             using var connect = CancellationTokenSource.CreateLinkedTokenSource(ct);
             connect.CancelAfter(_connectTimeout);
-            // Nothing was sent yet, so the broker can't have written anything.
-            try { await pipe.WaitForConnectionAsync(connect.Token).ConfigureAwait(false); }
+            // Nothing was sent yet, so the broker can't have written anything. m9 §20.12: the wait also watches the launched
+            // process, so a helper that exits before connecting ends it at once with its own code (and, having exited,
+            // releases the exclusion at once), never "didn't start in time".
+            var connecting = pipe.WaitForConnectionAsync(connect.Token);
+            if (await Task.WhenAny(connecting, life.Ended).ConfigureAwait(false) == life.Ended && !connecting.IsCompletedSuccessfully)
+            {
+                await connect.CancelAsync().ConfigureAwait(false);
+                try { await connecting.ConfigureAwait(false); } catch (Exception) { /* cancelled: it never connected */ }
+                return (null, BrokerExit.NothingWrittenCode(await life.Ended.ConfigureAwait(false), requestSent: life.RequestSent)); // false here: no request frame was written yet
+            }
+            try { await connecting.ConfigureAwait(false); }
             catch (OperationCanceledException) { return (null, "broker_timeout"); }
 
             // Only the process we launched, in our session. A different account is refused here and by the broker.
@@ -264,7 +321,7 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
     }
 
     /// <summary>Never completes: a broker whose end can't be observed (see <see cref="SessionEnd"/>).</summary>
-    private static readonly Task Unobservable = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously).Task;
+    private static readonly Task<int?> Unobservable = new TaskCompletionSource<int?>(TaskCreationOptions.RunContinuationsAsynchronously).Task;
 
     /// <summary>
     /// m9 §13 R2: once the request may have reached the broker, the session ends when the broker PROCESS exits, never when
@@ -274,29 +331,51 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
     /// is a cooperative cancellation the session itself extends, not a hard kill, so a write stuck past it would still be
     /// running. Only the one-helper exclusion is bounded by that budget (m9 §17.6; see Release).
     /// </summary>
-    private static Task SessionEnd(IBrokerProcess? process) => process is null ? Unobservable : WaitAndCloseAsync(process);
+    private static Task<int?> SessionEnd(IBrokerProcess? process, HelperLife life) => process is null ? Unobservable : WaitAndCloseAsync(process, life);
 
-    private static async Task WaitAndCloseAsync(IBrokerProcess process)
+    private static async Task<int?> WaitAndCloseAsync(IBrokerProcess process, HelperLife life)
     {
         var exited = false;
+        int? code = null;
         try
         {
             await process.WaitForExitAsync().ConfigureAwait(false);
             exited = true;
-            // The broker's codes: 0 wrote, 1 nothing written, 2 bad arguments, 3 exception.
-            switch (process.ExitCode)
-            {
-                case 0: AppLog.Current.Debug("broker: exit=0 (wrote)"); break;
-                case 1: AppLog.Current.Debug("broker: exit=1 (nothing written)"); break;
-                case 2: AppLog.Current.Warn("broker: exit=2 (bad arguments)", ErrorSites.BrokerExitError); break;
-                case 3: AppLog.Current.Warn("broker: exit=3 (exception)", ErrorSites.BrokerExitError); break;
-                case { } other: AppLog.Current.Warn($"broker: exit={other}", ErrorSites.BrokerExitError); break;
-                case null: AppLog.Current.Debug("broker: exited (code unknown)"); break;
-            }
+            code = process.ExitCode; // read before the handle is closed
+            // The broker's own codes (BrokerExit, 0x4F50–0x4F56) by name, anything else (0, 1, a crash) as its number. An exit
+            // that proves nothing was written is Info: the path's own Warn line (not started, or not started after request)
+            // names it; one that may have written, other than the broker's own "wrote", is Warn.
+            var exit = $"broker: exit={ExitName(code)} requestSent={YesNo(life.RequestSent)}";
+            if (code is BrokerExit.Wrote or BrokerExit.NothingWritten or null) AppLog.Current.Debug(exit);
+            else if (BrokerExit.NothingWrittenCode(code, life.RequestSent) is not null) AppLog.Current.Info(exit, ErrorSites.BrokerExitError);
+            else AppLog.Current.Warn(exit, ErrorSites.BrokerExitError);
         }
         catch (Exception) { AppLog.Current.Warn("broker: waiting for its exit failed; locks stay held", ErrorSites.BrokerExitError); }
         finally { process.Dispose(); }
         if (!exited) await Unobservable.ConfigureAwait(false);
+        return code;
+    }
+
+    /// <summary>Tests only: how long the host waits for a helper that sent no answer to exit, to read why (default 5 s).</summary>
+    internal TimeSpan ExitWait { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// m9 §20.12: a helper that sent no answer may still prove by its exit code that it wrote nothing (an unverified server
+    /// or session, a failure before it read the request, a refusal whose answer was lost). Waits briefly for its exit and
+    /// returns that not-started code; null when it may have written (or no exit was seen in time).
+    /// </summary>
+    /// <param name="beforeRequest">Only the exits that prove the helper never read the request (reads: exit 1 can follow a check that ran).</param>
+    private async Task<NoAnswerExit?> NothingWrittenAsync(HelperLife life, bool beforeRequest = false)
+    {
+        try
+        {
+            if (life.Ended is not { } ended || await Task.WhenAny(ended, Task.Delay(ExitWait)).ConfigureAwait(false) != ended) return null;
+            var exit = await ended.ConfigureAwait(false);
+            var sent = life.RequestSent;
+            return (beforeRequest && exit == BrokerExit.NothingWritten ? null : BrokerExit.NothingWrittenCode(exit, requestSent: sent)) is { } code
+                ? new NoAnswerExit(code, exit, sent) : null;
+        }
+        catch (Exception) { return null; }
     }
 
     private async Task<ElevatedResult> RunOnceAsync(string pipeName, string nonce, BrokerRequest wire, ElevatedRequest request, TimeSpan timeout,
@@ -305,33 +384,61 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
         var (opened, refusal) = await OpenAsync(pipeName, nonce, life, ct).ConfigureAwait(false);
         switch (refusal)
         {
+            case null: break;
             case "uac_cancelled": return All(request, "declined", "You cancelled the Windows permission prompt. Nothing changed.", "uac_cancelled");
-            case "broker_not_started": return All(request, "failed", "Nothing changed.", "broker_not_started", "Windows couldn't start the helper.");
             case "broker_timeout": return All(request, "failed", "The helper didn't start in time. Nothing changed.", "broker_timeout");
-            case "broker_mismatch": return All(request, "failed", "Nothing changed.", "broker_mismatch", "The helper couldn't be verified.");
-            case "different_admin": return All(request, "failed", "Nothing changed.", "different_admin", "Windows permission came from a different account. Use Windows Security instead.");
+            default: return NotStarted(request, refusal); // nothing was sent: the plan's locks go at once (no Ended)
         }
         // From here the broker may write: every result carries the process's end, whatever happens on the pipe.
         var ended = life.Ended!;
-        try { return await ExchangeAsync(opened!, nonce, wire, request, timeout, stop, ct).ConfigureAwait(false) with { Ended = ended }; }
+        ElevatedResult result;
+        string? unknown; // the "result unknown" reason, logged only once the exit can't prove nothing was written
+        try { (result, unknown) = await ExchangeAsync(opened!, life, nonce, wire, request, timeout, stop, ct).ConfigureAwait(false); }
         catch (Exception)
         {
-            return Logged(All(request, "indeterminate", "The result is unknown. Checking again.", "bad_response", dispatched: true), "result unknown reason=bad_response", ErrorSites.BrokerNoAnswer) with { Ended = ended };
+            (result, unknown) = (All(request, "indeterminate", "The result is unknown. Checking again.", "bad_response", dispatched: true), "bad_response");
         }
+        // m9 §20.12: no answer, but a helper whose exit proves it wrote nothing (it refused an unverified host, failed
+        // before reading, or its refusal was lost) is a not-started failure with that code, never an unknown result.
+        if (result.ReceiptId is null && result.Steps.All(s => s.Outcome.State == "indeterminate") && await NothingWrittenAsync(life).ConfigureAwait(false) is { } exit)
+        {
+            LogNotStartedAfterRequest("", exit);
+            result = NotStarted(request, exit.Code);
+        }
+        else if (unknown is not null) AppLog.Current.Warn($"broker: result unknown {Why(unknown)}", ErrorSites.BrokerNoAnswer);
+        return result with { Ended = ended };
     }
 
-    /// <summary>Sends the request on the verified pipe and maps the broker's answer (or its absence) per step.</summary>
-    private static async Task<ElevatedResult> ExchangeAsync(NamedPipeServerStream opened, string nonce, BrokerRequest wire, ElevatedRequest request, TimeSpan timeout,
+    /// <summary>The host's words for a helper that never ran the request (the UI words it by its case, m9 §20.12).</summary>
+    private static readonly Dictionary<string, string> NotStartedWords = new(StringComparer.Ordinal)
+    {
+        ["broker_not_started"] = "Windows couldn't start the helper.",
+        ["broker_mismatch"] = "The helper couldn't be verified.",
+        ["different_admin"] = "Windows permission came from a different account. Use Windows Security instead.",
+        ["server_mismatch"] = "The helper couldn't verify this app.",
+        ["session_mismatch"] = "The helper couldn't verify this app.",
+        ["bad_request"] = "This change isn't supported.",
+        ["broker_exited"] = "The helper stopped before it could make the change.",
+        ["helper_busy"] = "Another administrator task is still running.",
+        ["nonce_reuse"] = "Something went wrong inside Optimus.",
+    };
+
+    private static ElevatedResult NotStarted(ElevatedRequest request, string code) =>
+        All(request, "failed", "Nothing changed.", code, NotStartedWords.GetValueOrDefault(code));
+
+    /// <summary>Sends the request on the verified pipe and maps the broker's answer (or its absence) per step; Unknown: why the result is unknown (the caller logs it).</summary>
+    private static async Task<(ElevatedResult Result, string? Unknown)> ExchangeAsync(NamedPipeServerStream opened, HelperLife life, string nonce, BrokerRequest wire, ElevatedRequest request, TimeSpan timeout,
         CancellationToken stop, CancellationToken ct)
     {
         await using var pipe = opened;
 
         using var answer = CancellationTokenSource.CreateLinkedTokenSource(ct);
         answer.CancelAfter(timeout);
+        life.RequestSent = true; // from here the helper may have the request
         try { await BrokerProtocol.WriteAsync(pipe, wire.ToJson(), answer.Token).ConfigureAwait(false); }
         catch (Exception ex) when (ex is OperationCanceledException or IOException or InvalidDataException)
         {
-            return Logged(All(request, "indeterminate", "The result is unknown. Checking again.", "broker_timeout", dispatched: true), "result unknown reason=broker_timeout", ErrorSites.BrokerNoAnswer);
+            return (All(request, "indeterminate", "The result is unknown. Checking again.", "broker_timeout", dispatched: true), "broker_timeout");
         }
 
         // Stop after this step: one stop frame; the broker checks it between steps.
@@ -360,41 +467,33 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
         }
         catch (Exception ex) when (ex is OperationCanceledException or IOException or InvalidDataException)
         {
-            return Logged(All(request, "indeterminate", "The result is unknown. Checking again.", "broker_timeout", dispatched: true), "result unknown reason=broker_timeout", ErrorSites.BrokerNoAnswer);
+            return (All(request, "indeterminate", "The result is unknown. Checking again.", "broker_timeout", dispatched: true), "broker_timeout");
         }
         if (response is null || !BrokerProtocol.NonceEquals(response.Nonce, nonce))
-            return Logged(All(request, "indeterminate", "The result is unknown. Checking again.", "bad_response", dispatched: true), "result unknown reason=bad_response", ErrorSites.BrokerNoAnswer);
+            return (All(request, "indeterminate", "The result is unknown. Checking again.", "bad_response", dispatched: true), "bad_response");
 
+        // An answer with no step and no receipt is the broker's refusal of a request it could not read: nothing ran.
+        if (response.Steps.Count == 0 && response.ReceiptId is null)
+        {
+            AppLog.Current.Warn($"broker: refused after request {Why("bad_request")} plan={request.PlanId}", ErrorSites.BrokerAnswerRefused);
+            return (NotStarted(request, "bad_request"), null);
+        }
         // Per step; a step the broker didn't answer is unknown (it may have run).
         var steps = request.Steps.Select(s => (s.N, response.Steps.FirstOrDefault(o => o.N == s.N)?.ToOutcome()
             ?? new ActionOutcome("indeterminate", new JsonObject(), "The result is unknown.", "bad_response"))).ToList();
-        AppLog.Current.Debug($"broker: result plan={request.PlanId} steps={string.Join(",", steps.Select(s => $"{s.N}:{s.Item2.State}{(s.Item2.Code is { } c ? "/" + c : "")}"))}");
-        return new ElevatedResult(steps, response.ReceiptId, Dispatched: true);
-    }
-
-    /// <summary>
-    /// An elevated script (m9 §5.4) as one broker session: UAC, the broker's own checks and window, then its run. The
-    /// transcript frames must arrive in sequence (1, 2, …) and end with the terminal frame; anything else ends the run
-    /// (stop sent) and counts as killed, so the engine records it indeterminate. The transcript is kept in a run folder of
-    /// this host under the runs root (the engine writes it there), the same bounds as a user-scope run.
-    /// </summary>
-    public async Task<ScriptRunResult> RunScriptAsync(ScriptRunRequest request, IScriptRunObserver observer, CancellationToken stop)
-    {
-        if (!File.Exists(_brokerPath)) return ScriptRunResult.NotStarted("broker_missing");
-        await _one.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-        var life = new HelperLife();
-        try
+        var summary = $"plan={request.PlanId} steps={string.Join(",", steps.Select(s => $"{s.N}:{s.Item2.State}{(s.Item2.Code is { } c ? "/" + c : "")}"))}";
+        // m9 §20.12: the helper's own answer with a code (a refusal before anything ran, or a step not done) is Warn with its
+        // code and case; the user's Cancel in the helper's window is Info.
+        var bad = steps.Select(s => s.Item2).FirstOrDefault(o => o.State is not ("verified" or "completed"));
+        if (bad is null) AppLog.Current.Debug($"broker: result {summary}");
+        else if (response.ReceiptId is null && steps.All(s => s.Item2.State is "failed" or "declined"))
         {
-            var nonce = BrokerProtocol.NewNonce();
-            if (!_usedNonces.Add(nonce)) return ScriptRunResult.NotStarted("nonce_reuse");
-            var (opened, refusal) = await OpenAsync(BrokerProtocol.NewPipeName(), nonce, life, CancellationToken.None).ConfigureAwait(false);
-            if (refusal is not null) return ScriptRunResult.NotStarted(refusal);
-            // From here the script may run: the result carries the broker process's end, whatever happens on the pipe.
-            var ended = life.Ended!;
-            try { return await ScriptExchangeAsync(opened!, nonce, request, observer, stop).ConfigureAwait(false) with { Ended = ended }; }
-            catch (Exception) { return ScriptRunResult.KilledRun(null, TimeSpan.Zero) with { Ended = ended }; }
+            var what = $"broker: refused after request {Why(bad.Code)} plan={request.PlanId}";
+            if (AdminFailCases.UserCancelled(bad.Code)) AppLog.Current.Info(what, ErrorSites.BrokerAnswerRefused);
+            else AppLog.Current.Warn(what, ErrorSites.BrokerAnswerRefused);
         }
-        finally { Release(life, ScriptLifetime(request.Timeout)); }
+        else AppLog.Current.Warn($"broker: answer {summary} {Why(bad.Code)}", ErrorSites.BrokerAnswerRefused);
+        return (new ElevatedResult(steps, response.ReceiptId, Dispatched: true), null);
     }
 
     // ---- administrator checks (m9 §17.2)
@@ -405,21 +504,45 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
     private static ElevatedReadResult ReadAll(ElevatedReadRequest request, string state, string? code, string checkState, string checkCode, bool dispatched = false) =>
         new(state, code, [.. request.Checks.Select(c => new ElevatedCheckResult(c.N, checkState, checkCode, new ElevatedReadCoverage(false, 0, 0), []))], dispatched);
 
-    /// <summary>The host's own shape check before anything is launched: 1–4 checks, n = 1, 2, …, known ids at the catalog's version, windows within their rules.</summary>
+    /// <summary>
+    /// The host's own shape check before anything is launched: 1–4 items, n = 1, 2, …; a compiled check: a known id at the
+    /// catalog's version, its window within its rule, no command; a command item (m9 §21.11 item 6): AdminReads.ShapeError
+    /// (an entry's exact fixed text, the AI's command with its reason). One entry per check id; one item per command text.
+    /// </summary>
     internal static bool ValidRead(ElevatedReadRequest request)
     {
         if (!BrokerReadRequest.IsValidRequestId(request.RequestId) || request.Checks.Count is 0 or > AdminChecks.MaxChecksPerRequest) return false;
         for (var i = 0; i < request.Checks.Count; i++)
         {
             var c = request.Checks[i];
-            if (c.N != i + 1 || AdminChecks.Find(c.Id) is not { } def || def.Version != c.HandlerVersion || !AdminChecks.ResolveWindow(def, c.WindowDays).Ok) return false;
-            if (request.Checks.Take(i).Any(p => p.Id == c.Id)) return false;
+            if (c.N != i + 1) return false;
+            if (Engine.Commands.AdminReads.IsCommandItem(c.Id))
+            {
+                if (Engine.Commands.AdminReads.ShapeError(c.Id, c.HandlerVersion, c.WindowDays, c.Command, c.Why) is not null) return false;
+                if (request.Checks.Take(i).Any(p => p.Command == c.Command)) return false;
+            }
+            else if (c.Command is not null || c.Why is not null || AdminChecks.Find(c.Id) is not { } def || def.Version != c.HandlerVersion
+                || !AdminChecks.ResolveWindow(def, c.WindowDays).Ok) return false;
+            if (c.Id != Engine.Commands.AdminReads.CommandId && request.Checks.Take(i).Any(p => p.Id == c.Id)) return false;
         }
         return true;
     }
 
+    /// <summary>
+    /// An ok result's items: a compiled check's against its exact field list and cap; a command item's (m9 §21.11 item 6)
+    /// exactly one result item (Commands.AdminReads.ConformsResult).
+    /// </summary>
+    internal static bool ItemsConform(string id, IReadOnlyList<JsonObject> items)
+    {
+        if (Engine.Commands.AdminReads.IsCommandItem(id)) return items.Count == 1 && Engine.Commands.AdminReads.ConformsResult(items[0]);
+        return AdminChecks.Find(id) is { } def && items.Count <= def.MaxItems && items.All(i => AdminChecks.Conforms(def, i));
+    }
+
     /// <summary>The wait for the helper's frames once the request is sent: its window (3 minutes), 60 s per check, a minute's margin.</summary>
     public static TimeSpan ReadWait(int checks) => TimeSpan.FromMinutes(4) + AdminChecks.CheckTimeout * checks;
+
+    /// <summary>m9 §21.11 item 6: the same wait for a request with command items (their limits and the helper's worker start).</summary>
+    public static TimeSpan ReadWait(ElevatedReadRequest request) => TimeSpan.FromMinutes(4) + Engine.Commands.AdminReads.ReadWork([.. request.Checks.Select(c => c.Id)]);
 
     /// <summary>
     /// Administrator checks as one helper session (m9 §17.2): the flag, the request's shape, UAC, the helper's own checks
@@ -430,16 +553,16 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
     /// </summary>
     public async Task<ElevatedReadResult> RunReadAsync(ElevatedReadRequest request, CancellationToken stop)
     {
-        if (!AdminChecksEnabled) return ReadAll(request, "not_started", "admin_unavailable", "failed", "admin_unavailable");
-        if (!ValidRead(request)) return ReadAll(request, "not_started", "bad_request", "failed", "bad_request");
-        if (!File.Exists(_brokerPath)) return ReadAll(request, "not_started", "broker_missing", "failed", "broker_missing");
+        if (!AdminChecksEnabled) return ReadRefused(request, "admin_unavailable");
+        if (!ValidRead(request)) return ReadRefused(request, "bad_request");
+        if (!File.Exists(_brokerPath)) return ReadRefused(request, "broker_missing");
         try { await _one.WaitAsync(stop).ConfigureAwait(false); }
         catch (OperationCanceledException) { return ReadAll(request, "stopped", "stopped", "cancelled", "stopped"); }
         var life = new HelperLife();
         try
         {
             var nonce = BrokerProtocol.NewNonce();
-            if (!_usedNonces.Add(nonce)) return ReadAll(request, "not_started", "nonce_reuse", "failed", "nonce_reuse");
+            if (!_usedNonces.Add(nonce)) return ReadRefused(request, "nonce_reuse");
             // Right before the launcher runs, with the exclusion held (a write or script may have held it until now): the
             // engine's admission (request.Admit), then a stop that came meanwhile (a revocation). Either launches nothing.
             var (opened, refusal) = await OpenAsync(BrokerProtocol.NewPipeName(), nonce, life, CancellationToken.None, () =>
@@ -458,17 +581,28 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
                 default: return ReadAll(request, "not_started", refusal, "failed", refusal);
             }
             var ended = life.Ended!;
-            try { return await ReadExchangeAsync(opened!, nonce, request, stop).ConfigureAwait(false) with { Ended = ended }; }
-            catch (Exception) { return ReadAll(request, "interrupted", "interrupted", "failed", "interrupted", dispatched: true) with { Ended = ended }; }
+            var sawFrame = new StrongBox<bool>();
+            ElevatedReadResult read;
+            try { read = await ReadExchangeAsync(opened!, life, nonce, request, stop, sawFrame).ConfigureAwait(false); }
+            catch (Exception) { read = ReadAll(request, "interrupted", "interrupted", "failed", "interrupted", dispatched: true); }
+            // m9 §20.12: interrupted before any check ended, by a helper whose exit proves it never read the request (an
+            // unverified host or session, a failure before reading): not started, with that code.
+            if (read.State == "interrupted" && !sawFrame.Value
+                && await NothingWrittenAsync(life, beforeRequest: true).ConfigureAwait(false) is { } exit)
+            {
+                LogNotStartedAfterRequest("read ", exit);
+                read = ReadAll(request, "not_started", exit.Code, "failed", exit.Code);
+            }
+            return read with { Ended = ended };
         }
-        finally { Release(life, ReadLifetime(request.Checks.Count)); }
+        finally { Release(life, ReadLifetime(request)); }
     }
 
-    private async Task<ElevatedReadResult> ReadExchangeAsync(NamedPipeServerStream opened, string nonce, ElevatedReadRequest request, CancellationToken stop)
+    private async Task<ElevatedReadResult> ReadExchangeAsync(NamedPipeServerStream opened, HelperLife life, string nonce, ElevatedReadRequest request, CancellationToken stop, StrongBox<bool> sawFrame)
     {
         await using var pipe = opened;
-        var wire = new BrokerReadRequest(nonce, request.RequestId, [.. request.Checks.Select(c => new BrokerReadCheck(c.N, c.Id, c.HandlerVersion, c.WindowDays))]);
-        using var deadline = new CancellationTokenSource(_responseTimeout > TimeSpan.Zero ? _responseTimeout : ReadWait(request.Checks.Count));
+        var wire = new BrokerReadRequest(nonce, request.RequestId, [.. request.Checks.Select(c => new BrokerReadCheck(c.N, c.Id, c.HandlerVersion, c.WindowDays, c.Command, c.Why))]);
+        using var deadline = new CancellationTokenSource(_responseTimeout > TimeSpan.Zero ? _responseTimeout : ReadWait(request));
         var results = new List<ElevatedCheckResult>();
 
         ElevatedReadResult Interrupted()
@@ -485,6 +619,7 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
             catch (Exception) { /* the helper is gone or done */ }
         }
 
+        life.RequestSent = true; // from here the helper may have the request
         try { await BrokerProtocol.WriteAsync(pipe, wire.ToJson(), deadline.Token).ConfigureAwait(false); }
         catch (Exception ex) when (ex is OperationCanceledException or IOException or InvalidDataException) { return Interrupted(); }
         using var onStop = stop.Register(() => _ = Task.Run(SendStop));
@@ -495,7 +630,9 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
         {
             while (true)
             {
-                var f = BrokerReadFrames.Parse(await BrokerProtocol.ReadAsync(pipe, deadline.Token).ConfigureAwait(false), nonce);
+                var frame = await BrokerProtocol.ReadAsync(pipe, deadline.Token).ConfigureAwait(false);
+                sawFrame.Value = true;
+                var f = BrokerReadFrames.Parse(frame, nonce);
                 if (f is null || f.Seq != expected++ || (f.RequestId is not null && f.RequestId != request.RequestId)) return await Malformed().ConfigureAwait(false);
                 switch (f.Kind)
                 {
@@ -506,8 +643,7 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
                         break;
                     case "result":
                         if (results.Count >= request.Checks.Count || f.N != request.Checks[results.Count].N || f.RequestId is null) return await Malformed().ConfigureAwait(false);
-                        var def = AdminChecks.Find(request.Checks[results.Count].Id)!;
-                        if (f.State == "ok" && (!started || f.Items.Count > def.MaxItems || f.Items.Any(i => !AdminChecks.Conforms(def, i)))) return await Malformed().ConfigureAwait(false);
+                        if (f.State == "ok" && (!started || !ItemsConform(request.Checks[results.Count].Id, f.Items))) return await Malformed().ConfigureAwait(false);
                         results.Add(new ElevatedCheckResult(f.N, f.State!, f.Code, new ElevatedReadCoverage(f.Coverage!.Complete, f.Coverage.Total, f.Coverage.Returned), f.Items));
                         break;
                     default: // end, always last
@@ -517,8 +653,20 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
                         if (f.RequestId is null && !refusedUnparsed) return await Malformed().ConfigureAwait(false);
                         if (results.Count != request.Checks.Count && !refusedUnparsed) return await Malformed().ConfigureAwait(false);
                         if (refusedUnparsed && results.Count == 0)
+                        {
+                            AppLog.Current.Warn($"broker: read refused unparsed {Why(f.Code)}", ErrorSites.BrokerAnswerRefused);
                             return ReadAll(request, "refused", f.Code, "failed", f.Code ?? "refused", dispatched: true);
-                        AppLog.Current.Debug($"broker: read end={f.State} checks={string.Join(",", results.Select(r => $"{r.N}:{r.State}{(r.Code is { } c ? "/" + c : "")}"))}");
+                        }
+                        var checks = $"checks={string.Join(",", results.Select(r => $"{r.N}:{r.State}{(r.Code is { } c ? "/" + c : "")}"))}";
+                        // m9 §20.12: an end other than complete is the helper's own answer with a code: the checks watchdog
+                        // (timeout) has its own site; a Stop in the helper's window is Info; anything else is Warn.
+                        switch (f.State)
+                        {
+                            case "complete": AppLog.Current.Debug($"broker: read end={f.State} {checks}"); break;
+                            case "timeout": AppLog.Current.Warn($"broker: read end=timeout {Why(f.Code ?? "timeout")} {checks}", ErrorSites.BrokerCheckTimeout); break;
+                            case "stopped": AppLog.Current.Info($"broker: read end=stopped {Why(f.Code ?? "stopped")} {checks}", ErrorSites.BrokerAnswerRefused); break;
+                            default: AppLog.Current.Warn($"broker: read end={f.State} {Why(f.Code)} {checks}", ErrorSites.BrokerAnswerRefused); break;
+                        }
                         return new ElevatedReadResult(f.State!, f.Code, results, Dispatched: true);
                 }
             }
@@ -543,67 +691,6 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
         }
     }
 
-    /// <summary>Sends the script request on the verified pipe and follows its frames to the end (or the pipe's loss).</summary>
-    private static async Task<ScriptRunResult> ScriptExchangeAsync(NamedPipeServerStream opened, string nonce, ScriptRunRequest request, IScriptRunObserver observer,
-        CancellationToken stop)
-    {
-        await using var pipe = opened;
-        var wire = new BrokerScriptRequest(nonce, request.PlanId ?? "plan-script", request.OperationId, request.Sha256, request.Bytes, request.BypassPolicy);
-        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(3) + request.Timeout + TimeSpan.FromMinutes(2));
-        string? folder = null;
-        var started = DateTimeOffset.UtcNow;
-        try { await BrokerProtocol.WriteAsync(pipe, wire.ToJson(), deadline.Token).ConfigureAwait(false); }
-        catch (Exception ex) when (ex is OperationCanceledException or IOException or InvalidDataException) { return ScriptRunResult.KilledRun(null, TimeSpan.Zero); }
-
-        async Task SendStop()
-        {
-            try { await BrokerProtocol.WriteAsync(pipe, BrokerStop.ToJson(nonce), CancellationToken.None).ConfigureAwait(false); }
-            catch (Exception) { /* the broker is gone or done */ }
-        }
-        using var onStop = stop.Register(() => _ = Task.Run(SendStop));
-
-        var expected = 1;
-        try
-        {
-            while (true)
-            {
-                var f = BrokerScriptFrames.Parse(await BrokerProtocol.ReadAsync(pipe, deadline.Token).ConfigureAwait(false), nonce);
-                if (f is null || f.Seq != expected++ || (f.Kind == "transcript" && folder is null) || (f.Kind == "started" && folder is not null))
-                {
-                    await SendStop().ConfigureAwait(false);
-                    return ScriptRunResult.KilledRun(folder, DateTimeOffset.UtcNow - started);
-                }
-                switch (f.Kind)
-                {
-                    case "started":
-                        folder = Path.Combine(request.RunsRoot, Convert.ToHexStringLower(System.Security.Cryptography.RandomNumberGenerator.GetBytes(8)));
-                        Directory.CreateDirectory(request.RunsRoot);
-                        Directory.CreateDirectory(folder);
-                        OptimizationTool.Engine.Acl.RestrictDirectory(folder);
-                        started = DateTimeOffset.UtcNow;
-                        observer.Started(started, folder);
-                        break;
-                    case "transcript":
-                        foreach (var (err, text) in f.Lines) observer.Line(err, text);
-                        break;
-                    default:
-                        var took = DateTimeOffset.UtcNow - started;
-                        return f.State switch
-                        {
-                            "exited" => ScriptRunResult.Exit(f.ExitCode ?? -1, folder, took),
-                            "not_started" when folder is null => ScriptRunResult.NotStarted(f.Code ?? "not_started"),
-                            _ => ScriptRunResult.KilledRun(folder, took),
-                        };
-                }
-            }
-        }
-        catch (Exception ex) when (ex is OperationCanceledException or IOException or InvalidDataException)
-        {
-            await SendStop().ConfigureAwait(false);
-            return ScriptRunResult.KilledRun(folder, DateTimeOffset.UtcNow - started); // the broker or the pipe died mid-run
-        }
-    }
-
     public static PipeSecurity Security(SecurityIdentifier user)
     {
         var s = new PipeSecurity();
@@ -613,13 +700,6 @@ public sealed class BrokerElevation : IElevation, IElevatedReads
         s.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null), PipeAccessRights.FullControl, AccessControlType.Deny));
         return s;
     }
-}
-
-/// <summary>The elevated script runner seam for the engine (m9 §5.4): every run is one broker session.</summary>
-public sealed class BrokerScriptRunner(BrokerElevation elevation) : IScriptRunner
-{
-    public Task<ScriptRunResult> RunAsync(ScriptRunRequest request, IScriptRunObserver observer, CancellationToken stop) =>
-        elevation.RunScriptAsync(request, observer, stop);
 }
 
 /// <summary>ShellExecuteEx "runas": the UAC prompt. ERROR_CANCELLED (1223) means the user said no.</summary>

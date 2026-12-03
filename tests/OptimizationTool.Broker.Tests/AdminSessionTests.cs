@@ -187,5 +187,22 @@ public sealed class AdminSessionTests
         Assert.Equal("skipped", sent.Steps[1].State);
         Assert.Equal(0, rig.Test("test.b").Writes);
         Assert.Equal("indeterminate", rig.Journal.Sessions.Values.Single().Outcomes[1].State); // journalled
+        Assert.True(result.Wrote); // m9 §20.12: a write that began counts as written, so the exit never claims "nothing written"
+        Assert.Equal(BrokerExit.Wrote, BrokerExit.Of(result.Code, result.Wrote));
+    }
+
+    /// <summary>m9 §20.12: the flag is set before the handler runs, so a write that throws still exits "may have written".</summary>
+    [Fact]
+    public async Task A_write_whose_handler_throws_still_counts_as_written()
+    {
+        var rig = new Rig("test.a");
+        rig.Test("test.a").OnWrite = () => throw new InvalidOperationException("the handler broke mid-write");
+        var pipe = await Duplex.WithFrames(Kit.Request(null, Kit.Test(1, "test.a", 0, 1)).ToJson());
+        var session = new BrokerSession(new BrokerSessionOptions(Kit.Nonce(), Kit.HostImage, Kit.Self, rig.Handlers, rig.Journal, rig.Ledger, rig.Confirm));
+        var result = await session.RunAsync(pipe, Kit.Host, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        var sent = await pipe.Response();
+        Assert.Equal("indeterminate", sent!.Steps[0].State);
+        Assert.True(result.Wrote);
+        Assert.Equal(BrokerExit.Wrote, BrokerExit.Of(result.Code, result.Wrote));
     }
 }

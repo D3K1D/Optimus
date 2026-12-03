@@ -3,13 +3,14 @@ using System.Globalization;
 namespace OptimizationTool.Desktop.Bridge;
 
 /// <summary>How a dialog line is drawn: the words come from the design; only the look varies.</summary>
-public enum DialogLineKind { Heading, AskedBy, Quote, StepName, What, Row, Tradeoff, Badges, Why, Undo, UndoRed, RestorePoint, Notice, FoundBy, Warning, LeftOut }
+public enum DialogLineKind { Heading, AskedBy, Quote, StepName, What, Row, Tradeoff, Badges, Why, Undo, UndoRed, RestorePoint, Notice, FoundBy, Warning, LeftOut, ItemName, ItemMeta, ItemTotal, ItemShow, RowRed }
 
 /// <summary>
 /// One line of a native approval dialog, in the order it is shown. <paramref name="Indent"/> is the list level: 0 for every
 /// line but the "• …" bullets under "Trade-offs:" (design v67), which are 1 (drawn about 12 px in, with no extra space above).
+/// <paramref name="Step"/> and <paramref name="Item"/> (m9 §20.7): an ItemShow line's step and item number (Show in File Explorer).
 /// </summary>
-public sealed record DialogLine(DialogLineKind Kind, string Text, int Indent = 0);
+public sealed record DialogLine(DialogLineKind Kind, string Text, int Indent = 0, int Step = 0, int Item = 0);
 
 /// <summary>
 /// The words and their order in the two shell approval dialogs (design README "Windows dialogs", v57), built only from a
@@ -19,7 +20,6 @@ public sealed record DialogLine(DialogLineKind Kind, string Text, int Indent = 0
 public static class ApprovalDialogText
 {
     public const string PlanTitleBar = "Optimus · Approve a change";
-    public const string ScriptTitleBar = "Optimus · Approve a script";
     public const string Decline = "Decline";
     public const string Approve = "Approve";
     public const string Close = "Close";
@@ -31,8 +31,6 @@ public static class ApprovalDialogText
     public const string Ended = "This request ended. Nothing was changed.";
     public const string FoundBy = "Found by Optimus:";
     public const string ReadToEnd = "Read to the end to approve";
-    /// <summary>The script dialog's red line before the tick.</summary>
-    public const string ScriptRed = "Can’t be undone";
 
     public static string AskedBy(string name) => "Asked by " + name;
 
@@ -74,6 +72,24 @@ public static class ApprovalDialogText
         foreach (var t in list) yield return new(DialogLineKind.Tradeoff, TradeoffBullet(t), Indent: 1);
     }
 
+    /// <summary>
+    /// m9 §20.7 (RemovalWords "Native window list"): "5 items · 12.3 GB", then every item (its name bold, where it is, the facts
+    /// line, and a Show in File Explorer button naming the step and the item, as in the card), then one line per left-out item.
+    /// The dialog's body scrolls. A put back lists no Show button (its items are in the Recycle Bin).
+    /// </summary>
+    public static IEnumerable<DialogLine> ItemLines(PlanItemsView items, int step = 1)
+    {
+        yield return new(DialogLineKind.ItemTotal, items.Total);
+        foreach (var i in items.Items)
+        {
+            yield return new(DialogLineKind.ItemName, i.Name);
+            if (i.Where.Length > 0) yield return new(DialogLineKind.ItemMeta, i.Where);
+            if (i.Meta.Length > 0) yield return new(DialogLineKind.ItemMeta, i.Meta);
+            if (!items.PutBack) yield return new(DialogLineKind.ItemShow, ShowInExplorer, Step: step, Item: i.N);
+        }
+        foreach (var l in items.LeftOut) yield return new(DialogLineKind.LeftOut, l);
+    }
+
     /// <summary>The heading, then "Asked by …" unless the user started the change from a card (design v62: the line is left out).</summary>
     private static List<DialogLine> Head(PlanView view)
     {
@@ -89,6 +105,7 @@ public static class ApprovalDialogText
     /// </summary>
     public static IReadOnlyList<DialogLine> PlanBody(PlanView view)
     {
+        if (view.Uninstall is not null) return UninstallBody(view); // m9 §20.7: its own window
         var lines = Head(view);
         if (view.Why is { } why) lines.Add(new(DialogLineKind.Quote, why));
         var single = view.Steps.Count == 1;
@@ -97,6 +114,7 @@ public static class ApprovalDialogText
             if (!single) lines.Add(new(DialogLineKind.StepName, StepName(s)));
             if (s.What.Length > 0) lines.Add(new(DialogLineKind.What, s.What));
             foreach (var (label, before, after) in s.Rows) lines.Add(new(DialogLineKind.Row, Row(label, before, after)));
+            if (s.Items is { } items) lines.AddRange(ItemLines(items, s.N));
             lines.AddRange(TradeoffLines(s.Tradeoffs));
             if (s.Badges.Count > 0) lines.Add(new(DialogLineKind.Badges, string.Join(" · ", s.Badges)));
             if (s.Why is { } stepWhy) lines.Add(new(DialogLineKind.Why, "Why: " + stepWhy));
@@ -109,12 +127,54 @@ public static class ApprovalDialogText
         return lines;
     }
 
+    // ---------------------------------------------------------------- "Uninstall a program" (m9 §20.7, design v96 UninstallChange)
+
+    public const string UninstallTitleBar = "Optimus · Uninstall a program";
+    public const string UninstallOpens = "Its own uninstaller opens. Follow its steps there.";
+    public const string UninstallMayAskAdmin = "Windows may ask for administrator rights.";
+    public const string UninstallRed = "This can’t be undone. To get it back, install it again.";
+    public static string UninstallHeading(string name) => $"Uninstall {name}?";
+
+    /// <summary>The item list's button (RemovalWords "Native window list", as in the card).</summary>
+    public const string ShowInExplorer = "Show in File Explorer";
+
+    // The pinned uninstaller (RemovalWords "Native pinned rows"): "Starts: <path> <arguments>", "Signed by: <signer>" (or
+    // "Not signed" / "Signature not valid", in red), "Fingerprint (SHA-256): <64 characters>", after Maker, Version and Size.
+    public const string UninstallPathLabel = "Starts";
+    public const string UninstallSignerLabel = "Signed by";
+    public const string UninstallShaLabel = "Fingerprint (SHA-256)";
+    public const string UninstallNotSigned = "Not signed";
+    public const string UninstallSignatureInvalid = "Signature not valid";
+
+    /// <summary>
+    /// The "Uninstall a program" window's items 1–3 (design README): "Uninstall &lt;name&gt;?", who asked, the AI's reason;
+    /// Maker, Version and Size where known, one "&lt;label&gt;: &lt;value&gt;" each; the pinned uninstaller (Starts, Signed by or
+    /// the red "Not signed" / "Signature not valid", Fingerprint (SHA-256)); then the two fixed lines. Item 4 (the red block and the tick) is <see cref="RedBlock(PlanView)"/>.
+    /// </summary>
+    public static IReadOnlyList<DialogLine> UninstallBody(PlanView view)
+    {
+        var u = view.Uninstall ?? throw new ArgumentException("Not an uninstall plan.", nameof(view));
+        var lines = new List<DialogLine> { new(DialogLineKind.Heading, UninstallHeading(u.Name)) };
+        if (view.RequestedBy is { } by) lines.Add(new(DialogLineKind.AskedBy, AskedBy(by)));
+        if (view.Why is { } why) lines.Add(new(DialogLineKind.Quote, why));
+        if (u.Maker is { } maker) lines.Add(new(DialogLineKind.Row, Row("Maker", maker, "")));
+        if (u.Version is { } version) lines.Add(new(DialogLineKind.Row, Row("Version", version, "")));
+        if (u.Size is { } size) lines.Add(new(DialogLineKind.Row, Row("Size", size, "")));
+        lines.Add(new(DialogLineKind.Row, Row(UninstallPathLabel, u.Arguments.Length == 0 ? u.Path : u.Path + " " + u.Arguments, "")));
+        lines.Add(u.Signed ? new(DialogLineKind.Row, Row(UninstallSignerLabel, u.Signer, "")) : new(DialogLineKind.RowRed, u.Signer));
+        lines.Add(new(DialogLineKind.Row, Row(UninstallShaLabel, u.Sha256, "")));
+        lines.Add(new(DialogLineKind.What, UninstallOpens));
+        lines.Add(new(DialogLineKind.Notice, UninstallMayAskAdmin));
+        return lines;
+    }
+
     /// <summary>
     /// Item 5's red block: "Step 4 can’t be undone." (one step: "This can’t be undone."; several: "Steps 2 and 4", "Steps 1, 2, 4")
     /// and "… may lose unsaved work.", as the card words it. Null when no step is flagged.
     /// </summary>
-    public static string? RedBlock(PlanView view) =>
-        RedBlock(view.Steps.Select(s => (s.N, s.Irreversible, s.DataLoss)).ToList());
+    public static string? RedBlock(PlanView view) => view.Uninstall is not null
+        ? UninstallRed
+        : RedBlock(view.Steps.Select(s => (s.N, s.Irreversible, s.DataLoss)).ToList());
 
     public static string? RedBlock(IReadOnlyList<(int N, bool Irreversible, bool DataLoss)> steps)
     {
@@ -133,28 +193,4 @@ public static class ApprovalDialogText
         var n = list.Select(i => i.ToString(CultureInfo.InvariantCulture)).ToList();
         return (n.Count == 1 ? "Step " : "Steps ") + string.Join(n.Count == 2 ? " and " : ", ", n);
     }
-
-    /// <summary>
-    /// "Approve a script", items 1–3: heading, who asked, the AI's reason, the fixed line, then (when they apply) the
-    /// administrator and policy lines, then "Found by Optimus:" and each warning.
-    /// </summary>
-    public static IReadOnlyList<DialogLine> ScriptHeader(PlanView view)
-    {
-        var script = view.Script ?? throw new ArgumentException("Not a script plan.", nameof(view));
-        var lines = Head(view);
-        if (view.Why is { } why) lines.Add(new(DialogLineKind.Quote, why));
-        lines.Add(new(DialogLineKind.Notice, PlanView.ScriptNotice));
-        if (script.Elevated || view.NeedsAdmin) lines.Add(new(DialogLineKind.Notice, PlanView.ScriptAdminLine));
-        if (script.BypassesPolicy) lines.Add(new(DialogLineKind.Notice, PlanView.ScriptPolicyLine));
-        if (script.Warnings.Count > 0)
-        {
-            lines.Add(new(DialogLineKind.FoundBy, FoundBy));
-            foreach (var w in script.Warnings) lines.Add(new(DialogLineKind.Warning, w));
-        }
-        return lines;
-    }
-
-    /// <summary>The restore-point tick's sub-line: the note when available, else the reason it isn't.</summary>
-    public static string RestorePointSubLine(ScriptView script) =>
-        script.RestorePointAvailable ? PlanView.RestorePointNote : script.RestorePointReason ?? PlanView.RestorePointUnsupported;
 }

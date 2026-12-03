@@ -127,11 +127,14 @@
       ['cpu', 'gpu', 'ram'].map(function (k) { return (devices || {})[k]; }).filter(Boolean).join(' · ');
   }
   function powerBlocked(power) { return !!power && (power.ac === 'offline' || (power.ac === 'unknown' && power.battery === 'present')); }
+  // design v95: flashes and inline words share the failure-word table (components.js failWord); the fallback is the same
+  // word, for the helpers loaded in Node without the components.
+  function failWord(key, word) { var O = root && root.OptTool; return O && O.failWord ? O.failWord(key) : word; }
   // bench.start errors as short inline words.
   function startErrorWord(err) {
     var reason = err && err.data && err.data.reason;
     if (err && err.code === -32004) return 'After the scan';
-    if (err && err.code === -32013) return reason === 'on_battery' ? 'Plug in to run' : reason === 'bench_active' ? 'Already running' : 'Busy · try again';
+    if (err && err.code === -32013) return reason === 'on_battery' ? 'Plug in to run' : reason === 'bench_active' ? 'Already running' : failWord('busyOther', 'Another task is running');
     return 'Not started';
   }
   function pad(n) { return (n < 10 ? '0' : '') + n; }
@@ -314,11 +317,11 @@
     React.useEffect(function () { if (!done) return; var t = setTimeout(function () { setDone(null); }, 1800); return function () { clearTimeout(t); }; }, [done]);
     function copy() {
       var t = shareText(r, p.devices), ok = function () { setDone('Copied'); };
-      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(ok, function () { setDone('Copy failed'); }); else setDone('Copy failed');
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(ok, function () { setDone(failWord('copyFailed', 'Couldn’t copy')); }); else setDone(failWord('copyFailed', 'Couldn’t copy'));
     }
     function save() {
       var theme = document.documentElement.getAttribute('data-theme') || 'dark';
-      shareImage(r, p.devices, theme).then(function (url) { return p.onSave(url); }).then(function (saved) { if (saved !== false) setDone('Saved'); }, function () { setDone('Not saved'); });
+      shareImage(r, p.devices, theme).then(function (url) { return p.onSave(url); }).then(function (saved) { if (saved !== false) setDone(failWord('saved', 'Saved')); }, function () { setDone(failWord('saveFailed', 'Couldn’t save')); });
     }
     return h('section', { className: 'ot-score', 'aria-label': 'Overall score' },
       h('div', { className: 'ot-score-main' },
@@ -509,7 +512,7 @@
       var cur = runRef.current; if (!cur || !isActive(cur.state) || cancelling) return;
       setCancelling(true); cancelAsked.current[cur.runId] = true;
       backend.call('bench.cancel', { idempotencyKey: uuid(), runId: cur.runId }).then(function (x) { track(x); refresh(); }, function () {
-        setCancelling(false); delete cancelAsked.current[cur.runId]; if (opts && opts.flash) opts.flash('Not stopped');
+        setCancelling(false); delete cancelAsked.current[cur.runId]; if (opts && opts.flash) opts.flash(failWord('stopFailed', 'Couldn’t stop'));
       });
     }
     // Scan → Benchmark (or Run benchmark under an answer): the live view while a run is active, else the start state.
@@ -522,7 +525,7 @@
       backend.call('bench.get', { runId: runId }).then(function (x) {
         if (runRef.current && isActive(runRef.current.state)) { setOpen(true); setView('running'); if (opts && opts.flash) opts.flash('Running'); return; }
         setOpen(true); setWarn(null); track(x, true); loadCaps();
-      }, function () { if (opts && opts.flash) opts.flash('Not available'); });
+      }, function () { if (opts && opts.flash) opts.flash(failWord('unavailableNow', 'Can’t do that now')); });
     }
     function onEvent(ev) {
       var cur = runRef.current;

@@ -14,6 +14,8 @@ internal sealed record BridgeOptions
     public TimeSpan ControlTimeout { get; init; } = TimeSpan.FromSeconds(10);
     /// <summary>One tool.call; longer than a 60 s sample.</summary>
     public TimeSpan CallTimeout { get; init; } = TimeSpan.FromSeconds(75);
+    /// <summary>One run_command (m9 §21): its own limit is 30 s, 120 s for the long reads, after the task's previous command.</summary>
+    public TimeSpan CommandCallTimeout { get; init; } = TimeSpan.FromSeconds(180);
     /// <summary>How long run_diagnostic keeps polling a long operation before handing the operationId to the model.</summary>
     public TimeSpan PollBudget { get; init; } = TimeSpan.FromSeconds(45);
     public TimeSpan MaxPollInterval { get; init; } = TimeSpan.FromSeconds(5);
@@ -119,7 +121,7 @@ internal sealed class HostBridge(BridgeOptions options) : IAsyncDisposable
         }
         finally { _gate.Release(); }
 
-        var reply = await ForwardAsync(connection, client, tool, arguments, options.CallTimeout, ct).ConfigureAwait(false);
+        var reply = await ForwardAsync(connection, client, tool, arguments, tool == "run_command" ? options.CommandCallTimeout : options.CallTimeout, ct).ConfigureAwait(false);
         if (tool == "run_diagnostic") reply = await PollOperationAsync(connection, client, reply, ct).ConfigureAwait(false);
         return reply;
     }

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.optimizationtool.invalid/v1/action-plan.schema.json",
   "title": "ActionPlan",
-  "description": "Result of action.preview, action.get (adds operation), action.decline and action.undo (m4-actions §3; m9-ai-powers §3.1 adds group, what, flags, resources; §4 adds kind fix, title, why and steps; §5 adds kind script and script). Approval binds planId + planHash + a single-use nonce (a script's also binds the dialog's options).",
+  "description": "Result of action.preview, action.get (adds operation), action.decline and action.undo (m4-actions §3; m9-ai-powers §3.1 adds group, what, flags, resources; §4 adds kind fix, title, why and steps). Approval binds planId + planHash + a single-use nonce.",
   "type": "object",
   "required": ["planId", "actionId", "handlerVersion", "label", "findingId", "reportId", "target", "before", "after", "rows", "context", "tradeoffs",
                "privilege", "undo", "requestedBy", "planHash", "createdAt", "expiresAt", "status", "ineligible"],
@@ -11,10 +11,10 @@
     "actionId": { "type": ["string", "null"], "description": "null on a fix plan (its steps name their actions)." },
     "handlerVersion": { "type": ["string", "null"] },
     "label": { "type": ["string", "null"], "description": "The handler's label, e.g. Change power plan; null on a fix plan." },
-    "kind": { "enum": ["setting", "provider", "manual", "fix", "script"] },
+    "kind": { "enum": ["setting", "provider", "manual", "fix", "checklist"], "description": "checklist (m9 §21.3): a propose_fix with at least one command step: steps in the AI's order, approved by the ticked steps." },
     "title": { "type": ["string", "null"], "maxLength": 80, "description": "m9 §4: a fix's title (AI text, sanitised, display only); null on single plans and undo fixes." },
     "why": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/why" }] },
-    "steps": { "oneOf": [{ "type": "null" }, { "type": "array", "maxItems": 6, "items": { "$ref": "#/$defs/step" } }],
+    "steps": { "oneOf": [{ "type": "null" }, { "type": "array", "maxItems": 6, "items": { "$ref": "#/$defs/step" } }, { "type": "array", "minItems": 1, "maxItems": 6, "items": { "$ref": "#/$defs/checklistStep" } }],
       "description": "m9 §4: a fix's steps in execution order (n); null on single plans; [] on a fix that is too_large." },
     "leftOut": { "type": "array", "minItems": 1, "maxItems": 6,
       "description": "m9 §17.1: on an AI's fix only, the steps left out because they need administrator rights (admin_not_allowed: switched off under Permissions; admin_unavailable: not in this version), in the AI's order. Handler text only, display only, never executed; covered by planHash. Absent when nothing was left out.",
@@ -47,17 +47,28 @@
     "requestedBy": { "type": "object", "required": ["kind", "taskId", "invocationId"],
       "properties": { "kind": { "enum": ["user", "in_app", "claude_code", "codex"], "description": "codex: legacy, read only (plans stored before M9 dropped the Codex provider; never produced now)." }, "taskId": { "type": ["string", "null"] }, "invocationId": { "type": ["string", "null"] } } },
     "undoOf": { "type": ["string", "null"], "pattern": "^op-" },
+    "retryOf": { "type": "string", "pattern": "^op-", "description": "m9 §20.11 Try again: the item-list operation whose items not moved this plan tries again, or the single change on an evidence target (program.uninstall still installed) whose target this plan resolves again. Bound by planHash." },
+    "itemList": { "type": "object", "required": ["kind", "items", "leftOut", "totalBytes"], "additionalProperties": false,
+      "description": "m9 §20.7: an item-list change (files.recycle; kind putBack for its undo): what the user sees of each item (never a path) and the items left out with their reason. Bound by planHash; also on an ineligible plan (its left-out items say why).",
+      "properties": { "kind": { "enum": ["recycle", "putBack"] }, "items": { "type": "array", "maxItems": 20, "items": { "type": "object", "required": ["n", "name", "kind", "place", "size", "files", "changed", "used"], "additionalProperties": false, "properties": { "n": { "type": "integer", "minimum": 1, "maximum": 20 }, "name": { "type": "string" }, "kind": { "enum": ["file", "folder"] }, "place": { "type": "string", "description": "The known folder and the folders between (Downloads › Videos to sort), or Temporary files." }, "size": { "type": "integer", "minimum": 0 }, "files": { "type": ["integer", "null"], "description": "A folder: its number of files." }, "changed": { "type": ["string", "null"] }, "used": { "type": ["string", "null"], "description": "Last used, only where Windows records it." } } } }, "leftOut": { "type": "array", "maxItems": 64, "items": { "type": "object", "required": ["name", "reason"], "additionalProperties": false, "properties": { "n": { "type": "integer", "minimum": 1, "maximum": 20, "description": "Put back: the item number on the operation it undoes." }, "name": { "type": "string" }, "reason": { "enum": ["protected", "cloud", "noRecycleBin", "unsafe", "nameTaken", "binEmptied", "folderGone"] } } } }, "totalBytes": { "type": "integer", "minimum": 0 } } },
     "targetRef": { "description": "m9 §3.1: the evidence a targetRef named (the handler resolved target from its local fields); null or absent otherwise.",
       "oneOf": [{ "type": "null" }, { "type": "object", "required": ["evidenceId"], "additionalProperties": false, "properties": { "evidenceId": { "type": "string", "maxLength": 64 } } }] },
     "planHash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "createdAt": { "$ref": "scan.schema.json#/$defs/timestamp" },
     "expiresAt": { "$ref": "scan.schema.json#/$defs/timestamp" },
-    "status": { "enum": ["awaiting_user", "approved", "running", "verified", "failed", "indeterminate", "partial", "declined", "expired", "cancelled", "ineligible", "completed", "stopped", "timed_out", "not_run"],
-      "description": "A script plan (m9 §5.7) follows its operation's end state: completed, failed, stopped, timed_out, not_run or indeterminate; never verified." },
-    "script": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/script" }], "description": "m9 §5.2/§5.7: a script plan's script; null when the script was refused (ineligible)." },
+    "guardVersion": { "type": "string", "description": "m9 §21.3: a checklist's sg-3 guard version (in planHash and in the approval hash)." },
+    "restorePoint": { "type": "object", "required": ["available", "reason"], "additionalProperties": false, "description": "m9 §21.3: a checklist's restore-point offer (the approval says whether it is ticked).",
+      "properties": { "available": { "type": "boolean" }, "reason": { "enum": [null, "flag_off", "protection_off"] } } },
+    "runnable": { "type": "integer", "minimum": 0, "maximum": 6, "description": "m9 §21.3: how many steps of a checklist can be ticked; 0 = nothing_runs." },
+    "status": { "enum": ["awaiting_user", "approved", "running", "verified", "failed", "indeterminate", "partial", "declined", "expired", "cancelled", "ineligible", "completed", "stopped", "timed_out", "not_run", "done", "paused"],
+      "description": "completed, stopped, timed_out and not_run are end states a plan stored before §21 P3 (approved scripts, retired) may still carry." },
     "ineligible": { "oneOf": [{ "type": "null" }, { "type": "object", "required": ["code", "message"],
       "properties": { "code": { "type": ["string", "null"] }, "message": { "type": ["string", "null"] }, "manualUri": { "type": ["string", "null"] },
+        "category": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$", "description": "m9 §20.7: code protected only: which kind of protected target refused it. program.uninstall: optimus (Optimus itself) | driver | hardware | windows | windows_uninstaller | system_component | update | runtime | security_backup_management | security_center | management | no_name | other." },
+        "adminCase": { "$ref": "operation.schema.json#/$defs/adminCase", "description": "m9 §20.12: an administrator plan (failed, partial or declined) whose helper session never ran carries the session's code here once, with its case." },
         "settingsPath": { "type": "string", "description": "Design v59: the page as Windows names it in English (e.g. Settings › Apps › Startup), sent beside manualUri only when Windows’ display language is English and the page has a known path; absent otherwise." },
+        "n": { "type": ["integer", "null"], "minimum": 1, "description": "m9 §21 P3H: with code blocked_in_sequence (the whole plan checked when proposed), the step whose prefix first made the joined commands worse." },
+        "detail": { "type": ["string", "null"], "description": "m9 §21 P3H: with code blocked_in_sequence, \"step n: <the stricter tier or the new red tags>\"." },
         "steps": { "type": "array", "description": "m9 §4.1: a fix's blocked steps; [] for too_large and stale_plan.",
           "items": { "type": "object", "required": ["n", "status", "code", "message"], "additionalProperties": false,
             "properties": { "n": { "type": "integer", "minimum": 1 }, "status": { "const": "ineligible" }, "code": { "type": "string" }, "message": { "type": "string" } } } } } }] },
@@ -65,7 +76,7 @@
   },
   "allOf": [
     {
-      "if": { "required": ["kind"], "properties": { "kind": { "enum": ["fix", "script"] } } },
+      "if": { "required": ["kind"], "properties": { "kind": { "enum": ["fix", "checklist"] } } },
       "then": {
         "required": ["kind", "title", "why", "steps", "flags", "resources"],
         "properties": { "actionId": { "type": "null" }, "label": { "type": "null" }, "handlerVersion": { "type": "null" },
@@ -79,12 +90,11 @@
       "then": { "properties": { "steps": { "type": "array" } } }
     },
     {
-      "if": { "required": ["kind"], "properties": { "kind": { "const": "script" } } },
+      "if": { "required": ["kind"], "properties": { "kind": { "const": "checklist" } } },
       "then": {
-        "description": "m9 §5.7: always irreversible and runs_code, never undoable, no steps, no resources (the run takes an exclusive lease instead).",
-        "required": ["script"],
-        "properties": { "steps": { "type": "null" }, "resources": { "maxItems": 0 }, "flags": { "const": ["irreversible", "runs_code"] },
-          "undo": { "properties": { "supported": { "const": false } } } } }
+        "description": "m9 §21.3: no resources (an approved checklist takes the exclusive lock), no flags (the steps carry the host's tags); privilege admin when a step that can run needs administrator rights (§21 phase 3 H: they run in the helper's plan session), else none.",
+        "required": ["guardVersion", "restorePoint", "runnable", "undoOf"],
+        "properties": { "steps": { "type": "array" }, "resources": { "maxItems": 0 }, "flags": { "maxItems": 0 } } }
     },
     {
       "if": { "required": ["kind", "actionId"], "properties": { "kind": { "const": "manual" }, "actionId": { "const": "manual.open" } } },
@@ -96,36 +106,65 @@
           { "type": "object", "required": ["type", "id", "label"], "additionalProperties": false,
             "properties": { "type": { "const": "manual" }, "id": { "type": "string", "pattern": "^fnd-" }, "label": { "type": "string" } } }
         ] } } }
+    },
+    {
+      "if": { "required": ["actionId", "status"], "properties": { "actionId": { "const": "program.uninstall" }, "status": { "not": { "const": "ineligible" } } } },
+      "then": {
+        "description": "m9 §20.7: one classic program's own uninstaller, started as the user. A single change (never a fix step), kind provider, privilege none, always irreversible and runs_code, never undoable. The target pins the program file (path, signer, SHA-256) and is shown in the native approval; it never reaches the AI. Ineligible: protected (blocked cause protectedProgram), unsupported (notPlainUninstaller), not_found, read_failed, changed_since.",
+        "properties": {
+          "kind": { "const": "provider" }, "privilege": { "const": "none" }, "flags": { "const": ["irreversible", "runs_code"] },
+          "undo": { "properties": { "supported": { "const": false } } },
+          "before": { "const": { "installed": true } }, "after": { "const": { "installed": false } },
+          "target": { "type": "object", "required": ["type", "id", "scope", "keyName", "label", "publisher", "version", "sizeBytes", "program"], "additionalProperties": false,
+            "properties": {
+              "type": { "const": "program" }, "id": { "type": "string", "description": "<scope>\\<keyName>" }, "scope": { "enum": ["hklm64", "hklm32", "hkcu"] },
+              "keyName": { "type": "string", "minLength": 1, "maxLength": 255 }, "label": { "type": "string", "maxLength": 100 },
+              "publisher": { "type": ["string", "null"], "maxLength": 80 }, "version": { "type": ["string", "null"], "maxLength": 40 },
+              "sizeBytes": { "type": ["integer", "null"], "minimum": 0 },
+              "program": { "type": "object", "required": ["path", "arguments", "signer", "signature", "sha256", "msi", "productCode"], "additionalProperties": false,
+                "properties": {
+                  "path": { "type": "string", "description": "The uninstaller's full local path (a Windows Installer product: %SystemRoot%\\System32\\msiexec.exe)." },
+                  "arguments": { "type": "string", "maxLength": 2048, "description": "Verbatim from the registration; a Windows Installer product: /x {product code}." },
+                  "signer": { "type": ["string", "null"], "maxLength": 120 }, "signature": { "enum": ["valid", "none", "invalid"] },
+                  "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }, "msi": { "type": "boolean" },
+                  "productCode": { "type": ["string", "null"], "pattern": "^\\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\\}$" } } } } } } }
     }
   ],
   "$defs": {
-    "script": {
+    "checklistStep": {
       "type": "object",
-      "description": "m9 §5.2/§5.7. text is the approved text (CRLF, no BOM); sha256 is lowercase hex over the UTF-8 BOM + CRLF bytes that run; bytes counts the BOM. parts are the AI's explanations, quoted and not checked. guard.warnings are visible lines on the card. bypassesPolicy: the run adds -ExecutionPolicy Bypass for that one process.",
-      "required": ["language", "text", "sha256", "bytes", "lines", "parts", "elevated", "guard", "restorePoint", "bypassesPolicy"],
-      "additionalProperties": false,
+      "description": "m9 §21.3: one step of a checklist, n in the AI's order. kind command: the exact command and undo command (placeholders expanded; shown as they will run) with their SHA-256, the AI's undo (yes|no|none), the resolved admin (the AI's flag or the guard's minimum), the host's tags over the command and the undo command, the worse tier, never ('hardware' for hardware tuning) and runsProgram (a literal program path, for the downloaded-installer rule). kind change: the m9 §4 manifest step plus these fields. refused: why the step can't be ticked (a blocked or blockedByTarget tier, admin_unavailable or admin_not_allowed for an administrator command step, admin_steps_later for a ready-made administrator change, needs_refused, unavailable, an expansion code, …).",
+      "required": ["n", "kind", "needs", "tags", "admin", "refused", "why"],
       "properties": {
-        "language": { "const": "powershell" },
-        "text": { "type": "string", "maxLength": 8192 },
-        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-        "bytes": { "type": "integer", "minimum": 4, "maximum": 8192 },
-        "lines": { "type": "integer", "minimum": 1, "maximum": 200 },
-        "parts": { "type": "array", "minItems": 1, "maxItems": 12,
-          "items": { "type": "object", "required": ["fromLine", "toLine", "explains"], "additionalProperties": false,
-            "properties": { "fromLine": { "type": "integer", "minimum": 1, "maximum": 200 }, "toLine": { "type": "integer", "minimum": 1, "maximum": 200 },
-              "explains": { "type": "string", "minLength": 1, "maxLength": 200 } } } },
-        "elevated": { "type": "boolean" },
-        "guard": { "type": "object", "required": ["version", "warnings"], "additionalProperties": false,
-          "properties": {
-            "version": { "const": "sg-1" },
-            "warnings": { "type": "array", "items": { "type": "object", "required": ["rule", "line", "text"], "additionalProperties": false,
-              "properties": {
-                "rule": { "enum": ["security_off", "deletes_files", "starts_program", "changes_service", "sends_data", "system_registry", "permissions", "execution_policy"] },
-                "line": { "type": "integer", "minimum": 1, "maximum": 200 }, "text": { "type": "string", "minLength": 1, "maxLength": 120 } } } } } },
-        "restorePoint": { "type": "object", "required": ["available", "reason"], "additionalProperties": false,
-          "properties": { "available": { "type": "boolean" }, "reason": { "enum": [null, "flag_off", "protection_off"] } } },
-        "bypassesPolicy": { "type": "boolean" }
-      }
+        "n": { "type": "integer", "minimum": 1, "maximum": 6 },
+        "kind": { "enum": ["command", "change"] },
+        "needs": { "type": "array", "items": { "type": "integer", "minimum": 1, "maximum": 5 } },
+        "tags": { "type": "array", "uniqueItems": true, "items": { "enum": ["deletes", "deletesForGood", "download", "driver", "network", "offline", "program", "registry", "service", "restart", "restartsNow", "signout", "unsaved", "slow", "detached", "wipesFree", "encryptionOff", "irreversible", "security", "unknownTarget"] } },
+        "admin": { "type": "boolean" },
+        "refused": { "oneOf": [{ "type": "null" }, { "type": "object", "required": ["code", "message"], "additionalProperties": false,
+          "properties": { "code": { "type": "string" }, "message": { "type": "string" } } }] },
+        "why": { "type": ["string", "null"], "maxLength": 200 },
+        "title": { "type": "string", "maxLength": 120 },
+        "what": { "type": ["string", "null"] },
+        "command": { "type": "string", "maxLength": 4096 },
+        "commandSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "undoCommand": { "type": ["string", "null"], "maxLength": 4096 },
+        "undoSha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+        "undo": { "oneOf": [{ "enum": ["yes", "no", "none"] }, { "type": "object" }] },
+        "tier": { "enum": ["allowed", "danger", "blocked", "blockedByTarget"] },
+        "never": { "enum": [null, "hardware"] },
+        "runsProgram": { "type": ["string", "null"], "description": "The first of programs (kept for the page)." },
+        "programs": { "type": "array", "items": { "type": "string" }, "description": "m9 §21 P2 integration: every literal program path the command starts, in order; the downloaded-installer rule checks each one." },
+        "undoPrograms": { "type": "array", "items": { "type": "string" }, "description": "The undo command's literal programs; they become programs of the undo plan's step." },
+        "undoTier": { "enum": ["allowed", "danger", "blocked", "blockedByTarget"], "description": "m9 §21 P3H: the undo command's own tier (present with an undo command); its undo plan's step gets it, and the helper re-checks exactly it." },
+        "undoTags": { "type": "array", "uniqueItems": true, "items": { "enum": ["deletes", "deletesForGood", "download", "driver", "network", "offline", "program", "registry", "service", "restart", "restartsNow", "signout", "unsaved", "slow", "detached", "wipesFree", "encryptionOff", "irreversible", "security", "unknownTarget"] }, "description": "m9 §21 P3H: the undo command's own tags (present with an undo command)." },
+        "undoOf": { "type": "object", "required": ["operationId", "receiptId", "n"], "additionalProperties": false,
+          "properties": { "operationId": { "type": "string", "pattern": "^op-" }, "receiptId": { "type": ["string", "null"], "pattern": "^rcpt-" }, "n": { "type": "integer", "minimum": 1 } } }
+      },
+      "if": { "properties": { "kind": { "const": "command" } } },
+      "then": { "required": ["title", "what", "command", "commandSha256", "undoCommand", "undoSha256", "undo", "tier", "never", "runsProgram"],
+        "properties": { "undo": { "enum": ["yes", "no", "none"] } } },
+      "else": { "required": ["actionId", "handlerVersion", "label", "privilege", "flags", "resources", "contentHash"] }
     },
     "why": { "type": "object", "required": ["text", "by"], "additionalProperties": false,
       "description": "m9 §4: the AI's reason, shown as a quote with its author; never decides what runs.",
@@ -161,6 +200,7 @@
             "nothingToUndo": { "type": "boolean", "description": "Design v62: true when the action changes nothing that would need undoing (a Defender scan or definitions update, a file check or image repair, clearing the DNS cache, restarting Explorer, making a restore point); then supported is false. Never true on an irreversible or data_loss plan or step. Omitted otherwise." } } },
         "resources": { "$ref": "#/$defs/resources" },
         "contentHash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "itemList": { "$ref": "#/properties/itemList", "description": "m9 §20.7: a step with an item list (display; the step hash covers its target)." },
         "why": { "type": ["string", "null"], "maxLength": 200 },
         "undoOf": { "type": "object", "required": ["operationId", "receiptId", "n"], "additionalProperties": false,
           "properties": { "operationId": { "type": "string", "pattern": "^op-" }, "receiptId": { "type": ["string", "null"], "pattern": "^rcpt-" }, "n": { "type": "integer", "minimum": 1 } } }

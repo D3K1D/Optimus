@@ -2,8 +2,8 @@ using System.IO.Pipes;
 using System.Security.Principal;
 using System.Text.Json.Nodes;
 using OptimizationTool.Engine.Actions;
-using OptimizationTool.Engine.Actions.Scripts;
 using OptimizationTool.Engine.Agent;
+using OptimizationTool.Engine.Commands;
 using OptimizationTool.Host.Elevation;
 using OptimizationTool.Windows.Actions.Broker;
 using OptimizationTool.Windows.Actions.Firewall;
@@ -21,8 +21,10 @@ public sealed class ReadElevationTests
     private sealed class FakeProcess : IBrokerProcess
     {
         public readonly TaskCompletionSource Exit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int? Code;
         public bool HasExited => Exit.Task.IsCompleted;
         public Task WaitForExitAsync() => Exit.Task;
+        public int? ExitCode => Code;
         public void Dispose() { }
     }
 
@@ -36,6 +38,8 @@ public sealed class ReadElevationTests
         public TimeSpan Delay { get; init; }
         /// <summary>False: the helper starts but never connects (it lingers per <see cref="Linger"/>).</summary>
         public bool Connects { get; init; } = true;
+        /// <summary>The fake helper's exit code (BrokerExit).</summary>
+        public int? ExitCode { get; init; }
         public readonly List<Task> Running = [];
 
         public BrokerLaunch Launch(string brokerPath, string arguments)
@@ -45,13 +49,13 @@ public sealed class ReadElevationTests
             if (cancel) return new BrokerLaunch(false, true, 0);
             if (!Connects)
             {
-                var silent = handle ? new FakeProcess() : null;
+                var silent = handle ? new FakeProcess { Code = ExitCode } : null;
                 if (Linger(n) is { } l) _ = l.Task.ContinueWith(_ => silent?.Exit.TrySetResult(), TaskScheduler.Default);
                 else silent?.Exit.TrySetResult();
                 return new BrokerLaunch(true, false, (uint)Environment.ProcessId, Process: silent);
             }
             var parsed = BrokerArgs.Parse(arguments.Split(' '))!;
-            var process = handle ? new FakeProcess() : null;
+            var process = handle ? new FakeProcess { Code = ExitCode } : null;
             var linger = Linger(n);
             lock (Running)
                 Running.Add(Task.Run(async () =>
@@ -74,7 +78,10 @@ public sealed class ReadElevationTests
     }
 
     private static ElevatedReadRequest Request(params ElevatedReadCheck[] checks) =>
-        new("req-0001", checks.Length == 0 ? [new(1, AdminChecks.DefenderHistory, "1", 30), new(2, AdminChecks.StorageHealth, "1", null)] : checks);
+        new("req-0001", checks.Length == 0 ? [new(1, AdminChecks.DefenderHistory, "1", 30), Disks(2)] : checks);
+
+    /// <summary>The disk-health entry of the admin list as item <paramref name="n"/> (m9 §21.11 item 6).</summary>
+    private static ElevatedReadCheck Disks(int n) => new(n, AdminChecks.StorageHealth, AdminReads.Version, null) { Command = ReadSessionTests.DisksCommand };
 
     private static BrokerElevation Elevation(FakeLauncher launcher, bool enabled = true, TimeSpan? bound = null, TimeSpan? wait = null, TimeSpan? connect = null) =>
         new(Self, launcher, connect ?? TimeSpan.FromSeconds(10), wait) { AdminChecksEnabled = enabled, LifetimeBoundOverride = bound };
@@ -90,7 +97,7 @@ public sealed class ReadElevationTests
             await BrokerProtocol.WriteAsync(p, BrokerReadFrames.Started(nonce, req.RequestId, ++seq), CancellationToken.None);
             foreach (var c in req.Checks)
             {
-                var list = items?.Invoke(c.N) ?? [c.Id == AdminChecks.DefenderHistory ? ReadSessionTests.Threat() : ReadSessionTests.Disk()];
+                var list = items?.Invoke(c.N) ?? [c.Command is null ? ReadSessionTests.Threat() : ReadSessionTests.CommandItem()];
                 await BrokerProtocol.WriteAsync(p, BrokerReadFrames.Result(nonce, req.RequestId, ++seq, c.N, "ok", null, new BrokerReadCoverage(true, list.Length, list.Length), list), CancellationToken.None);
             }
             await BrokerProtocol.WriteAsync(p, BrokerReadFrames.End(nonce, req.RequestId, ++seq, "complete", null), CancellationToken.None);
@@ -123,9 +130,19 @@ public sealed class ReadElevationTests
             Request(new ElevatedReadCheck(1, AdminChecks.DefenderHistory, "2", null)),
             Request(new ElevatedReadCheck(1, AdminChecks.DefenderHistory, "1", 91)),
             Request(new ElevatedReadCheck(2, AdminChecks.DefenderHistory, "1", null)),
-            Request(new ElevatedReadCheck(1, AdminChecks.StorageHealth, "1", null), new ElevatedReadCheck(2, AdminChecks.StorageHealth, "1", null)),
-            new ElevatedReadRequest("bad id!", [new(1, AdminChecks.StorageHealth, "1", null)]),
+            Request(Disks(1), Disks(2)),
+            new ElevatedReadRequest("bad id!", [Disks(1)]),
             new ElevatedReadRequest("req", []),
+            // m9 §21.11 item 6: command items the host itself would never send.
+            Request(new ElevatedReadCheck(1, AdminChecks.StorageHealth, "1", null)), // an entry without its command (the old compiled check)
+            Request(Disks(1) with { Command = "Get-PhysicalDisk" }),
+            Request(Disks(1) with { Why = "Look" }),
+            Request(new ElevatedReadCheck(1, AdminReads.CommandId, AdminReads.Version, null) { Command = "Get-BitLockerVolume" }), // no why
+            Request(new ElevatedReadCheck(1, AdminReads.CommandId, AdminReads.Version, 3) { Command = "Get-BitLockerVolume", Why = "x" }),
+            Request(new ElevatedReadCheck(1, AdminReads.CommandId, "0", null) { Command = "Get-BitLockerVolume", Why = "x" }),
+            Request(new ElevatedReadCheck(1, AdminReads.CommandId, AdminReads.Version, null) { Command = "Get-BitLockerVolume", Why = "x" },
+                new ElevatedReadCheck(2, AdminReads.CommandId, AdminReads.Version, null) { Command = "Get-BitLockerVolume", Why = "y" }),
+            Request(new ElevatedReadCheck(1, AdminChecks.DefenderHistory, "1", 30) { Command = "Get-MpThreat" }),
         })
         {
             var r = await Elevation(launcher).RunReadAsync(bad, CancellationToken.None);
@@ -143,7 +160,7 @@ public sealed class ReadElevationTests
     }
 
     public static TheoryData<string> BadSessions() => ["extra_field", "seq_gap", "wrong_order", "ok_before_started", "end_too_early", "other_request", "write_outcome",
-        "end_null_request_id", "private_model", "path_threat_name", "unc_threat_name", "host_port_threat_name", "spaced_threat_name"];
+        "end_null_request_id", "command_item_extra_field", "command_item_two_items", "command_item_as_threat", "path_threat_name", "unc_threat_name", "host_port_threat_name", "spaced_threat_name"];
 
     [Theory]
     [MemberData(nameof(BadSessions))]
@@ -160,15 +177,17 @@ public sealed class ReadElevationTests
             {
                 "extra_field" => new[] { BrokerReadFrames.Started(nonce, id, 1), Ok(2, 1, leaky) },
                 "seq_gap" => [BrokerReadFrames.Started(nonce, id, 1), Ok(3, 1, ReadSessionTests.Threat())],
-                "wrong_order" => [BrokerReadFrames.Started(nonce, id, 1), Ok(2, 2, ReadSessionTests.Disk())],
+                "wrong_order" => [BrokerReadFrames.Started(nonce, id, 1), Ok(2, 2, ReadSessionTests.CommandItem())],
                 "ok_before_started" => [Ok(1, 1, ReadSessionTests.Threat())],
                 "end_too_early" => [BrokerReadFrames.Started(nonce, id, 1), Ok(2, 1, ReadSessionTests.Threat()), BrokerReadFrames.End(nonce, id, 3, "complete", null)],
                 "other_request" => [BrokerReadFrames.Started(nonce, "req-9999", 1)],
                 // Review item 7: the terminal frame must carry the exact request id after results.
-                "end_null_request_id" => [BrokerReadFrames.Started(nonce, id, 1), Ok(2, 1, ReadSessionTests.Threat()), Ok(3, 2, ReadSessionTests.Disk()),
+                "end_null_request_id" => [BrokerReadFrames.Started(nonce, id, 1), Ok(2, 1, ReadSessionTests.Threat()), Ok(3, 2, ReadSessionTests.CommandItem()),
                     BrokerReadFrames.End(nonce, null, 4, "complete", null)],
                 // Review item 1 at the host: a private value in a listed field fails intake.
-                "private_model" => [BrokerReadFrames.Started(nonce, id, 1), Ok(2, 1, ReadSessionTests.Threat()), Ok(3, 2, Model("someone@example.com"))],
+                "command_item_extra_field" => [BrokerReadFrames.Started(nonce, id, 1), Ok(2, 1, ReadSessionTests.Threat()), Ok(3, 2, Extra(ReadSessionTests.CommandItem()))],
+                "command_item_two_items" => [BrokerReadFrames.Started(nonce, id, 1), Ok(2, 1, ReadSessionTests.Threat()), Ok(3, 2, ReadSessionTests.CommandItem(), ReadSessionTests.CommandItem())],
+                "command_item_as_threat" => [BrokerReadFrames.Started(nonce, id, 1), Ok(2, 1, ReadSessionTests.CommandItem())],
                 // Re-check A at the host: a threat name outside Defender's syntax fails intake (the helper would have nulled it).
                 "path_threat_name" => [BrokerReadFrames.Started(nonce, id, 1), Ok(2, 1, ReadSessionTests.Threat("C:/x/y"))],
                 "unc_threat_name" => [BrokerReadFrames.Started(nonce, id, 1), Ok(2, 1, ReadSessionTests.Threat("//fileserver/share/report.csv"))],
@@ -185,11 +204,10 @@ public sealed class ReadElevationTests
         await stopSeen.Task.WaitAsync(TimeSpan.FromSeconds(10));
     }
 
-    private static JsonObject Model(string model)
+    private static JsonObject Extra(JsonObject item)
     {
-        var d = ReadSessionTests.Disk();
-        d["model"] = model;
-        return d;
+        item["path"] = @"C:\Users\x\evil.exe";
+        return item;
     }
 
     public static TheoryData<string> BadBytes() => ["oversized", "not_json", "too_deep"];
@@ -285,18 +303,11 @@ public sealed class ReadElevationTests
     private static ElevatedRequest Write() => new("plan-1", "hash-1",
         [new(1, FirewallPlan.ActionId, FirewallPlan.HandlerVersion, FirewallPlan.Target(), FirewallPlan.State(false, false), FirewallPlan.State(true, true), null)]);
 
-    private sealed class NullObserver : IScriptRunObserver
-    {
-        public void Started(DateTimeOffset at, string runFolder) { }
-        public void Line(bool stderr, string text) { }
-    }
-
     /// <summary>A helper for whichever connection type comes: answers it at once (then its process may linger).</summary>
     private static async Task AnyHelper(NamedPipeClientStream p, string nonce)
     {
         var first = await BrokerProtocol.ReadAsync(p, CancellationToken.None);
         if (BrokerReadRequest.IsRead(first)) { await BrokerReadSession.RefuseAsync(p, nonce, first, "check_not_allowed"); return; }
-        if (BrokerScriptRequest.IsScript(first)) { await BrokerProtocol.WriteAsync(p, BrokerScriptFrames.End(nonce, 1, "not_started", null, "broker_cancelled", 0, false), CancellationToken.None); return; }
         var req = BrokerRequest.Parse(first)!;
         await BrokerProtocol.WriteAsync(p, new BrokerResponse(nonce, [.. req.Steps.Select(s => new BrokerStepOutcome(s.N, "declined", [], "no", "broker_cancelled"))], null).ToJson(), CancellationToken.None);
     }
@@ -304,13 +315,11 @@ public sealed class ReadElevationTests
     private static Task Run(BrokerElevation e, string kind, string root) => kind switch
     {
         "request" => e.RunAsync(Write(), CancellationToken.None, CancellationToken.None),
-        "script" => e.RunScriptAsync(new ScriptRunRequest("op-1", [1], new string('a', 64), TimeSpan.FromMinutes(1), false, root), new NullObserver(), CancellationToken.None),
         _ => e.RunReadAsync(Request(), CancellationToken.None),
     };
 
     [Theory]
     [InlineData("request")]
-    [InlineData("script")]
     [InlineData("read")]
     public async Task The_next_helper_waits_until_the_previous_helper_process_has_exited(string kind)
     {
@@ -329,7 +338,6 @@ public sealed class ReadElevationTests
 
     [Theory]
     [InlineData("request")]
-    [InlineData("script")]
     public async Task A_read_queued_behind_a_write_or_script_is_admitted_only_after_the_exclusion_and_can_be_refused_there(string kind)
     {
         var root = Path.Combine(Path.GetTempPath(), "ot-excl-" + Guid.NewGuid().ToString("N"));
@@ -350,7 +358,6 @@ public sealed class ReadElevationTests
 
     [Theory]
     [InlineData("request", true)]
-    [InlineData("script", true)]
     [InlineData("read", true)]
     [InlineData("read", false)]
     public async Task A_helper_that_never_exits_or_has_no_handle_holds_the_exclusion_only_until_its_lifetime_bound(string kind, bool handle)
@@ -393,7 +400,6 @@ public sealed class ReadElevationTests
     [Theory]
     [InlineData("read", true)]
     [InlineData("request", true)]
-    [InlineData("script", true)]
     [InlineData("read", false)]
     public async Task A_helper_that_starts_but_never_connects_holds_the_exclusion_until_its_bound(string kind, bool handle)
     {
@@ -450,6 +456,32 @@ public sealed class ReadElevationTests
         Assert.Equal(2, Volatile.Read(ref launcher.Launches));
     }
 
+    /// <summary>m9 §20.12 decisions 1 and 4 for checks: an early exit ends the wait at once with its code; an unverified host is not_started with its code.</summary>
+    [Fact]
+    public async Task Checks_end_with_the_helpers_own_code_when_it_exits_early_or_refuses_an_unverified_host()
+    {
+        var early = new FakeLauncher(AnyHelper) { Connects = false, ExitCode = BrokerExit.SetupFailed };
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var e = Elevation(early, connect: TimeSpan.FromMinutes(3));
+        var r = await e.RunReadAsync(Request(), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(20));
+        Assert.Equal(("not_started", "broker_exited"), (r.State, r.Code));
+        Assert.All(r.Checks, c => Assert.Equal(("failed", "broker_exited"), (c.State, c.Code)));
+        Assert.Null(r.Ended);
+        var again = await e.RunReadAsync(Request(), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(20)); // the exclusion is free
+        Assert.Equal(2, early.Launches);
+        Assert.Equal("broker_exited", again.Code);
+
+        var unverified = new FakeLauncher(async (p, _) => { await BrokerProtocol.ReadAsync(p, CancellationToken.None); p.Dispose(); }) { ExitCode = BrokerExit.ServerMismatch };
+        var refused = await Elevation(unverified).RunReadAsync(Request(), CancellationToken.None);
+        Assert.Equal(("not_started", "server_mismatch"), (refused.State, refused.Code));
+        Assert.All(refused.Checks, c => Assert.Equal("server_mismatch", c.Code));
+
+        // A helper that may have read the request (exit 1 after it) stays interrupted.
+        var lost = new FakeLauncher(async (p, _) => { await BrokerProtocol.ReadAsync(p, CancellationToken.None); p.Dispose(); }) { ExitCode = BrokerExit.NothingWritten };
+        Assert.Equal("interrupted", (await Elevation(lost).RunReadAsync(Request(), CancellationToken.None)).State);
+    }
+
     [Fact]
     public async Task A_helper_that_never_connected_releases_the_exclusion_when_it_exits()
     {
@@ -482,13 +514,16 @@ public sealed class ReadElevationTests
     {
         Assert.Equal(TimeSpan.FromMinutes(19), BrokerElevation.ReadLifetime(1));
         Assert.Equal(TimeSpan.FromMinutes(22), BrokerElevation.ReadLifetime(4));
-        Assert.Equal(TimeSpan.FromMinutes(29), BrokerElevation.ScriptLifetime(TimeSpan.FromMinutes(10)));
-        Assert.Equal(TimeSpan.FromMinutes(49), BrokerElevation.ScriptLifetime(TimeSpan.FromMinutes(30)));
         Assert.Equal(TimeSpan.FromMinutes(19.75), BrokerElevation.RequestLifetime(Write().Steps));
         var repair = Write().Steps[0] with { Deadline = TimeSpan.FromMinutes(90) };
         Assert.Equal(TimeSpan.FromMinutes(15 + 2 + 91 + 2), BrokerElevation.RequestLifetime([repair]));
         // Never shorter than what the host itself waits for the helper's answer.
         Assert.True(BrokerElevation.ReadLifetime(4) > BrokerElevation.ReadWait(4) + TimeSpan.FromMinutes(3));
+        // m9 §21.11 item 6: a command item allows its longest limit and margin (150 s), plus the helper's worker start once.
+        Assert.Equal(TimeSpan.FromMinutes(19), BrokerElevation.ReadLifetime(Request(new ElevatedReadCheck(1, AdminChecks.DefenderHistory, "1", 30))));
+        Assert.Equal(TimeSpan.FromMinutes(18 + 1 + 2.5 + 2), BrokerElevation.ReadLifetime(Request()));
+        Assert.Equal(TimeSpan.FromMinutes(4 + 1 + 2.5 + 2), BrokerElevation.ReadWait(Request()));
+        Assert.True(BrokerElevation.ReadLifetime(Request()) > BrokerElevation.ReadWait(Request()) + TimeSpan.FromMinutes(3));
         Assert.True(BrokerElevation.RequestLifetime([repair]) > BrokerElevation.ResponseWait([repair]) + TimeSpan.FromMinutes(3));
     }
 }

@@ -5,38 +5,14 @@ using System.Text.Json.Nodes;
 namespace OptimizationTool.Desktop.Bridge;
 
 /// <summary>
-/// What the native dialog shows of an approved script (m9-ai-powers.md §5.2): every line as approved (tabs as four spaces),
-/// the AI's explanation of each part, the guard's warnings as "Line n: …", the AI's name for the fixed labels, whether a
-/// restore point can be made (and why not), the policy line and whether it runs as administrator.
+/// m9 §20.7: what the native "Uninstall a program" window shows (design README "Uninstall a program", page UninstallChange):
+/// the program's name, its Maker, Version and Size where known, and the pinned uninstaller (path, signer, SHA-256), built
+/// only from the plan's target. Nothing is cut: a path or hash too long for the window is refused (null view) instead.
 /// </summary>
-public sealed record ScriptView(IReadOnlyList<string> Lines, IReadOnlyList<(int From, int To, string Explains)> Parts, IReadOnlyList<string> Warnings,
-    string AiName, bool RestorePointAvailable, string? RestorePointReason, bool BypassesPolicy, bool Elevated)
+public sealed record UninstallView(string Name, string? Maker, string? Version, string? Size, string Path, string Arguments, string Signer, string Sha256, bool Msi)
 {
-    /// <summary>"Lines 4–6" or "Line 4".</summary>
-    public static string Range(int from, int to) => from == to ? $"Line {from}" : $"Lines {from}–{to}";
-
-    /// <summary>The header over a part's explanation (design v57): "Lines 4–6 · Claude’s explanation, not checked by Optimus".</summary>
-    public string PartHeader(int from, int to) => Range(from, to) + " · " + PlanView.ExplanationLabel(AiName);
-
-    /// <summary>
-    /// The script box's text, line-numbered, each part's explanation under its last line with the fixed label. Plain text only
-    /// (the box renders no markup); nothing folded or cut.
-    /// </summary>
-    public string BoxText()
-    {
-        var width = Lines.Count.ToString(CultureInfo.InvariantCulture).Length;
-        var sb = new StringBuilder();
-        for (var i = 0; i < Lines.Count; i++)
-        {
-            sb.Append((i + 1).ToString(CultureInfo.InvariantCulture).PadLeft(width)).Append("  ").Append(Lines[i]).Append("\r\n");
-            foreach (var (from, to, explains) in Parts.Where(p => p.To == i + 1))
-            {
-                sb.Append(new string(' ', width + 2)).Append("    ").Append(PartHeader(from, to)).Append("\r\n");
-                sb.Append(new string(' ', width + 2)).Append("    ").Append(explains).Append("\r\n");
-            }
-        }
-        return sb.ToString();
-    }
+    /// <summary>A valid signature: Signer is the signer's name (else it is "Not signed" or "Signature not valid", shown in red).</summary>
+    public bool Signed { get; init; }
 }
 
 /// <summary>
@@ -48,7 +24,7 @@ public sealed record ScriptView(IReadOnlyList<string> Lines, IReadOnlyList<(int 
 /// </summary>
 public sealed record PlanStepView(int N, string Label, string What, IReadOnlyList<(string Label, string Before, string After)> Rows,
     IReadOnlyList<string> Badges, string? Why, string Undo = "", bool UndoRed = false, bool Irreversible = false, bool DataLoss = false,
-    bool RestorePoint = false, IReadOnlyList<string>? Tradeoffs = null);
+    bool RestorePoint = false, IReadOnlyList<string>? Tradeoffs = null, PlanItemsView? Items = null);
 
 /// <summary>
 /// What the approval dialog shows, built only from host-provided plan fields (m4-actions.md §3, §4; m9-ai-powers.md §4).
@@ -117,9 +93,13 @@ public sealed record PlanView
     public bool NeedsTick { get; init; }
     public TimeSpan Delay => NeedsTick ? FlaggedApproveDelay : ApproveDelay;
 
-    /// <summary>An approved-script plan (m9 §5.2): the exact text and what the dialog must show around it; null for other plans.</summary>
-    public ScriptView? Script { get; init; }
-    public bool IsScript => Script is not null;
+    /// <summary>m9 §20.7: a program.uninstall plan's window content; null for other plans.</summary>
+    public UninstallView? Uninstall { get; init; }
+
+    /// <summary>m9 §20.7: the plan's id (Show in File Explorer names it with the step and the item); "" when unknown.</summary>
+    public string PlanId { get; init; } = "";
+    public const string UninstallActionId = "program.uninstall";
+    public const int MaxUninstallPath = 520, MaxUninstallArguments = 400;
 
     /// <summary>Builds the view, or returns null when a field the dialog depends on is missing or malformed.</summary>
     public static PlanView? From(JsonObject plan)
@@ -136,7 +116,6 @@ public sealed record PlanView
                 : null;
         }
         var fix = Str(plan["kind"]) == "fix";
-        if (Str(plan["kind"]) == "script") return FromScript(plan, expiresAt);
         if (fix)
         {
             // §4.1: a fix has no handler label; its title is the AI's (or, for an undo, a fixed one).
@@ -168,10 +147,15 @@ public sealed record PlanView
                 if (stepWhy is not null && Clean(stepWhy, int.MaxValue).Length > MaxAiText) return null;
                 needsTick |= Ticks(step["flags"]);
                 var (undo, red) = UndoSentence(step["undo"], step["flags"]);
+                // m9 §20.7: a step with an item list shows every item; a malformed or too long list refuses the view.
+                var stepItems = step["itemList"] is null ? null : PlanItemsView.From(step["itemList"]);
+                if (step["itemList"] is not null && stepItems is null) return null;
+                var stepBadges = BadgesOf(step["flags"], Str(step["privilege"]) == "admin");
+                if (stepItems is not null) stepBadges = [stepItems.Badge, .. stepBadges];
                 steps.Add(new PlanStepView(n, Clean(Str(step["label"]) ?? Str(step["actionId"]), MaxTitle), Clean(Str(step["what"]), MaxLine), stepRows,
-                    BadgesOf(step["flags"], Str(step["privilege"]) == "admin"), stepWhy is null ? null : Clean(stepWhy, MaxAiText),
+                    stepBadges, stepWhy is null ? null : Clean(stepWhy, MaxAiText),
                     undo, red, Has(step["flags"], "irreversible"), Has(step["flags"], "data_loss"), Str(step["actionId"]) == RestorePointActionId,
-                    TradeoffsOf(step["tradeoffs"])));
+                    TradeoffsOf(step["tradeoffs"]), stepItems));
             }
         }
 
@@ -215,12 +199,33 @@ public sealed record PlanView
                     }
 
             var (undo, red) = UndoSentence(plan["undo"], plan["flags"]);
+            // m9 §20.7: an item-list change (files.recycle): the design's heading and badge, the list instead of the summary row.
+            PlanItemsView? items = null;
+            if (plan["itemList"] is not null)
+            {
+                items = PlanItemsView.From(plan["itemList"]);
+                if (items is null) return null;
+                title = items.Title;
+                badges = [items.Badge, .. badges];
+                stepRows = [];
+                rows = [];
+            }
             steps.Add(new PlanStepView(1, title, what, stepRows, badges, null, undo, red, Has(plan["flags"], "irreversible"), Has(plan["flags"], "data_loss"),
-                Str(plan["actionId"]) == RestorePointActionId, tradeoffs));
+                Str(plan["actionId"]) == RestorePointActionId, tradeoffs, items));
+        }
+
+        UninstallView? uninstall = null;
+        if (!fix && Str(plan["actionId"]) == UninstallActionId)
+        {
+            // A program.uninstall plan always has its pinned program; one that doesn't (or doesn't fit) is refused, never shown partly.
+            uninstall = UninstallOf(plan["target"]);
+            if (uninstall is null) return null;
         }
 
         return new PlanView
         {
+            PlanId = Str(plan["planId"]) ?? "",
+            Uninstall = uninstall,
             Title = title,
             Rows = rows,
             Context = context,
@@ -238,6 +243,38 @@ public sealed record PlanView
         };
     }
 
+    /// <summary>The pinned program of a program.uninstall target, cleaned; null when anything the window shows is missing or too long.</summary>
+    private static UninstallView? UninstallOf(JsonNode? target)
+    {
+        if (target is not JsonObject t || t["program"] is not JsonObject p) return null;
+        var name = Clean(Str(t["label"]), MaxTitle);
+        var path = Clean(Str(p["path"]), int.MaxValue);
+        var args = Clean(Str(p["arguments"]) ?? "", int.MaxValue);
+        var sha = Str(p["sha256"]) ?? "";
+        // The path is shown exactly as it is pinned: one that cleaning would change is refused, never shown differently.
+        if (name.Length == 0 || path.Length is 0 or > MaxUninstallPath || path != Str(p["path"]) || args.Length > MaxUninstallArguments) return null;
+        if (sha.Length != 64 || !sha.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'))) return null;
+        var signature = Str(p["signature"]);
+        var signer = signature switch
+        {
+            "valid" when Clean(Str(p["signer"]), MaxCell) is { Length: > 0 } s => s,
+            "invalid" => ApprovalDialogText.UninstallSignatureInvalid,
+            _ => ApprovalDialogText.UninstallNotSigned,
+        };
+        static string? Opt(string? s) => s is null ? null : Clean(s, MaxCell) is { Length: > 0 } c ? c : null;
+        var size = t["sizeBytes"] is JsonValue sv && sv.TryGetValue<long>(out var bytes) && bytes > 0 ? SizeText(bytes) : null;
+        return new UninstallView(name, Opt(Str(t["publisher"])), Opt(Str(t["version"])), size, path, args, signer, sha,
+            p["msi"] is JsonValue mv && mv.TryGetValue<bool>(out var msi) && msi) { Signed = signature == "valid" && signer != ApprovalDialogText.UninstallNotSigned };
+    }
+
+    /// <summary>The installed-apps size words ("1.2 GB", "350 MB"), as the cards say it.</summary>
+    internal static string SizeText(long bytes)
+    {
+        const double Gb = 1024d * 1024 * 1024, Mb = 1024d * 1024;
+        var c = CultureInfo.InvariantCulture;
+        return bytes >= Gb ? string.Create(c, $"{bytes / Gb:0.#} GB") : string.Create(c, $"{Math.Max(1, Math.Round(bytes / Mb))} MB");
+    }
+
     /// <summary>The dialog lines of a fix's steps that do not run (m9 §17.3, Design System v80): removed, then leftOut.</summary>
     private static List<string> LeftOutLines(JsonObject plan)
     {
@@ -250,83 +287,8 @@ public sealed record PlanView
         return lines;
     }
 
-    // ---------------------------------------------------------------- approved scripts (m9 §5.2)
-
-    public const string ScriptNotice = "Optimus can’t check what a script does and can’t undo it. No warning here doesn’t mean it is safe.";
-    public const string ScriptPolicyLine = "Runs even though scripts are normally off on this PC.";
-    public const string ScriptAdminLine = "Runs as administrator.";
-    public const string RestorePointText = "Make a restore point first";
-    public const string RestorePointNote = "Covers Windows files and settings, not your files.";
-    public const string RestorePointOff = "Restore points are off on this PC";
-    public const string RestorePointUnsupported = "Not available in this version";
-    public const string ShareNote = "Paths and names are removed where recognised.";
     /// <summary>The label of a step's one trade-off ("Trade-off: …", design v66).</summary>
     public const string TradeoffLabel = "Trade-off";
-    public const int MaxScriptLines = 200, MaxScriptLine = 200, MaxScriptParts = 12, MaxExplains = 200;
-
-    /// <summary>"Let &lt;AI&gt; see the last lines of output" (pre-ticked in the dialog).</summary>
-    public static string ShareText(string ai) => $"Let {ai} see the last lines of output";
-
-    /// <summary>The fixed label over each part's explanation: the AI's words, not Optimus's.</summary>
-    public static string ExplanationLabel(string ai) => $"{ai}’s explanation, not checked by Optimus";
-
-    /// <summary>
-    /// A script plan's view (m9 §5.2, §5.7). The text must be exactly what the host serialised (printable ASCII, tab, CRLF;
-    /// at most 200 lines of 200 characters); anything else refuses the view (null), so nothing on screen can differ from
-    /// what runs. Tabs are shown as four spaces, nothing is cut. Always flagged: the banner, the tick and the 3 s delay.
-    /// </summary>
-    private static PlanView? FromScript(JsonObject plan, DateTimeOffset expiresAt)
-    {
-        if (plan["script"] is not JsonObject s || Str(s["text"]) is not { } text) return null;
-        foreach (var c in text)
-            if (!(c is '\t' or '\r' or '\n' || (c >= 32 && c <= 126))) return null;
-        var raw = text.Split("\r\n").ToList();
-        if (raw.Count > 1 && raw[^1].Length == 0) raw.RemoveAt(raw.Count - 1);
-        if (raw.Count is 0 or > MaxScriptLines || raw.Any(l => l.Length > MaxScriptLine || l.Contains('\r') || l.Contains('\n'))) return null;
-        if (s["lines"] is JsonValue lv && lv.TryGetValue<int>(out var declared) && declared != raw.Count) return null;
-        var lines = raw.Select(l => l.Replace("\t", "    ", StringComparison.Ordinal)).ToList();
-
-        if (!TryWhy(plan["why"], out var why)) return null;
-        var asker = AskerName(plan);
-        var ai = asker ?? Unnamed; // the fixed labels always name someone ("the assistant’s explanation, not checked by Optimus")
-        var parts = new List<(int From, int To, string Explains)>();
-        if (s["parts"] is not JsonArray partArray || partArray.Count is 0 or > MaxScriptParts) return null;
-        foreach (var node in partArray)
-        {
-            if (node is not JsonObject p || p["fromLine"] is not JsonValue fv || !fv.TryGetValue<int>(out var from)
-                || p["toLine"] is not JsonValue tv || !tv.TryGetValue<int>(out var to) || from < 1 || to < from || to > lines.Count
-                || (parts.Count > 0 && from <= parts[^1].To)) return null;
-            var explains = Clean(Str(p["explains"]), int.MaxValue);
-            if (explains.Length is 0 or > MaxExplains) return null;
-            parts.Add((from, to, explains));
-        }
-        var warnings = new List<string>();
-        if (s["guard"]?["warnings"] is JsonArray w)
-            foreach (var node in w)
-            {
-                if (node?["line"] is not JsonValue wl || !wl.TryGetValue<int>(out var line)) return null;
-                var said = Clean(Str(node["text"]), 120);
-                if (said.Length == 0) return null;
-                warnings.Add($"Line {line}: {char.ToLowerInvariant(said[0])}{said[1..]}");
-            }
-        var available = s["restorePoint"]?["available"] is JsonValue av && av.TryGetValue<bool>(out var a) && a;
-        // As the card (fix-plan.js scriptView): flag_off is "not in this version"; any other reason means they are off.
-        var reason = available ? null : Str(s["restorePoint"]?["reason"]) == "flag_off" ? RestorePointUnsupported : RestorePointOff;
-        var elevated = s["elevated"] is JsonValue ev && ev.TryGetValue<bool>(out var e) && e;
-        var title = Clean(Str(plan["title"]), MaxTitle);
-        return new PlanView
-        {
-            Title = title.Length > 0 ? title : "Run a script",
-            Rows = [], Context = [], Tradeoffs = [],
-            NeedsAdmin = elevated || Str(plan["privilege"]) == "admin",
-            RequestedBy = asker,
-            ExpiresAt = expiresAt,
-            Badges = BadgesOf(plan["flags"], Str(plan["privilege"]) == "admin"),
-            Why = why,
-            NeedsTick = true, // a script is always irreversible and runs code (m9 §5.1 rule 5), whatever the flags say
-            Script = new ScriptView(lines, parts, warnings, ai, available, reason, s["bypassesPolicy"] is JsonValue bv && bv.TryGetValue<bool>(out var b) && b, elevated),
-        };
-    }
 
     /// <summary>The badges for a flag list and privilege, in display order; unknown flags are ignored.</summary>
     public static IReadOnlyList<string> BadgesOf(JsonNode? flags, bool admin)

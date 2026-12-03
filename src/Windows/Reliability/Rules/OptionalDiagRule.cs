@@ -6,6 +6,8 @@ namespace OptimizationTool.Windows.Reliability.Rules;
 public sealed class OptionalDiagRule : IRule
 {
     public string Id => "privacy.optional_diag";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Suggesting(["privacy.tailored_experiences"], missing: "no catalog row for the diagnostic data level: its exact values are not confirmed");
     public string Version => "1.0.0";
     public string Category => "privacy_telemetry";
     public IReadOnlyList<string> Inputs { get; } = ["win.privacy.diagdata"];

@@ -2,9 +2,7 @@ using System.Text.Json.Nodes;
 using Microsoft.Data.Sqlite;
 using OptimizationTool.Engine;
 using OptimizationTool.Engine.Actions;
-using OptimizationTool.Engine.Actions.Scripts;
 using OptimizationTool.Engine.Agent;
-using OptimizationTool.Tests.Scripts;
 using OptimizationTool.Transport;
 
 namespace OptimizationTool.Tests;
@@ -55,25 +53,20 @@ public sealed class FixForMeTests : IDisposable
         {
             Providers = o.Providers, Credentials = o.Credentials, Project = o.Project, RetryDelay = o.RetryDelay, McpExecutablePath = o.McpExecutablePath, CliRunner = cli,
         };
-        var scripts = new ScriptOptions
-        {
-            Runner = new FakeScriptRunner(), Parser = new FakeScriptParser(), Policy = new FakeScriptPolicy(), ProgressInterval = TimeSpan.FromMilliseconds(40),
-            Identity = () => new ScrubIdentity(["Sam"], ["DESKTOP-SAM7"], []),
-        };
         var host = TestHost.StartActions([new FakeActionModule(new FakeSettingHandler(pc))], FakeAudit.Modules(new FakeWorld(), new CollectorOptions(), sampler: false),
-            elevation: new FakeElevation(), agent: agent, scripts: scripts, enableAdmin: flag);
+            elevation: new FakeElevation(), agent: agent, enableAdmin: flag);
         var c = await host.ConnectAsync(minor: 5);
         var reportId = await AgentSetup.Report(c);
         if (kind is "anthropic_api" or "openai_api") await AgentSetup.SetKey(c, kind);
         return new Rig(host, pc, c, reportId, release, provider, cli);
     }
 
-    private static JsonObject GrantOf(string changes = "fix", bool admin = false, bool scripts = false)
+    /// <summary>m9 §21.11 item 11: one switch, change; the legacy <paramref name="changes"/> value maps to it (off → off).</summary>
+    private static JsonObject GrantOf(string changes = "fix", bool admin = false)
     {
         var g = AgentSetup.Grant([]);
-        g["changes"] = changes;
+        g["change"] = changes != "off";
         g["admin"] = admin;
-        if (scripts) g["scripts"] = true;
         return g;
     }
 
@@ -183,7 +176,7 @@ public sealed class FixForMeTests : IDisposable
         Assert.Contains("note_card on this card with an outcome", prompt);
         Assert.Contains($"The user is looking at card {cardId}", prompt);
         Assert.DoesNotContain("\nUser:", prompt);
-        Assert.StartsWith("[prompt-v11]", r.Provider.Requests.First().System);
+        Assert.StartsWith("[prompt-v15]", r.Provider.Requests.First().System);
 
         // A plan proposed in the attempt's turn belongs to the card and the attempt (no cardRef needed).
         var proposed = await r.Agent.CallToolAsync(taskId, "propose_fix", FixArgs("a", "b"), "in_app", turnId, default);
@@ -274,34 +267,36 @@ public sealed class FixForMeTests : IDisposable
     // ---------------------------------------------------------------- the turn budget (§17.6)
 
     [Fact]
-    public async Task TurnBudget_IsPerAsk_8And12_WithA64TurnTaskBound()
+    public async Task TurnBudget_IsPerAsk_16And24_WithA200TurnTaskBound()
     {
-        var forever = new FakeProvider("anthropic_api", [.. Enumerable.Range(0, 200).Select(_ => FakeProvider.Step(FakeProvider.Call(("list_capabilities", new JsonObject()))))]);
+        // m9 §21.11 item 8: 16 round trips per ask, 24 for a fix ask, 200 per task; each limit ends the ask as too_many_commands.
+        var forever = new FakeProvider("anthropic_api", [.. Enumerable.Range(0, 300).Select(_ => FakeProvider.Step(FakeProvider.Call(("list_capabilities", new JsonObject()))))]);
         await using var r = await Start(forever);
         var taskId = await NewTask(r);
-        await AgentSetup.Ask(r.C, taskId, "Look at everything.");
-        var normal = await AgentSetup.TaskEvent(r.C, taskId, "agent.message");
-        Assert.Equal(AgentService.AskBudgetUsed, normal["payload"].Str("text"));
-        Assert.Equal(8, forever.Requests.Count);
+        var first = (await AgentSetup.Ask(r.C, taskId, "Look at everything.")).Str("turnId");
+        var normal = await AgentSetup.TaskEvent(r.C, taskId, "agent.turn", p => p.Str("turnId") == first && p.Str("status") == "failed");
+        Assert.Equal(AgentService.TooManyCommands, normal["payload"].Str("code"));
+        Assert.Equal(16, forever.Requests.Count);
         Assert.Equal("active", (await r.C.Call("agent.get", new JsonObject { ["taskId"] = taskId })).Str("status"));
 
         var (cardId, _) = Cards(r)[0];
         var turn = await AskFix(r, taskId, cardId);
-        await AgentSetup.TaskEvent(r.C, taskId, "agent.message", p => p.Str("turnId") == turn);
-        Assert.Equal(20, forever.Requests.Count); // 12 more
+        var fixFailed = await AgentSetup.TaskEvent(r.C, taskId, "agent.turn", p => p.Str("turnId") == turn && p.Str("status") == "failed");
+        Assert.Equal(AgentService.TooManyCommands, fixFailed["payload"].Str("code"));
+        Assert.Equal(40, forever.Requests.Count); // 24 more
         await Until(() => State(r, cardId) == "no_fix");
 
-        // The per-task runaway bound: 64 round trips in all → exhausted, as before.
+        // The per-task runaway bound: 200 round trips in all → exhausted, and the ask ends as too_many_commands.
         r.Store.Write(db =>
         {
             var task = AgentService.LoadTask(db, taskId);
-            task["used"]!["turns"] = 63;
+            task["used"]!["turns"] = 199;
             db.Exec("UPDATE agent_tasks SET body = $b WHERE task_id = $t", ("$b", Engine.Json.Write(task)), ("$t", taskId));
         });
-        await AgentSetup.Ask(r.C, taskId, "More?");
+        var last = (await AgentSetup.Ask(r.C, taskId, "More?")).Str("turnId");
         await Until(() => r.C.Events.Any(e => e.Str("stream") == "task:" + taskId && e.Str("type") == "agent.task" && e["payload"].Str("status") == "exhausted"));
-        Assert.Equal(21, forever.Requests.Count);
-        Assert.Contains("used all of its turns", (await AgentSetup.TaskEvent(r.C, taskId, "agent.message", p => p.Str("text").Contains("its turns")))["payload"].Str("text"));
+        Assert.Equal(41, forever.Requests.Count);
+        Assert.Equal(AgentService.TooManyCommands, (await AgentSetup.TaskEvent(r.C, taskId, "agent.turn", p => p.Str("turnId") == last && p.Str("status") == "failed"))["payload"].Str("code"));
     }
 
     // ---------------------------------------------------------------- the card binding rechecked at insert (P2 review item 1)
@@ -403,6 +398,9 @@ public sealed class FixForMeTests : IDisposable
             ("verified", true, "done_reduced"), ("partial", false, "partly_fixed"), ("completed", false, "finished"), ("failed", false, "failed"),
             ("stopped", false, "stopped"), ("timed_out", false, "stopped"), ("not_run", false, "failed"), ("indeterminate", false, "unclear"),
             ("declined", false, null), ("expired", false, null), ("cancelled", false, null),
+            // m9 §21.3: a checklist plan follows its operation: paused (waiting for Run it anyway or Stop the plan) is still running
+            // for the card, and done (never verified) is finished.
+            ("paused", false, "running"), ("done", false, "finished"),
         };
         foreach (var (status, reduced, expected) in cases)
         {
@@ -415,12 +413,23 @@ public sealed class FixForMeTests : IDisposable
                 SchemaTests.AssertValidRef("fix.schema.json", fix);
                 Assert.Equal(planId, fix.Str("planId"));
             }
-            if (status is "awaiting_user" or "approved" or "running") SetStatus(planId, "declined"); // a fix still in progress blocks a new binding
+            if (status == "paused") Assert.True(r.Store.Read(db => FixAttempts.Active(db, cardId))); // a new ask or Dismiss waits for the pause to end
+            if (status is "awaiting_user" or "approved" or "running" or "paused") SetStatus(planId, "declined"); // a fix still in progress blocks a new binding
         }
         // blocked carries the ineligible plan's code.
         var blockedPlan = await NewPlan();
         SetStatus(blockedPlan, "ineligible", new JsonObject { ["code"] = "not_supported", ["message"] = "x" });
         Assert.Equal(("blocked", "not_supported"), (State(r, cardId), Fix(r, cardId)!.Str("code")));
+        // m9 §20.12 decision 6: an administrator plan whose helper never ran keeps the card: blocked with the code and its case.
+        var notRun = await NewPlan();
+        SetStatus(notRun, "failed", new JsonObject { ["code"] = "broker_missing", ["message"] = "x", ["adminCase"] = "helperMissing" });
+        var notRunFix = Fix(r, cardId)!;
+        Assert.Equal(("blocked", "broker_missing", "helperMissing"), (notRunFix.Str("state"), notRunFix.Str("code"), notRunFix.Str("adminCase")));
+        SchemaTests.AssertValidRef("fix.schema.json", notRunFix);
+        // The user's own cancel (declined) still returns the card to normal.
+        var cancelled = await NewPlan();
+        SetStatus(cancelled, "declined", new JsonObject { ["code"] = "uac_cancelled", ["message"] = "x", ["adminCase"] = "promptDeclined" });
+        Assert.Null(Fix(r, cardId));
         // An awaiting plan whose time passed reads as expired: normal.
         var stale = await NewPlan();
         r.Store.Write(db =>
@@ -576,50 +585,6 @@ public sealed class FixForMeTests : IDisposable
         Assert.Equal("verified", approved.Str("state"));
         Assert.Equal("awaiting_user", (await Plan(r, onB.Str("planId"))).Str("status"));
         Assert.Equal("awaiting_user", (await Plan(r, noCard.Str("planId"))).Str("status"));
-    }
-
-    [Fact]
-    public async Task Slots_Scripts_TheirOwnSlotReturnsTheSamePlanUncharged_AnyOtherIsNotAllowed()
-    {
-        await using var r = await Start();
-        var taskId = await NewTask(r, GrantOf(scripts: true));
-        var (a, _) = Cards(r)[0];
-        int Charged() => r.Store.Read(db => AgentService.ScriptProposals(AgentService.LoadTask(db, taskId)));
-
-        var first = await r.Agent.CallToolAsync(taskId, "propose_script", WithCard(ScriptPlanTests.Args(), a), "in_app", null, default);
-        Assert.Equal("awaiting_user", first.Str("status"));
-        Assert.Equal(1, Charged());
-        var again = await r.Agent.CallToolAsync(taskId, "propose_script", WithCard(ScriptPlanTests.Args(), a), "in_app", null, default);
-        Assert.Equal((first.Str("planId"), 1), (again.Str("planId"), Charged())); // its slot: the same plan, uncharged
-        Assert.Equal(ActionService.CardSlotTaken, (await r.Agent.CallToolAsync(taskId, "propose_fix", WithCard(FixArgs("a"), a), "in_app", null, default))["error"].Str("message"));
-
-        var noCardFix = await r.Agent.CallToolAsync(taskId, "propose_fix", FixArgs("a"), "in_app", null, default);
-        Assert.Equal("awaiting_user", noCardFix.Str("status"));
-        var scriptNoCard = await r.Agent.CallToolAsync(taskId, "propose_script", ScriptPlanTests.Args(), "in_app", null, default);
-        Assert.Equal(("not_allowed", ActionService.NoCardSlotTaken), (scriptNoCard["error"].Str("code"), scriptNoCard["error"].Str("message")));
-        Assert.Equal(1, Charged()); // refused before anything was charged
-    }
-
-    [Fact]
-    public async Task Scripts_BudgetUsedUp_StillReturnsThePendingScriptPlan_ButRefusesANewOne()
-    {
-        // P2 review item 4: with limits.scripts = 1 used, the slot's own pending script comes back (uncharged); only a new proposal is refused.
-        await using var r = await Start();
-        var grant = GrantOf(scripts: true);
-        grant["limits"] = new JsonObject { ["scripts"] = 1 };
-        var taskId = await NewTask(r, grant);
-        var (a, _) = Cards(r)[0];
-        int Charged() => r.Store.Read(db => AgentService.ScriptProposals(AgentService.LoadTask(db, taskId)));
-
-        var first = await r.Agent.CallToolAsync(taskId, "propose_script", WithCard(ScriptPlanTests.Args(), a), "in_app", null, default);
-        Assert.Equal(("awaiting_user", 1), (first.Str("status"), Charged()));
-        var again = await r.Agent.CallToolAsync(taskId, "propose_script", WithCard(ScriptPlanTests.Args(), a), "in_app", null, default);
-        Assert.Null(again["error"]);
-        Assert.Equal((first.Str("planId"), "awaiting_user", 1), (again.Str("planId"), again.Str("status"), Charged()));
-
-        var other = await r.Agent.CallToolAsync(taskId, "propose_script", ScriptPlanTests.Args(), "in_app", null, default);
-        Assert.Equal(("not_allowed", "This task has used all of its script proposals."), (other["error"].Str("code"), other["error"].Str("message")));
-        Assert.Equal(1, Charged());
     }
 
     // ---------------------------------------------------------------- action.narrow
@@ -818,32 +783,6 @@ public sealed class FixForMeTests : IDisposable
     // ---------------------------------------------------------------- fix.dismiss
 
     [Fact]
-    public async Task FixDismiss_IsAllowed_OnceACardScriptPlanHasEnded_WhateverItsOutcome()
-    {
-        await using var r = await Start();
-        var (a, _) = Cards(r)[0];
-        var p = new JsonObject { ["cardId"] = a };
-        // A script run's end sets its plan to the run's terminal state (ActionService.Script: SavePlan(plan, state)).
-        foreach (var ended in ActionService.ScriptEnded)
-        {
-            var taskId = await NewTask(r, GrantOf(scripts: true));
-            var planId = (await r.Agent.CallToolAsync(taskId, "propose_script", WithCard(ScriptPlanTests.Args(), a), "in_app", null, default)).Str("planId");
-            void Set(string status) => r.Store.Write(db =>
-            {
-                var body = ActionService.LoadPlan(db, planId);
-                body["status"] = status;
-                db.Exec("UPDATE action_plans SET status = $s, body = $b WHERE plan_id = $p", ("$s", status), ("$b", Engine.Json.Write(body)), ("$p", planId));
-            });
-            Set("running");
-            Assert.Equal("fix_active", (await r.C.Fails("fix.dismiss", p)).ErrorData.Str("reason")); // while it runs
-            Set(ended);
-            Assert.Contains(State(r, a), new[] { "finished", "failed", "stopped", "unclear" });
-            Assert.Null((await r.C.Call("fix.dismiss", p))["fix"]); // ended: dismissed, back to normal
-            Assert.Null(Fix(r, a));
-        }
-    }
-
-    [Fact]
     public async Task FixDismiss_EndsAnEndedAttempt_ButNotOneThatIsActive()
     {
         await using var r = await Start();
@@ -924,7 +863,7 @@ public sealed class FixForMeTests : IDisposable
         await AgentSetup.TaskEvent(r.C, taskId, "agent.message", p => p.Str("turnId") == turn);
         var args = r.Cli.Launches.Single().Arguments;
         var at = args.ToList().IndexOf("--max-turns");
-        if (listed) Assert.Equal("12", args[at + 1]); // Claude Code's own cap: the fix ask's budget
+        if (listed) Assert.Equal("24", args[at + 1]); // Claude Code's own cap: the fix ask's budget (m9 §21.11 item 8)
         else Assert.Equal(-1, at); // not listed by the probed help (2.1.318): the host deadline and per-task bound apply
         Assert.Contains($"fix the issue on card {a}", stdin);
         Assert.Equal(a, (await Plan(r, planId!)).Str("cardId"));
@@ -932,10 +871,10 @@ public sealed class FixForMeTests : IDisposable
     }
 
     [Fact]
-    public async Task HeadlessClaude_CountsTheRoundTripsItReports_ElseItsReservedAllowance_AndNeverPasses64()
+    public async Task HeadlessClaude_CountsTheRoundTripsItReports_ElseItsReservedAllowance_AndNeverPasses200()
     {
         // P2 review item 2: a CLI run counts its num_turns; one that reports none (or is cut off) keeps the launch allowance
-        // reserved before it started; each launch gets min(the ask's budget, 64 - used); nothing left → exhausted, no launch.
+        // reserved before it started; each launch gets min(the ask's budget, 200 - used); nothing left → exhausted, no launch (m9 §21.11 item 8).
         await using var r = await Start(kind: "claude_code_mcp");
         var claude = Path.Combine(_bin, "claude.cmd");
         File.WriteAllText(claude, "@echo off");
@@ -961,20 +900,54 @@ public sealed class FixForMeTests : IDisposable
         }
 
         await AskOnce("One?");
-        Assert.Equal((8L, 5L, "8"), (seenDuringRun!.Value, Used(), MaxTurns(0))); // 8 reserved while it ran, then the 5 it reported
+        Assert.Equal((16L, 5L, "16"), (seenDuringRun!.Value, Used(), MaxTurns(0))); // 16 reserved while it ran, then the 5 it reported
         report = null;
         await AskOnce("Two?");
-        Assert.Equal(13, Used()); // nothing reported: the reservation stays
+        Assert.Equal(21, Used()); // nothing reported: the reservation stays
         r.Store.Write(db =>
         {
             var task = AgentService.LoadTask(db, taskId);
-            task["used"]!["turns"] = 60;
+            task["used"]!["turns"] = 196;
             db.Exec("UPDATE agent_tasks SET body = $b WHERE task_id = $t", ("$b", Engine.Json.Write(task)), ("$t", taskId));
         });
         await AskOnce("Three?");
-        Assert.Equal(("4", 64L), (MaxTurns(2), Used())); // only what is left of 64
+        Assert.Equal(("4", 200L), (MaxTurns(2), Used())); // only what is left of 200
         await AgentSetup.Ask(r.C, taskId, "Four?");
         await Until(() => r.C.Events.Any(e => e.Str("stream") == "task:" + taskId && e.Str("type") == "agent.task" && e["payload"].Str("status") == "exhausted"));
         Assert.Equal(3, r.Cli.Launches.Count); // never launched
+    }
+
+    // ---------------------------------------------------------------- m9 §20.2: the ladder, the hint
+
+    [Fact]
+    public async Task TheFixTurn_CarriesTheCardsHint_LinkedChangeFirst_SettingsBySettingSet()
+    {
+        await using var r = await Start();
+        var (cardId, _) = Cards(r)[0];
+        // The card as a rule with a way stores it: its own linked change and the rule's suggestions (internal fields).
+        r.Store.Write(db =>
+        {
+            var state = OptimizationTool.Engine.Json.Parse((string)db.Scalar("SELECT state FROM followups WHERE report_id = $r", ("$r", r.ReportId))!)!.AsObject();
+            var card = state["cards"]!.AsArray().OfType<JsonObject>().Single(c => c.Str("id") == cardId);
+            card["actionId"] = "setting.set";
+            card["suggests"] = new JsonArray("start.recommendations", "setting.set", "no.such_action");
+            db.Exec("UPDATE followups SET state = $s WHERE report_id = $r", ("$s", OptimizationTool.Engine.Json.Write(state)), ("$r", r.ReportId));
+        });
+        Assert.DoesNotContain("suggests", (await r.C.Call("followup.get", new JsonObject { ["reportId"] = r.ReportId })).ToJsonString()); // never sent to the renderer
+
+        var taskId = await NewTask(r);
+        var turn = await AskFix(r, taskId, cardId);
+        await Until(() => !r.Provider.Requests.IsEmpty);
+        var prompt = ((UserText)r.Provider.Requests.Last().Messages.OfType<UserText>().Last()).Text;
+        Assert.Contains("Changes that usually fit this card (hints: find the real target through evidence): " +
+            "setting.set settingId start.recommendations, setting.set, setting.set settingId no.such_action.", prompt);
+        await EndTurn(r, taskId, turn);
+
+        // A plain question on the same card carries no hint.
+        var before = r.Provider.Requests.Count;
+        await r.C.Call("agent.ask", new JsonObject { ["idempotencyKey"] = Guid.NewGuid().ToString(), ["taskId"] = taskId, ["text"] = "What is this?", ["cardId"] = cardId });
+        await Until(() => r.Provider.Requests.Count > before);
+        Assert.DoesNotContain("Changes that usually fit", ((UserText)r.Provider.Requests.Last().Messages.OfType<UserText>().Last()).Text);
+        r.Release.Release();
     }
 }

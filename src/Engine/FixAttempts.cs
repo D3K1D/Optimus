@@ -167,27 +167,34 @@ internal static class FixAttempts
                 ? "expired" : s;
         }
         string? OperationOf(JsonObject p) => db.Scalar("SELECT operation_id FROM operations WHERE plan_id = $p", ("$p", p.Text("planId"))) as string;
-        JsonObject Fix(string state, JsonObject? plan = null, string? requestId = null, string? code = null) => new()
+        JsonObject Fix(string state, JsonObject? plan = null, string? requestId = null, string? code = null, string? adminCase = null) => new()
         {
             ["state"] = state, ["by"] = a.By, ["attemptId"] = a.Id, ["taskId"] = a.TaskId, ["planId"] = plan?.Text("planId"), ["operationId"] = plan is null ? null : OperationOf(plan),
-            ["requestId"] = requestId, ["opinion"] = a.Opinion?.DeepClone(), ["code"] = code, ["updatedAt"] = a.UpdatedAt,
+            ["requestId"] = requestId, ["opinion"] = a.Opinion?.DeepClone(), ["code"] = code, ["adminCase"] = adminCase, ["updatedAt"] = a.UpdatedAt,
         };
+        // m9 §20.12 (decision 6): an administrator plan whose helper never ran (its code is on the plan, with its case) keeps
+        // the card's fix: blocked with the code and the case, never gone. The user's own cancel stays declined: back to normal.
+        JsonObject Failed(JsonObject last) => last["ineligible"] is JsonObject why && why["adminCase"]?.GetValue<string>() is { } adminCase
+            ? Fix("blocked", last, code: why["code"]?.GetValue<string>(), adminCase: adminCase)
+            : Fix("failed", last);
 
         if (a.State == "working") return Fix("working", plans.LastOrDefault());
         if (CheckRequestOf(db, a.Id) is { } request) return Fix(request.Running ? "checking" : "waiting_checks", requestId: request.RequestId);
         if (ContinuationPending(db, a.Id)) return Fix("working", plans.LastOrDefault()); // the checks ended; the AI goes on
         if (plans.LastOrDefault(p => Status(p) == "awaiting_user") is { } ready) return Fix("plan_ready", ready);
-        if (plans.LastOrDefault(p => Status(p) is "approved" or "running") is { } running) return Fix("running", running);
+        // m9 §21.3: a paused checklist waits for Run it anyway or Stop the plan: still running for the card (its fix stays active).
+        if (plans.LastOrDefault(p => Status(p) is "approved" or "running" or "paused") is { } running) return Fix("running", running);
         if (plans.LastOrDefault() is { } last)
             return Status(last) switch
             {
                 "verified" => Fix(Reduced(last) ? "done_reduced" : "fixed", last),
                 "partial" => Fix("partly_fixed", last),
-                "completed" => Fix("finished", last),
-                "failed" or "not_run" => Fix("failed", last),
+                "completed" or "done" => Fix("finished", last), // m9 §21.3: a done checklist is never verified: finished, never fixed
+                "failed" => Failed(last),
+                "not_run" => Fix("failed", last),
                 "stopped" or "timed_out" => Fix("stopped", last), // a long tool stopped or out of time: not a failure of the fix
                 "indeterminate" => Fix("unclear", last),
-                "ineligible" => Fix("blocked", last, code: last["ineligible"]?["code"]?.GetValue<string>()),
+                "ineligible" => Fix("blocked", last, code: last["ineligible"]?["code"]?.GetValue<string>(), adminCase: last["ineligible"]?["adminCase"]?.GetValue<string>()),
                 _ => null, // declined, expired, cancelled: the card is back to normal
             };
         if (a.Opinion?["outcome"]?.GetValue<string>() is { } outcome) return Fix(outcome == "needs_user" ? "needs_you" : "nothing_to_fix");

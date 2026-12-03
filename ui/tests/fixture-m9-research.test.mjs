@@ -17,7 +17,7 @@ function adapter(opts) { return createFixtureAdapter(Object.assign({ fixture, ex
 function waitFor(be, pred) { return new Promise((r) => { const off = be.onEvent((e) => { if (pred(e)) { off(); r(e); } }); }); }
 function collect(be, pred) { const list = []; be.onEvent((e) => { if (pred(e)) list.push(e); }); return list; }
 const key = () => crypto.randomUUID();
-const rec = (see, d) => ({ see: Object.assign({ specs: true, history: true, names: false }, see), do: Object.assign({ checks: true, changes: 'ask', scripts: false, web: false, admin: false }, d) });
+const rec = (see, d) => ({ see: Object.assign({ specs: true, history: true, names: false }, see), do: Object.assign({ checks: true, change: true, web: false, admin: false }, d) });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function setPerms(be, see, d) {

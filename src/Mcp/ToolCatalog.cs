@@ -16,7 +16,7 @@ internal static class ToolCatalog
         "a pairing code, ask the user to approve it in Optimus, then call the tool again. A long diagnostic " +
         "returns an operationId; poll get_operation for its result. request_action only requests a change: every change " +
         "needs the user's approval in the app, which you cannot give. It returns a planId; poll get_operation with the " +
-        "planId. propose_fix asks the same way for a multi-step fix, and propose_script for a script the user reads and approves. Never say a change happened unless get_operation returns a verified receipt. A finding whose disposition " +
+        "planId. propose_fix asks the same way for a multi-step fix. Never say a change happened unless get_operation returns a verified receipt. A finding whose disposition " +
         "is \"intended\" is the user's deliberate setup: explain trade-offs if asked, but don't recommend undoing it. " +
         "get_benchmarks reads benchmark results; you cannot start a benchmark. " +
         "When asked what Optimus or you can do, or before proposing a change you have not used, call get_app_guide. Do not guess features. " +
@@ -29,12 +29,20 @@ internal static class ToolCatalog
     public const string ActionIdPattern = @"^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$";
 
     /// <summary>get_app_guide topics (m9 §2): the fixed ones, changes:&lt;group&gt; and action:&lt;actionId&gt;.</summary>
-    public const string TopicPattern = @"^(overview|features|tools|permissions|changes|web|changes:[a-z0-9_]{1,32}|action:[a-z0-9_.]{1,64})$";
+    public const string TopicPattern = @"^(overview|features|tools|permissions|changes|fixing|commands|plans|network|drivers|cards|web|changes:[a-z0-9_]{1,32}|action:[a-z0-9_.]{1,64})$";
+
+    /// <summary>run_command's longest command text (the engine's Diagnostics.MaxCommandChars; a test compares them).</summary>
+    public const int MaxCommandChars = 4096;
+
+    /// <summary>propose_fix's longest command step text (the engine's Diagnostics.MaxStepCommand; a test compares them).</summary>
+    public const int MaxStepCommand = 4096;
 
     public static readonly string[] Diagnostics =
     [
         "power.inventory", "process.sample", "startup.list", "events.recent", "storage.volumes",
         "network.listeners", "display.modes", "devices.problems", "security.status", "sensors.snapshot",
+        // m9 §20.7: the biggest folders and files in the user's own folders.
+        "storage.folders",
         // m9 §17.2: administrator checks (they wait for the user's approval in Optimus).
         "security.defender_history", "storage.health", "security.encryption",
     ];
@@ -129,7 +137,7 @@ internal static class ToolCatalog
                 ["type"] = "object",
                 ["properties"] = new JsonObject
                 {
-                    ["operationId"] = new JsonObject { ["type"] = "string", ["pattern"] = "^op-[A-Za-z0-9-]{1,80}$", ["description"] = "The operationId from run_diagnostic." },
+                    ["operationId"] = new JsonObject { ["type"] = "string", ["pattern"] = "^op-[A-Za-z0-9-]{1,80}$", ["description"] = "The operationId from run_diagnostic, or from an admin item of run_command." },
                     ["planId"] = new JsonObject { ["type"] = "string", ["pattern"] = "^plan-[A-Za-z0-9-]{1,80}$", ["description"] = "The planId from request_action." },
                 },
                 ["additionalProperties"] = false,
@@ -165,8 +173,9 @@ internal static class ToolCatalog
 
         // m9 §4: a multi-step fix, approved once (needs "multi-step fixes" in the user's permissions).
         Make("propose_fix",
-            "Propose a fix as a short list of catalog changes (up to 6) the user approves once in Optimus. Optimus checks every step first; " +
-            "if one can't be made, nothing is proposed and you get the reason per step. Returns a planId; poll get_operation with it.",
+            "Propose a fix as a short list of steps (up to 6) the user ticks and runs in Optimus. A step is a catalog change {kind:\"change\", actionId, …} " +
+            "or a PowerShell command {kind:\"command\", title, what, command, undoCommand?, undo, admin, needs?}. With a command step the steps run in your " +
+            "order and a failure stops the rest; Optimus refuses some commands and marks risky ones. Returns a planId; poll get_operation with it.",
             new JsonObject
             {
                 ["type"] = "object",
@@ -193,50 +202,25 @@ internal static class ToolCatalog
                                 },
                                 ["parameters"] = new JsonObject { ["type"] = "object", ["description"] = "Action parameters, if any." },
                                 ["why"] = new JsonObject { ["type"] = "string", ["maxLength"] = 200, ["description"] = "Why this step, optional." },
+                                // m9 §21.3: a command step instead of a catalog change.
+                                ["kind"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("change", "command"), ["description"] = "change (a catalog change, the default) or command (a PowerShell command)." },
+                                ["title"] = new JsonObject { ["type"] = "string", ["maxLength"] = 80, ["description"] = "A command step: a plain title." },
+                                ["what"] = new JsonObject { ["type"] = "string", ["maxLength"] = 200, ["description"] = "A command step: what it changes, in plain words." },
+                                ["command"] = new JsonObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = MaxStepCommand, ["description"] = "A command step: the exact PowerShell text (it may have several lines and use the placeholders you saw)." },
+                                ["undoCommand"] = new JsonObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = MaxStepCommand, ["description"] = "A command step: the command that undoes it, exactly when undo is yes." },
+                                ["undo"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("yes", "no", "none"), ["description"] = "A command step: yes (undoCommand given), no (can't be undone) or none (nothing to undo)." },
+                                ["admin"] = new JsonObject { ["type"] = "boolean", ["description"] = "A command step: needs administrator rights." },
+                                ["needs"] = new JsonObject
+                                {
+                                    ["type"] = "array", ["maxItems"] = 6, ["description"] = "Earlier step numbers this step uses (unticking one unticks this one).",
+                                    ["items"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1 },
+                                },
                             },
-                            ["required"] = new JsonArray("actionId"),
                             ["additionalProperties"] = false,
                         },
                     },
                 },
                 ["required"] = new JsonArray("title", "why", "steps"),
-                ["additionalProperties"] = false,
-            }, readOnly: false),
-
-        // m9 §5: a PowerShell script the user reads and approves (needs "Run approved scripts"; never from a paired window).
-        Make("propose_script",
-            "Propose a short PowerShell script the user reads and approves in Optimus, only when no catalog change or fix fits. Plain ASCII, one purpose, " +
-            "every part explained. Optimus refuses scripts that touch voltage, clocks, fans, boot or disks, or that download, decode or build code; its " +
-            "screening is not a safety check. Nothing runs before the user approves. Returns a planId; poll get_operation with it.",
-            new JsonObject
-            {
-                ["type"] = "object",
-                ["properties"] = new JsonObject
-                {
-                    ["findingRef"] = new JsonObject { ["type"] = "string", ["pattern"] = "^fnd-[A-Za-z0-9-]{1,80}$", ["description"] = "The finding this script addresses." },
-                    ["cardRef"] = CardRef(),
-                    ["title"] = new JsonObject { ["type"] = "string", ["maxLength"] = 80, ["description"] = "A short name for the script." },
-                    ["why"] = new JsonObject { ["type"] = "string", ["maxLength"] = 400, ["description"] = "Why, in plain words; the user sees it as your quote." },
-                    ["script"] = new JsonObject { ["type"] = "string", ["maxLength"] = 8192, ["description"] = "The script: printable ASCII, at most 200 lines of 200 characters." },
-                    ["parts"] = new JsonObject
-                    {
-                        ["type"] = "array", ["minItems"] = 1, ["maxItems"] = 12, ["description"] = "Plain explanations of line ranges, in order, not overlapping.",
-                        ["items"] = new JsonObject
-                        {
-                            ["type"] = "object",
-                            ["properties"] = new JsonObject
-                            {
-                                ["fromLine"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 200 },
-                                ["toLine"] = new JsonObject { ["type"] = "integer", ["minimum"] = 1, ["maximum"] = 200 },
-                                ["explains"] = new JsonObject { ["type"] = "string", ["maxLength"] = 200 },
-                            },
-                            ["required"] = new JsonArray("fromLine", "toLine", "explains"),
-                            ["additionalProperties"] = false,
-                        },
-                    },
-                    ["elevated"] = new JsonObject { ["type"] = "boolean", ["description"] = "Runs as administrator (not available yet)." },
-                },
-                ["required"] = new JsonArray("title", "why", "script", "parts"),
                 ["additionalProperties"] = false,
             }, readOnly: false),
 
@@ -255,9 +239,45 @@ internal static class ToolCatalog
                 ["additionalProperties"] = false,
             }),
 
+        // m9 §21 phase 1: one free read-only command (needs "Run read-only checks"); Optimus classifies it and runs only reads.
+        Make("run_command",
+            "Run one read-only command on this PC and get its output. The command is PowerShell; Optimus checks it first: only commands on its read-only list run, " +
+            "at once and without the user's approval; anything that changes something comes back unrun with the reason. The user sees each command and its output. " +
+            "Names in the output are placeholders such as <user> or %USERPROFILE%; you may write them back into a command. " +
+            "A read that needs administrator rights comes back unrun with reason needs_admin. Ask for it again in admin [{command, why}] instead of command and why; the user approves it in a Windows window first.",
+            new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["command"] = new JsonObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = MaxCommandChars, ["description"] = "The PowerShell command line (up to 5 statements)." },
+                    ["why"] = new JsonObject { ["type"] = "string", ["maxLength"] = 200, ["description"] = "Why you run it, in a short sentence; the user sees it beside the command." },
+                    // m9 §21.11 item 6: an administrator read request (needs administrator rights in Optimus's permissions).
+                    ["admin"] = new JsonObject
+                    {
+                        ["type"] = "array", ["minItems"] = 1, ["maxItems"] = 4,
+                        ["description"] = "Instead of command and why: read-only commands that need administrator rights, each with why. They don't run now: the user approves them in Optimus, " +
+                            "Windows asks once, and Optimus's administrator window lists them exactly. Each item gets an operationId; poll get_operation for its output.",
+                        ["items"] = new JsonObject
+                        {
+                            ["type"] = "object",
+                            ["properties"] = new JsonObject
+                            {
+                                ["command"] = new JsonObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = MaxCommandChars },
+                                ["why"] = new JsonObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 200 },
+                            },
+                            ["required"] = new JsonArray("command", "why"),
+                            ["additionalProperties"] = false,
+                        },
+                    },
+                },
+                ["required"] = new JsonArray(),
+                ["additionalProperties"] = false,
+            }),
+
         // m5-chat §5: the deck, PC specs and report history (always allowed, no diagnostic budget).
         Make("get_cards",
-            "Read the suggestion cards the user sees, in order, with their status (open, done, ignored, later, intended), origin and any AI note.",
+            "Read the suggestion cards the user sees, in order, with their status (open, done, ignored, later, intended, resolved), origin and any AI note.",
             new JsonObject { ["type"] = "object", ["properties"] = new JsonObject(), ["additionalProperties"] = false }),
 
         Make("get_pc_specs",
@@ -285,7 +305,12 @@ internal static class ToolCatalog
                 {
                     ["cardId"] = new JsonObject { ["type"] = "string", ["pattern"] = "^card-[A-Za-z0-9-]{1,80}$", ["description"] = "A cardId from get_cards." },
                     ["text"] = new JsonObject { ["type"] = "string", ["maxLength"] = 600, ["description"] = "The note, plain text." },
-                    ["outcome"] = new JsonObject { ["type"] = "string", ["enum"] = new JsonArray("needs_user", "nothing_to_fix"), ["description"] = "Only when you end a fix request without a plan: needs_user (the user has to do it) or nothing_to_fix. The note says why." },
+                    ["outcome"] = new JsonObject
+                    {
+                        ["type"] = "string", ["enum"] = new JsonArray("needs_user", "nothing_to_fix", "looks_fixed", "still_happening"),
+                        ["description"] = "Only when you end a fix request without a plan: needs_user (only when Windows offers no way at all) or nothing_to_fix. " +
+                            "After Check again on your guide: looks_fixed or still_happening (your opinion; it changes no status). The note says why.",
+                    },
                 },
                 ["required"] = new JsonArray("cardId", "text"),
                 ["additionalProperties"] = false,
@@ -311,14 +336,25 @@ internal static class ToolCatalog
                         ["type"] = "array", ["maxItems"] = 5, ["description"] = "Evidence it rests on.",
                         ["items"] = new JsonObject { ["type"] = "string", ["pattern"] = "^ev-[A-Za-z0-9-]{1,80}$" },
                     },
+                    // m9 §21 phase 6: what you found, drawn in Optimus's layout; sources are references Optimus holds.
+                    ["found"] = Transport.AiCardSchemas.Found(),
                 },
                 ["required"] = new JsonArray("title", "why", "category"),
                 ["additionalProperties"] = false,
             }, readOnly: false),
 
+        // m9 §21.11 item 12 (phase 6): an explanation or a how-to guide on a card.
+        Make("explain_card",
+            "Put your explanation on a suggestion card; the user opens it in the card. It changes nothing on the PC.",
+            Transport.AiCardSchemas.Explain(), readOnly: false),
+
+        Make("guide_card",
+            "Put a how-to guide on a suggestion card: up to 8 steps the user does, each of which may open a Settings page or a built-in Windows tool. It changes nothing on the PC.",
+            Transport.AiCardSchemas.Guide(Transport.GuidePlaces.Ids), readOnly: false),
+
         // m9 §2: the app guide (always allowed, no diagnostic budget).
         Make("get_app_guide",
-            "Read Optimus's guide: what the app and you can do now. Topics: overview (default), features, tools, permissions, changes, changes:<group>, action:<actionId>, web.",
+            "Read Optimus's guide: what the app and you can do now. Topics: overview (default), features, tools, permissions, changes, fixing, commands, plans, network, drivers, cards, changes:<group>, action:<actionId>, web.",
             new JsonObject
             {
                 ["type"] = "object",

@@ -26,8 +26,10 @@ public sealed class BrokerElevationTests
     {
         public readonly TaskCompletionSource Exit = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public volatile bool Disposed;
+        public int? Code;
         public bool HasExited => Exit.Task.IsCompleted;
         public Task WaitForExitAsync() => Exit.Task;
+        public int? ExitCode => Code;
         public void Dispose() => Disposed = true;
     }
 
@@ -43,6 +45,8 @@ public sealed class BrokerElevationTests
         public int Launches { get; private set; }
         public FakeProcess? Process { get; private set; }
         public TaskCompletionSource? Linger { get; init; }
+        /// <summary>The fake helper's exit code (BrokerExit), read by the host once it exited.</summary>
+        public int? ExitCode { get; init; }
 
         public BrokerLaunch Launch(string brokerPath, string arguments)
         {
@@ -51,7 +55,7 @@ public sealed class BrokerElevationTests
             if (cancel) return new BrokerLaunch(false, true, 0);
             var parts = arguments.Split(' ');
             var parsed = BrokerArgs.Parse(parts) ?? throw new InvalidOperationException("bad args");
-            var process = handle ? new FakeProcess() : null;
+            var process = handle ? new FakeProcess { Code = ExitCode } : null;
             Process = process;
             if (script is not null)
                 Running = Task.Run(async () =>
@@ -139,29 +143,6 @@ public sealed class BrokerElevationTests
         Assert.False(result.Ended!.IsCompleted); // termination can't be established: held until the host restarts
     }
 
-    [Fact]
-    public async Task Elevated_script_pipe_loss_ends_only_when_the_broker_process_exits()
-    {
-        var root = Path.Combine(Path.GetTempPath(), "ot-broker-tests", Guid.NewGuid().ToString("N"));
-        try
-        {
-            var linger = new TaskCompletionSource();
-            var launcher = new FakeLauncher(async (p, n) =>
-            {
-                await BrokerProtocol.ReadAsync(p, CancellationToken.None);
-                await BrokerProtocol.WriteAsync(p, BrokerScriptFrames.Started(n, 1), CancellationToken.None);
-                p.Dispose();
-            }) { Linger = linger };
-            var r = await new BrokerElevation(Self, launcher, TimeSpan.FromSeconds(10)).RunScriptAsync(ScriptReq(root), new Observer(), CancellationToken.None);
-            Assert.True(r.Killed);
-            await Task.Delay(300);
-            Assert.False(r.Ended!.IsCompleted);
-            linger.SetResult();
-            await r.Ended.WaitAsync(TimeSpan.FromSeconds(10));
-        }
-        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
-    }
-
     /// <summary>A scripted broker: reads the v2 request, checks every hash, answers each step with the given state.</summary>
     private static async Task<BrokerRequest> Answer(NamedPipeClientStream pipe, string nonce, string state, bool echoNonce = true)
     {
@@ -211,114 +192,6 @@ public sealed class BrokerElevationTests
         // The host's wait covers the tool's own deadline (60 min) plus the broker's window and margins.
         Assert.True(BrokerElevation.ResponseWait([step]) >= TimeSpan.FromMinutes(64));
         Assert.True(BrokerElevation.ResponseWait([step with { Deadline = TimeSpan.FromMinutes(90) }]) >= TimeSpan.FromMinutes(94));
-    }
-
-    // ---------------------------------------------------------------- elevated scripts, host side (m9 §5.4)
-
-    private sealed class Observer : OptimizationTool.Engine.Actions.Scripts.IScriptRunObserver
-    {
-        public string? Folder;
-        public readonly List<(bool, string)> Lines = [];
-        public void Started(DateTimeOffset at, string runFolder) => Folder = runFolder;
-        public void Line(bool stderr, string text) { lock (Lines) Lines.Add((stderr, text)); }
-    }
-
-    private static OptimizationTool.Engine.Actions.Scripts.ScriptRunRequest ScriptReq(string root)
-    {
-        var ser = OptimizationTool.Engine.Actions.Scripts.ScriptText.Serialise("Write-Output \"hi\"");
-        return new(op, ser.Bytes, ser.Sha256, TimeSpan.FromMinutes(1), true, root) { PlanId = "plan-1" };
-    }
-    private const string op = "op-0000000000000009";
-
-    [Fact]
-    public async Task Elevated_script_frames_reach_the_observer_and_the_end_maps_to_the_run_result()
-    {
-        var root = Path.Combine(Path.GetTempPath(), "ot-broker-tests", Guid.NewGuid().ToString("N"));
-        try
-        {
-            BrokerScriptRequest? seen = null;
-            var launcher = new FakeLauncher(async (p, n) =>
-            {
-                seen = BrokerScriptRequest.Parse(await BrokerProtocol.ReadAsync(p, CancellationToken.None));
-                await BrokerProtocol.WriteAsync(p, BrokerScriptFrames.Started(n, 1), CancellationToken.None);
-                await BrokerProtocol.WriteAsync(p, BrokerScriptFrames.Transcript(n, 2, [(false, "hi"), (true, "warn")]), CancellationToken.None);
-                await BrokerProtocol.WriteAsync(p, BrokerScriptFrames.End(n, 3, "exited", 7, null, 2, false), CancellationToken.None);
-            });
-            var e = new BrokerElevation(Self, launcher, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
-            var obs = new Observer();
-            var result = await new BrokerScriptRunner(e).RunAsync(ScriptReq(root), obs, CancellationToken.None);
-            await launcher.Running!;
-            Assert.Equal((true, 7), (result.Exited, result.ExitCode!.Value));
-            Assert.Equal([(false, "hi"), (true, "warn")], obs.Lines);
-            Assert.StartsWith(root, obs.Folder); // the transcript is kept under this host's runs root
-            Assert.Equal(("plan-1", op, true), (seen!.PlanId, seen.OperationId, seen.BypassPolicy));
-            Assert.Equal(ScriptReq(root).Sha256, seen.Sha256);
-        }
-        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
-    }
-
-    [Fact]
-    public async Task Elevated_script_out_of_sequence_or_a_dead_broker_is_killed_and_refusals_are_not_started()
-    {
-        var root = Path.Combine(Path.GetTempPath(), "ot-broker-tests", Guid.NewGuid().ToString("N"));
-        try
-        {
-            JsonNode? stopFrame = null;
-            var gap = new FakeLauncher(async (p, n) =>
-            {
-                await BrokerProtocol.ReadAsync(p, CancellationToken.None);
-                await BrokerProtocol.WriteAsync(p, BrokerScriptFrames.Started(n, 1), CancellationToken.None);
-                await BrokerProtocol.WriteAsync(p, BrokerScriptFrames.Transcript(n, 3, [(false, "skipped a frame")]), CancellationToken.None);
-                stopFrame = await BrokerProtocol.ReadAsync(p, CancellationToken.None);
-            });
-            var r1 = await new BrokerElevation(Self, gap, TimeSpan.FromSeconds(10)).RunScriptAsync(ScriptReq(root), new Observer(), CancellationToken.None);
-            await gap.Running!;
-            Assert.True(r1.Killed);
-            Assert.True(BrokerStop.Is(stopFrame, BrokerArgs.Parse(gap.Arguments!.Split(' '))!.Nonce));
-
-            var dies = new FakeLauncher(async (p, n) =>
-            {
-                await BrokerProtocol.ReadAsync(p, CancellationToken.None);
-                await BrokerProtocol.WriteAsync(p, BrokerScriptFrames.Started(n, 1), CancellationToken.None);
-                p.Dispose(); // the broker died mid-run
-            });
-            var r2 = await new BrokerElevation(Self, dies, TimeSpan.FromSeconds(10)).RunScriptAsync(ScriptReq(root), new Observer(), CancellationToken.None);
-            Assert.True(r2.Killed); // the engine records it indeterminate
-
-            var refused = new FakeLauncher(async (p, n) =>
-            {
-                await BrokerProtocol.ReadAsync(p, CancellationToken.None);
-                await BrokerProtocol.WriteAsync(p, BrokerScriptFrames.End(n, 1, "not_started", null, "guard_boot_or_disk", 0, false), CancellationToken.None);
-            });
-            Assert.Equal("guard_boot_or_disk", (await new BrokerElevation(Self, refused, TimeSpan.FromSeconds(10)).RunScriptAsync(ScriptReq(root), new Observer(), CancellationToken.None)).NotStartedCode);
-
-            var uac = await new BrokerElevation(Self, new FakeLauncher(null, cancel: true)).RunScriptAsync(ScriptReq(root), new Observer(), CancellationToken.None);
-            Assert.Equal("uac_cancelled", uac.NotStartedCode);
-        }
-        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
-    }
-
-    [Fact]
-    public async Task Elevated_script_stop_sends_the_stop_frame()
-    {
-        var root = Path.Combine(Path.GetTempPath(), "ot-broker-tests", Guid.NewGuid().ToString("N"));
-        try
-        {
-            using var stop = new CancellationTokenSource();
-            var launcher = new FakeLauncher(async (p, n) =>
-            {
-                await BrokerProtocol.ReadAsync(p, CancellationToken.None);
-                await BrokerProtocol.WriteAsync(p, BrokerScriptFrames.Started(n, 1), CancellationToken.None);
-                await stop.CancelAsync();
-                var f = await BrokerProtocol.ReadAsync(p, CancellationToken.None);
-                Assert.True(BrokerStop.Is(f, n));
-                await BrokerProtocol.WriteAsync(p, BrokerScriptFrames.End(n, 2, "killed", null, "stopped", 0, false), CancellationToken.None);
-            });
-            var r = await new BrokerElevation(Self, launcher, TimeSpan.FromSeconds(10)).RunScriptAsync(ScriptReq(root), new Observer(), stop.Token);
-            await launcher.Running!;
-            Assert.True(r.Killed);
-        }
-        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
 
     private sealed class SyncProgress(List<(int, string)> seen) : IProgress<(int N, string Text)>
@@ -376,7 +249,7 @@ public sealed class BrokerElevationTests
         var e = new BrokerElevation(Self, new FakeLauncher(null), TimeSpan.FromMilliseconds(300), TimeSpan.FromSeconds(1));
         var result = await e.RunAsync(Request(), CancellationToken.None, CancellationToken.None);
         Assert.Equal("failed", result.Steps[0].Outcome.State);
-        Assert.Equal("broker_timeout", result.Steps[0].Outcome.Code);
+        Assert.Equal("broker_exited", result.Steps[0].Outcome.Code);
         Assert.False(result.Dispatched);
     }
 
@@ -447,6 +320,129 @@ public sealed class BrokerElevationTests
         var tooMany = await e.RunAsync(Request([.. Enumerable.Range(1, 7).Select(Firewall)]), CancellationToken.None, CancellationToken.None);
         Assert.Equal("bad_request", tooMany.Steps[0].Outcome.Code);
         Assert.Null(launcher.Arguments);
+    }
+
+    // ---------------------------------------------------------------- helper failures fail closed (m9 §20.12)
+
+    /// <summary>
+    /// Decision 1: a helper that exits before it connects ends the connect wait at once with its own code (never "didn't
+    /// start in time"); nothing was sent, the result carries no session end (the plan's locks go at once) and the
+    /// exclusion is free: the next session on the same host starts at once.
+    /// </summary>
+    [Theory]
+    [InlineData(BrokerExit.BadArguments, "bad_request")]
+    [InlineData(BrokerExit.SetupFailed, "broker_exited")]
+    [InlineData(BrokerExit.Exception, "broker_exited")]
+    [InlineData(null, "broker_exited")]
+    public async Task A_helper_that_exits_before_connecting_ends_the_wait_at_once_with_its_code(int? exit, string code)
+    {
+        var launcher = new FakeLauncher(null) { ExitCode = exit };
+        var e = new BrokerElevation(Self, launcher, TimeSpan.FromMinutes(3), TimeSpan.FromSeconds(5));
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var result = await e.RunAsync(Request(), CancellationToken.None, CancellationToken.None);
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(20), "it waited for the connect timeout");
+        Assert.Equal(("failed", code), (result.Steps[0].Outcome.State, result.Steps[0].Outcome.Code));
+        Assert.False(result.Dispatched);  // nothing was sent, so nothing can have been written
+        Assert.Null(result.Ended);        // the plan's locks and lease are released at once
+        Assert.True(launcher.Process!.Disposed);
+        // The exclusion was released: a second session starts at once (otherwise it waits for the helper's lifetime bound).
+        var again = await e.RunAsync(Request(), CancellationToken.None, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.Equal(code, again.Steps[0].Outcome.Code);
+        Assert.Equal(2, launcher.Launches);
+    }
+
+    /// <summary>
+    /// Decision 4: the helper refused an unverified host or session (no answer, by design) or failed before reading: its exit
+    /// code proves nothing was written, so the plan is failed with that code, not unclear, and nothing is left to wait for.
+    /// </summary>
+    [Theory]
+    [InlineData(BrokerExit.ServerMismatch, "server_mismatch")]
+    [InlineData(BrokerExit.SessionMismatch, "session_mismatch")]
+    [InlineData(BrokerExit.SetupFailed, "broker_exited")]
+    [InlineData(BrokerExit.NothingWritten, "broker_exited")]
+    public async Task No_answer_from_a_helper_whose_exit_proves_nothing_was_written_is_not_started(int exit, string code)
+    {
+        var launcher = new FakeLauncher(async (p, _) => { await BrokerProtocol.ReadAsync(p, CancellationToken.None); p.Dispose(); }) { ExitCode = exit };
+        var result = await new BrokerElevation(Self, launcher, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10))
+            .RunAsync(Request(Firewall(1), Firewall(2)), CancellationToken.None, CancellationToken.None);
+        Assert.All(result.Steps, s => Assert.Equal(("failed", code), (s.Outcome.State, s.Outcome.Code)));
+        Assert.False(result.Dispatched);
+        Assert.Null(result.ReceiptId);
+        Assert.True(result.Ended!.IsCompleted); // the helper has exited: the locks follow it, so they go now
+    }
+
+    /// <summary>
+    /// m9 §20.12 (review): only the helper's own distinctive nothing-written codes prove nothing was written. 1 (what Windows
+    /// hands back for a process ended from outside), 0, a crash code or anything unknown after the request was sent may
+    /// have followed a write: unclear, dispatched, never "not started".
+    /// </summary>
+    [Theory]
+    [InlineData(BrokerExit.Exception)]
+    [InlineData(BrokerExit.Wrote)]
+    [InlineData(1)]
+    [InlineData(0)]
+    [InlineData(255)]
+    [InlineData(-1073741819)]
+    public async Task No_answer_from_a_helper_that_may_have_written_stays_unclear(int exit)
+    {
+        var launcher = new FakeLauncher(async (p, _) => { await BrokerProtocol.ReadAsync(p, CancellationToken.None); p.Dispose(); }) { ExitCode = exit };
+        var result = await new BrokerElevation(Self, launcher, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10))
+            .RunAsync(Request(), CancellationToken.None, CancellationToken.None);
+        Assert.Equal("indeterminate", result.Steps[0].Outcome.State);
+        Assert.True(result.Dispatched);
+        Assert.NotNull(result.Ended); // the locks follow the helper's end, as for any unclear result
+    }
+
+    /// <summary>
+    /// m9 §20.12: the "exited, so not started" shortcut holds only while no request frame was written. A helper that exits
+    /// once the frame is in its pipe (even unread, before any answer) with any code but its own nothing-written values is
+    /// unclear, never broker_exited, however early that is.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(0)]
+    [InlineData(null)]
+    public async Task A_helper_that_exits_after_the_request_frame_was_written_is_unclear_not_exited(int? exit)
+    {
+        Func<NamedPipeClientStream, string, Task> exitsUnread = async (p, _) => { await Task.Delay(300); p.Dispose(); }; // never reads, never answers
+        var result = await new BrokerElevation(Self, new FakeLauncher(exitsUnread) { ExitCode = exit }, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10))
+            .RunAsync(Request(), CancellationToken.None, CancellationToken.None);
+        Assert.Equal("indeterminate", result.Steps[0].Outcome.State);
+        Assert.NotEqual("broker_exited", result.Steps[0].Outcome.Code);
+        Assert.True(result.Dispatched);
+
+    }
+
+    /// <summary>The broker's refusal of a request it couldn't read (no steps, no receipt): nothing ran, bad_request.</summary>
+    [Fact]
+    public async Task An_answer_with_no_steps_is_a_refusal_not_an_unknown_result()
+    {
+        var launcher = new FakeLauncher(async (p, n) =>
+        {
+            await BrokerProtocol.ReadAsync(p, CancellationToken.None);
+            await BrokerProtocol.WriteAsync(p, new BrokerResponse(n, [], null).ToJson(), CancellationToken.None);
+        }) { ExitCode = BrokerExit.NothingWritten };
+        var result = await new BrokerElevation(Self, launcher, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10))
+            .RunAsync(Request(), CancellationToken.None, CancellationToken.None);
+        Assert.Equal(("failed", "bad_request"), (result.Steps[0].Outcome.State, result.Steps[0].Outcome.Code));
+        Assert.False(result.Dispatched);
+    }
+
+    /// <summary>The engine's deadline runs out while another helper still holds the exclusion: helper_busy, nothing launched.</summary>
+    [Fact]
+    public async Task A_held_exclusion_until_the_deadline_is_helper_busy_and_launches_nothing()
+    {
+        var linger = new TaskCompletionSource();
+        var first = new FakeLauncher((p, n) => Answer(p, n, "verified")) { Linger = linger };
+        var e = new BrokerElevation(Self, first, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10));
+        var held = await e.RunAsync(Request(), CancellationToken.None, CancellationToken.None); // its helper hasn't exited: held
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+        var busy = await e.RunAsync(Request(), CancellationToken.None, deadline.Token);
+        Assert.Equal(("failed", "helper_busy"), (busy.Steps[0].Outcome.State, busy.Steps[0].Outcome.Code));
+        Assert.False(busy.Dispatched);
+        Assert.Equal(1, first.Launches);
+        linger.SetResult();
+        await held.Ended!.WaitAsync(TimeSpan.FromSeconds(10));
     }
 
     [Fact]

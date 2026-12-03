@@ -23,7 +23,11 @@
   var DIAGNOSTICS = { 'power.inventory': 'win.system.power', 'process.sample': 'win.perf.sample', 'startup.list': 'win.security.startup',
     'events.recent': 'win.events.system', 'storage.volumes': 'win.system.volumes', 'network.listeners': 'win.security.listeners',
     'display.modes': 'win.custom.display', 'devices.problems': 'win.devices.pnp', 'security.status': 'win.security.wsc' };
-  var LIMITS = { diagnosticCalls: 10, resultBytes: 32768, totalBytes: 131072, turns: 8, turnSeconds: 90, maxSampleSeconds: 60, webLookups: 4, fixSteps: 6, scripts: 3 };
+  // m9 §20.7 (src/Engine/Agent/Diagnostics.cs, UserFoldersCollector): the check's id, collector, the design's name and line.
+  var FOLDERS = { id: 'storage.folders', collector: 'user.folders', label: 'Biggest folders and files', summary: 'The biggest folders and files in your own folders.',
+    description: "The biggest folders and files in the user's own folders (Downloads, Desktop, Documents, Pictures, Videos, Music) and temporary files, biggest first." };
+  // m9 §21.11 item 8: no script limit.
+  var LIMITS = { diagnosticCalls: 10, resultBytes: 32768, totalBytes: 131072, turns: 16, turnSeconds: 90, maxSampleSeconds: 60, webLookups: 4, fixSteps: 6 };
   var CATEGORY_DIAG = { performance: 'process.sample', storage: 'storage.volumes', security: 'security.status', diagnostics: 'events.recent',
     customization: 'display.modes', misc: 'display.modes' };
   var SAMPLE_SECONDS = 10;
@@ -40,11 +44,35 @@
     'privacy.optional_diag': 'Optional diagnostic data is on', 'display.below_max_refresh': 'A display runs below its maximum refresh rate',
     'start.suggestions_on': 'Start suggestions are on' };
   var AI_TITLE_FALLBACK = 'A suggestion from the assistant';
-  var CARD_STATUS = { ignored: 'ignored', declined: 'ignored', done: 'done', verified: 'done', intended: 'intended', snoozed: 'later', later: 'later' };
-  // Sanitize.LooksSensitive, shared with the scripts module (its output scrub uses the same check).
-  function looksSensitive(text) {
-    var mod = (root && root.OptTool && root.OptTool.createFixtureScripts) || (typeof require === 'function' ? require('./adapter-fixture-scripts.js').createFixtureScripts : null);
-    return !!(mod && mod.looksSensitive(text));
+  var CARD_STATUS = { ignored: 'ignored', declined: 'ignored', done: 'done', verified: 'done', intended: 'intended', resolved: 'resolved', snoozed: 'later', later: 'later' };
+  // Sanitize.LooksSensitive (src/Engine/Agent/Projection/Sanitize.cs): a path, an address, a SID, an email, a URL, a GUID,
+  // a credential or a long random-looking token. Over-reporting is intended.
+  var SENSITIVE = [
+    /(?<![a-z0-9])[a-z]:[\\/]/i, /\\\\[^\\\s]+/i, /%[a-z_][a-z0-9_()]*%/i, /(?:^|[\\/\s])~[\\/]/i, /(?:^|[\\/])(?:users|home|documents and settings)[\\/]/i,
+    /(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![\d.])/i,
+    /(?<![0-9a-z:])(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}(?![0-9a-z:])/i,
+    /(?<![0-9a-z:])(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?(?![0-9a-z:])(?<=[0-9a-f]::|::[0-9a-f]{1,4}|[0-9a-f])/i,
+    /(?<![0-9a-f])(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![0-9a-f])/i, /(?<![0-9a-f])[0-9a-f]{12}(?![0-9a-f])(?=.*\b(?:mac|bssid)\b)/i,
+    /\bS-1-\d+(?:-\d+){1,14}\b/i, /[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+/i, /\b[a-z][a-z0-9+.-]{1,15}:\/\//i, /\bwww\.[a-z0-9-]+\.[a-z]{2,}/i,
+    /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i,
+    /\b(?:pass(?:word|wd|phrase)?|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret|auth(?:orization)?|credentials?|session(?:id)?|cookie|sig|signature|bearer)\s*[=:]/i,
+    /\bbearer\s+[a-z0-9._~+/-]{6,}/i, /\bbasic\s+[a-z0-9+/]{8,}={0,2}/i, /\b(?:AKIA|ASIA|AGPA|AIDA|AROA)[0-9A-Z]{16}\b/, /\beyJ[a-z0-9_-]{6,}\.[a-z0-9_-]{6,}/i,
+    /\b(?:gh[pousr]_[a-z0-9]{20,}|github_pat_[a-z0-9_]{20,}|xox[abprs]-[a-z0-9-]{10,}|sk-[a-z0-9_-]{16,}|AIza[0-9a-z_-]{30,})/i,
+    /-----BEGIN [A-Z ]*(?:PRIVATE KEY|CERTIFICATE)/i, /\b(?:SSID|serial(?:\s*(?:number|no))?|S\/N)\s*[=:#]/i
+  ];
+  function mixedCase(s) { return /\d/.test(s) && /[A-Z]/.test(s) && /[a-z]/.test(s); }
+  function tokenLooksSecret(t) {
+    if (t.split(/[-_/+=]/).some(function (p) { return p.length >= 24 && /^[0-9a-f]+$/i.test(p) && /\d/.test(p); })) return true;
+    if (t.split(/[-_]/).some(function (p) { p = p.replace(/=+$/, ''); return p.length >= 20 && mixedCase(p); })) return true;
+    var core = t.replace(/=+$/, '');
+    return core.length >= 32 && core.indexOf('-') < 0 && mixedCase(core);
+  }
+  function looksSensitive(raw) {
+    var s = String(raw || '').replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u2028\u2029]/g, '')
+      .normalize('NFKC').replace(/\s+/g, ' ').trim();
+    if (!s) return false;
+    if (SENSITIVE.some(function (re) { return re.test(s); })) return true;
+    return (s.match(/[A-Za-z0-9+/_=-]{24,}/g) || []).some(tokenLooksSecret);
   }
   var INSTALL = 'C:\\Program Files\\Optimus\\OptimizationTool.Mcp.exe';
   var CLIENT = { claude_code_mcp: 'claude_code' };
@@ -243,13 +271,40 @@
       return { pairingId: pr.pairingId, status: pr.status };
     }
 
-    /* ---------- M9 §1: permissions (one record per user; the defaults for every task and provider) ---------- */
+    /* ---------- M9 §1: permissions (one record per user; the defaults for every task and provider). m9 §21.11 item 11: the
+       permissions model commands (version 2): do {checks, change, admin, web}. ---------- */
     function permDefaults() {
-      return { version: 1, revision: 0, set: false, see: { specs: true, history: true, names: false },
-        'do': { checks: true, changes: 'off', scripts: false, web: false, admin: false } };
+      return { version: 2, revision: 0, set: false, see: { specs: true, history: true, names: false },
+        'do': { checks: true, change: false, admin: false, web: false } };
     }
-    // m9 §17.1: do.admin absent reads as false (a record stored before it).
-    function perms() { var a = A(); if (!a.permissions) a.permissions = permDefaults(); if (a.permissions['do'].admin == null) a.permissions['do'].admin = false; return a.permissions; }
+    function permClosed(revision) {
+      return { version: 2, revision: revision, set: false, see: { specs: false, history: false, names: false },
+        'do': { checks: false, change: false, admin: false, web: false } };
+    }
+    // As the host's Permissions.FromStored: absent → the defaults; version 2 as saved; version 1 (or none) migrated (changes
+    // ask|fix → change on, scripts dropped, admin absent = false, nothing lowered); anything unreadable → all off, set false.
+    function migratePerms(rec) {
+      if (rec == null) return permDefaults();
+      var isObj = function (o) { return !!o && typeof o === 'object' && !Array.isArray(o); };
+      if (!isObj(rec)) return permClosed(0);
+      var revision = typeof rec.revision === 'number' && rec.revision >= 0 && Math.floor(rec.revision) === rec.revision ? rec.revision : 0;
+      var set = rec.set === true;
+      var only = function (o, keys) { return Object.keys(o).every(function (k) { return keys.indexOf(k) >= 0; }); };
+      var bools = function (o, keys) { return keys.every(function (k) { return typeof o[k] === 'boolean'; }); };
+      var see = rec.see, d = rec['do'];
+      if (!only(rec, ['version', 'revision', 'set', 'see', 'do']) || !isObj(see) || !isObj(d) || !only(see, ['specs', 'history', 'names'])
+        || !bools(see, ['specs', 'history', 'names'])) return permClosed(revision);
+      var outSee = { specs: see.specs, history: see.history, names: see.names };
+      if (rec.version === 2) {
+        if (!only(d, ['checks', 'change', 'admin', 'web']) || !bools(d, ['checks', 'change', 'admin', 'web'])) return permClosed(revision);
+        return { version: 2, revision: revision, set: set, see: outSee, 'do': { checks: d.checks, change: d.change, admin: d.admin, web: d.web } };
+      }
+      if (rec.version != null && rec.version !== 1) return permClosed(revision);
+      if (!only(d, ['checks', 'changes', 'scripts', 'web', 'admin']) || !bools(d, ['checks', 'scripts', 'web']) || RANK[d.changes] == null
+        || (d.admin != null && typeof d.admin !== 'boolean') || (d.scripts && d.changes !== 'fix')) return permClosed(revision);
+      return { version: 2, revision: revision, set: set, see: outSee, 'do': { checks: d.checks, change: d.changes !== 'off', admin: d.admin === true, web: d.web } };
+    }
+    function perms() { var a = A(); a.permissions = migratePerms(a.permissions); return a.permissions; }
     // The chosen AI, as the host's ChosenKinds: provider.kind; an older profile without it: claude-code → claude_code_mcp,
     // chatgpt → chatgpt_plan, api → the API kind with a stored key when exactly one has one, else either API kind; else none.
     var API_KINDS = ['anthropic_api', 'openai_api'];
@@ -285,20 +340,16 @@
       if (ctx.research && ctx.research()) ctx.research().onChoiceChanged();
       ctx.save();
     }
-    // §6.4 for the selected provider. Dev hook fixture.setAvailable {tools?, web?, scripts?} overrides it for demos and tests.
-    // scripts: as the host (tools && ScriptsAvailable); this build has the runner, so it follows tools unless overridden.
+    // §6.4 for the selected provider. Dev hook fixture.setAvailable {tools?, web?} overrides it for demos and tests.
     // admin (m9 §17.1): the host's --enable-admin-actions flag, here fixture.setAdminAvailable (off by default).
     function available() {
       var o = A().availableOverride || {}, rk = researchKind();
       // As the host: the chosen in-app kinds; tools unless every one of them is an explain-only account.
       var kinds = chosenKinds().filter(isApi);
       var tools = o.tools != null ? !!o.tools : !kinds.length || kinds.some(function (k) { return !(A().noTools && A().noTools[k]); });
-      return { tools: tools, web: rk ? webFor(rk, researchModel(rk)) : o.web || 'unknown', scripts: o.scripts != null ? !!o.scripts : tools,
-        admin: adminFlag() };
+      return { tools: tools, web: rk ? webFor(rk, researchModel(rk)) : o.web || 'unknown', admin: adminFlag() };
     }
     function adminFlag() { return !!(ctx.actions && ctx.actions.adminAvailable && ctx.actions.adminAvailable()); }
-    // ActionService.ScriptsAvailable: the build can run scripts (fixture.setAvailable {scripts:false} stands in for one that can't).
-    function scriptsBuilt() { return (A().availableOverride || {}).scripts !== false; }
     // As the host's ResearchModel: an in-app kind researches on its model; a CLI kind is "cli".
     function researchModel(kind) { return isMcp(kind) ? 'cli' : (PROVIDERS.filter(function (x) { return x.kind === kind; })[0] || {}).defaultModel || null; }
     // m9 §6.7 (host HeadlessResearcher.Unavailable): a CLI researches only when the shell reported it usable, a profile
@@ -336,52 +387,53 @@
     }
     function accountChanged(kind) { if (ctx.research && ctx.research()) ctx.research().onAccountChanged(kind); }
     function permResult() { return { permissions: clone(perms()), available: available() }; }
+    // Version 1's changes values: read only to migrate a stored record or a legacy grant.
     var RANK = { off: 0, ask: 1, fix: 2 };
-    // As the host's Permissions.Parse: see and do with every field; version (1), revision and set may be echoed back and
-    // are ignored; any other field → -32602 naming it; scripts needs changes "fix"; do.admin is required (m9 §17.1 review; only a stored record may lack it).
+    // As the host's Permissions.Parse (version 2): see {specs, history, names} and do {checks, change, admin, web}, every
+    // field a boolean and required; version (2), revision and set may be echoed back and are ignored; any other field
+    // (the version 1 changes and scripts included) → -32602 naming it.
     function validPerms(p) {
       var bad = function (f) { return E(-32602, 'invalid params', { field: f ? 'permissions.' + f : 'permissions' }); };
       var isObj = function (o) { return !!o && typeof o === 'object' && !Array.isArray(o); };
       var only = function (o, path, keys) { var x = Object.keys(o).filter(function (k) { return keys.indexOf(k) < 0; })[0]; if (x) throw bad((path ? path + '.' : '') + x); };
       if (!isObj(p)) throw bad('');
       only(p, '', ['version', 'revision', 'set', 'see', 'do']);
-      if (p.version !== undefined && p.version !== 1) throw bad('version');
+      if (p.version !== undefined && p.version !== 2) throw bad('version');
       var see = p.see, d = p['do'];
       if (!isObj(see)) throw bad('see');
       if (!isObj(d)) throw bad('do');
       only(see, 'see', ['specs', 'history', 'names']);
-      only(d, 'do', ['checks', 'changes', 'scripts', 'web', 'admin']);
-      if (typeof d.admin !== 'boolean') throw bad('do.admin'); // m9 §17.1 review: required on a save, as the host
-      if (RANK[d.changes] == null) throw bad('do.changes');
-      if (typeof d.scripts !== 'boolean') throw bad('do.scripts');
-      if (d.scripts && d.changes !== 'fix') throw bad('do.scripts');
+      only(d, 'do', ['checks', 'change', 'admin', 'web']);
       ['specs', 'history', 'names'].forEach(function (k) { if (typeof see[k] !== 'boolean') throw bad('see.' + k); });
-      ['checks', 'web'].forEach(function (k) { if (typeof d[k] !== 'boolean') throw bad('do.' + k); });
-      return { see: { specs: see.specs, history: see.history, names: see.names }, 'do': { checks: d.checks, changes: d.changes, scripts: d.scripts, web: d.web, admin: !!d.admin } };
+      ['checks', 'change', 'web', 'admin'].forEach(function (k) { if (typeof d[k] !== 'boolean') throw bad('do.' + k); });
+      return { see: { specs: see.specs, history: see.history, names: see.names }, 'do': { checks: d.checks, change: d.change, admin: d.admin, web: d.web } };
     }
     // Does `next` take anything away from `prev` (narrow) or only add (widen)?
     function compare(prev, next) {
       var narrow = false, widen = false;
       function cmp(a, b) { if (a > b) narrow = true; else if (a < b) widen = true; }
       ['specs', 'history', 'names'].forEach(function (k) { cmp(+prev.see[k], +next.see[k]); });
-      ['checks', 'scripts', 'web', 'admin'].forEach(function (k) { cmp(+!!prev['do'][k], +!!next['do'][k]); });
-      cmp(RANK[prev['do'].changes], RANK[next['do'].changes]);
+      ['checks', 'change', 'web', 'admin'].forEach(function (k) { cmp(+!!prev['do'][k], +!!next['do'][k]); });
       return { narrow: narrow, widen: widen };
     }
     // §1.3: the grant a task gets from the record; the effective grant never exceeds the provider (tools:false → explain only).
+    // m9 §20.7: storage.folders is offered, as on the host, only where the file seam exists: in the fixture after the dev hook
+    // fixture.setFoldersCheck {available:true} (off by default, like the host's fixture source).
+    function userDiagnostics() { return Object.keys(DIAGNOSTICS).concat(A().foldersCheck ? [FOLDERS.id] : []); }
+    // m9 §21.11 item 11: checks → read-only commands and every diagnostic; change → changes the user approves (scripts too).
     function grantFromRecord(rec, kind) {
       var toolsOff = !!(isApi(kind) && A().noTools && A().noTools[kind]) || A().availableOverride && A().availableOverride.tools === false;
-      var d = rec['do'], changes = toolsOff ? 'off' : d.changes;
-      return { diagnostics: d.checks && !toolsOff ? Object.keys(DIAGNOSTICS).concat(checksAvailable() ? Object.keys(ADMIN_CHECKS) : []) : [], share: { names: !!rec.see.names },
-        see: { specs: !!rec.see.specs, history: !!rec.see.history }, changes: changes, scripts: !toolsOff && changes === 'fix' && !!d.scripts,
-        web: !toolsOff && !!d.web, admin: !toolsOff && !!d.admin, permissionsRevision: rec.revision, limits: clone(LIMITS), idleExpirySeconds: 900, canRequestChanges: changes !== 'off' };
+      var d = rec['do'], checks = !toolsOff && !!d.checks, change = !toolsOff && !!d.change;
+      return { diagnostics: checks ? userDiagnostics().concat(checksAvailable() ? Object.keys(ADMIN_CHECKS) : []) : [], share: { names: !!rec.see.names },
+        see: { specs: !!rec.see.specs, history: !!rec.see.history }, checks: checks, change: change,
+        web: !toolsOff && !!d.web, admin: !toolsOff && !!d.admin, permissionsRevision: rec.revision, limits: clone(LIMITS), idleExpirySeconds: 900, canRequestChanges: change };
     }
     function setPermissions(p) {
       var cur = perms();
       if (typeof p.revision !== 'number') throw E(-32602, 'invalid params', { field: 'revision' });
       if (p.revision !== cur.revision) throw E(-32002, 'revision_conflict', { current: permResult() });
       var next = validPerms(p.permissions), diff = compare(cur, next);
-      var rec = { version: 1, revision: cur.revision + 1, set: true, see: next.see, 'do': next['do'] };
+      var rec = { version: 2, revision: cur.revision + 1, set: true, see: next.see, 'do': next['do'] };
       A().permissions = rec;
       ctx.emit('user', 'ai.permissions', { permissions: clone(rec) });
       Object.keys(A().tasks).forEach(function (id) {
@@ -396,12 +448,12 @@
           // Only widening: in-app and headless grants follow in place (a paired task is never widened). As the host's
           // WidenActiveTasks: the task keeps its limits and idle expiry; every other field is the union of its grant and the record.
           var old = t.grant, fresh = grantFromRecord(rec, t.recipient.kind);
-          var changes = RANK[fresh.changes] > RANK[old.changes] ? fresh.changes : old.changes;
+          var change = !!old.change || fresh.change;
           t.grant = { diagnostics: old.diagnostics.concat(fresh.diagnostics.filter(function (x) { return old.diagnostics.indexOf(x) < 0; })),
             share: { names: !!(old.share && old.share.names) || fresh.share.names },
             see: { specs: !!(old.see && old.see.specs) || fresh.see.specs, history: !!(old.see && old.see.history) || fresh.see.history },
-            changes: changes, scripts: !!old.scripts || fresh.scripts, web: !!old.web || fresh.web, admin: !!old.admin || fresh.admin, permissionsRevision: rec.revision,
-            limits: old.limits, idleExpirySeconds: old.idleExpirySeconds, canRequestChanges: changes !== 'off' };
+            checks: !!old.checks || fresh.checks, change: change, web: !!old.web || fresh.web, admin: !!old.admin || fresh.admin, permissionsRevision: rec.revision,
+            limits: old.limits, idleExpirySeconds: old.idleExpirySeconds, canRequestChanges: change };
           if (t.grant.share.names) t.everSharedNames = true;
           ctx.emit(stream(t.taskId), 'agent.task', { status: t.status, used: clone(t.used), grant: clone(t.grant) });
         }
@@ -420,7 +472,7 @@
       if (kind === 'local') throw E(-32602, 'invalid params', { field: 'recipientKind' });
       if (isApi(kind) && e.status !== 'connected') throw E(-32013, 'invalid_state', { reason: 'not_connected' });
       if (isApi(kind) && e.capabilities && e.capabilities.tools === false && (((p.grant || {}).diagnostics || []).length || (p.grant || {}).canRequestChanges ||
-        ((p.grant || {}).changes && p.grant.changes !== 'off') || (p.grant || {}).scripts || (p.grant || {}).web || (p.grant || {}).admin))
+        ((p.grant || {}).changes && p.grant.changes !== 'off') || (p.grant || {}).change || (p.grant || {}).checks || (p.grant || {}).web || (p.grant || {}).admin))
         throw E(-32013, 'invalid_state', { reason: 'tools_unavailable' });
       var pairing = null;
       var headless = isMcp(kind) && !p.pairingId && e.status === 'connected';
@@ -437,13 +489,18 @@
       var scope = p.scope || {};
       ctx.getReport(scope.reportId);
       // M9 §1.3: without a grant the task gets the permissions record's; a given grant (the pairing panel, tests) is
-      // validated as before plus the new fields. Legacy: without `changes`, canRequestChanges:true means "ask".
+      // validated as before plus the new fields. m9 §21.11 item 11: change wins; else the legacy changes (ask or fix → on);
+      // else canRequestChanges. The legacy scripts must be a boolean and is dropped; checks defaults to "diagnostics listed".
       var built = p.grant == null ? grantFromRecord(perms(), kind) : null;
       var g = built || p.grant, diags = g.diagnostics || [];
-      diags.forEach(function (d) { if (!DIAGNOSTICS[d] && !ADMIN_CHECKS[d]) throw E(-32602, 'invalid params', { field: 'grant.diagnostics' }); });
+      diags.forEach(function (d) { if (userDiagnostics().indexOf(d) < 0 && !ADMIN_CHECKS[d]) throw E(-32602, 'invalid params', { field: 'grant.diagnostics' }); });
       if (g.changes != null && RANK[g.changes] == null) throw E(-32602, 'invalid params', { field: 'grant.changes' });
-      var changes = g.changes != null ? g.changes : g.canRequestChanges ? 'ask' : 'off';
-      if (g.scripts && changes !== 'fix') throw E(-32602, 'invalid params', { field: 'grant.scripts' });
+      if (g.scripts != null && typeof g.scripts !== 'boolean') throw E(-32602, 'invalid params', { field: 'grant.scripts' });
+      if (g.change != null && typeof g.change !== 'boolean') throw E(-32602, 'invalid params', { field: 'grant.change' });
+      if (g.checks != null && typeof g.checks !== 'boolean') throw E(-32602, 'invalid params', { field: 'grant.checks' });
+      var change = g.change != null ? g.change : g.changes != null ? g.changes !== 'off' : !!g.canRequestChanges;
+      var checks = g.checks != null ? g.checks : diags.length > 0;
+      if (!checks && diags.length) throw E(-32602, 'invalid params', { field: 'grant.checks' });
       if (g.admin != null && typeof g.admin !== 'boolean') throw E(-32602, 'invalid params', { field: 'grant.admin' });
       var see = g.see || {};
       Object.keys(A().tasks).forEach(function (id) { var t = A().tasks[id]; if (t.recipient.kind === kind && t.status === 'active') stopTask(t, 'stopped'); });
@@ -453,12 +510,12 @@
       var t = { taskId: id, goal: String(p.goal || '').slice(0, 500), recipient: recipient,
         scope: { reportId: scope.reportId, findingIds: scope.findingIds || null },
         grant: { diagnostics: diags.slice(), share: { names: !!(g.share && g.share.names) },
-          see: { specs: see.specs !== false, history: see.history !== false }, changes: changes, scripts: !!g.scripts, web: !!g.web,
+          see: { specs: see.specs !== false, history: see.history !== false }, checks: checks, change: change, web: !!g.web,
           // m9 §17.1: absent = false (the pairing panel's grant included).
           admin: !!g.admin,
           // A given grant (the pairing panel, tests) has no permissions revision: 0, as the host.
-          permissionsRevision: built ? built.permissionsRevision : 0, canRequestChanges: changes !== 'off',
-          limits: Object.assign({}, LIMITS, g.limits || {}), idleExpirySeconds: g.idleExpirySeconds || 900 },
+          permissionsRevision: built ? built.permissionsRevision : 0, canRequestChanges: change,
+          limits: limitsOf(g.limits), idleExpirySeconds: g.idleExpirySeconds || 900 },
         // m9 §1.2 sticky exposure mark: set once names were shared, never cleared.
         everSharedNames: !!(g.share && g.share.names),
         // m9 §5.5: set once web-derived text reached this task, never cleared.
@@ -470,8 +527,11 @@
       if (pairing) { setStatus(kind, 'active'); nativeScript(t); }
       return taskView(t);
     }
+    // The given limits over the defaults; a legacy limits.scripts is dropped (m9 §21.11 item 8).
+    function limitsOf(given) { var l = Object.assign({}, LIMITS, given || {}); delete l.scripts; return l; }
     function stopTask(t, status) {
       endTaskChecks(t, 'task_ended'); // m9 §17.2: open administrator checks are cancelled (a running session's results discarded)
+      stopCommands(t); // m9 §21: a running free command stops
       t.status = status;
       ctx.stop(stream(t.taskId));
       (A().activity[t.taskId] || []).forEach(function (a) {
@@ -489,6 +549,7 @@
     function cancelRun(t) {
       var turn = A().turnOf[t.taskId];
       if (!turn) return false;
+      stopCommands(t); // m9 §21: the cancelled run's command stops too
       ctx.stop(stream(t.taskId));
       (A().activity[t.taskId] || []).forEach(function (a) {
         if (a.status === 'running') { a.status = 'error'; ctx.emit(stream(t.taskId), 'agent.tool', Object.assign(clone(a), { error: 'cancelled' })); }
@@ -525,32 +586,18 @@
         }
         uncharged = !!sameCheck(t, args);
       }
-      // M9 §5.8: propose_script's arguments are validated before any gate (Diagnostics.Validate): a missing or wrongly typed
-      // title, why, script or parts is invalid_arguments, makes no plan, and counts against the diagnostic budget.
-      var invalid = name === 'propose_script' && ctx.actions && ctx.actions.validateScript ? ctx.actions.validateScript(args) : null;
-      if (invalid) {
-        inv.arguments = {}; inv.status = 'denied'; inv.error = 'invalid_arguments';
-        t.used.diagnosticCalls += 1;
-        A().activity[t.taskId].push(inv);
-        ctx.emit(stream(t.taskId), 'agent.tool', clone(inv));
-        ctx.emit(stream(t.taskId), 'agent.task', { status: t.status, used: clone(t.used) });
-        keepResult(t, name, { error: { code: 'invalid_arguments', message: invalid } });
-        ctx.save();
-        return Promise.resolve(null);
-      }
-      // M9 §1.1 gates: PC specs and past reports follow the grant's `see`; request_action needs changes.
+      // M9 §1.1 gates: PC specs and past reports follow the grant's `see`; m9 §21.11 item 11: request_action and propose_fix
+      // need change; run_diagnostic needs checks.
       var see = t.grant.see || {};
       var gated = (name === 'get_pc_specs' && see.specs === false) || (name === 'get_report_history' && see.history === false) ||
-        (name === 'request_action' && t.grant.changes === 'off') || (name === 'propose_fix' && t.grant.changes !== 'fix') ||
+        (name === 'request_action' && !t.grant.change) || (name === 'propose_fix' && !t.grant.change) || (diag && !t.grant.checks) ||
         // M9 §7: web_lookup needs grant.web, stays within limits.webLookups (4) and names an eligible finding in scope.
-        (name === 'web_lookup' && (!t.grant.web || (t.webLookups || 0) >= (lim.webLookups || 4) || !lookupFinding(t, args.findingRef))) ||
-        (name === 'propose_script' && !scriptAllowed(t));
+        (name === 'web_lookup' && (!t.grant.web || (t.webLookups || 0) >= (lim.webLookups || 4) || !lookupFinding(t, args.findingRef)));
       // The Activity row names what was looked up ("Steam · open port"): UI-only, never part of a tool result, and only on a
       // call that passed the gates (as the host: a refused call has no label).
       if (name === 'web_lookup' && !gated) { var lf = lookupFinding(t, args.findingRef); inv.label = lf && ctx.research() ? ctx.research().subjectLabel(lf) : null; }
       if (gated || (diag && t.grant.diagnostics.indexOf(args.diagnosticId) < 0)) { inv.status = 'denied'; inv.error = 'not_allowed'; }
       else if ((diag && !uncharged && t.used.diagnosticCalls >= lim.diagnosticCalls) || t.used.bytesShared >= lim.totalBytes) { inv.status = 'error'; inv.error = 'exhausted'; }
-      if (name === 'propose_script' && inv.status === 'denied') keepResult(t, name, { error: { code: 'not_allowed', message: scriptRefusal(t) } });
       A().activity[t.taskId].push(inv);
       ctx.emit(stream(t.taskId), 'agent.tool', clone(inv));
       if (inv.status === 'error') { stopTask(t, 'exhausted'); return Promise.resolve(null); }
@@ -583,19 +630,6 @@
         : res.result ? clone(res.result) : res.findings ? { untrusted: PC_UNTRUSTED, findings: clone(res.findings) } : null;
       if (!out) return;
       var a = A(); a.lastResults = a.lastResults || {}; a.lastResults[name] = Object.assign({ taskId: t.taskId }, out);
-    }
-    // M9 §5.1/§5.5: propose_script needs scripts and multi-step fixes, an in-app or headless task (never a paired window),
-    // no web-derived text in the task, and stays within limits.scripts proposals (refused ones count).
-    function scriptAllowed(t) { return !scriptRefusal(t); }
-    // The host's refusal messages (GrantRefusal, then AgentService.Tools phase 1), in its order.
-    function scriptRefusal(t) {
-      var g = t.grant;
-      if (!g.scripts || g.changes !== 'fix') return 'This task may not propose scripts.';
-      if (!scriptsBuilt()) return 'Scripts are not available in this version.';
-      if (t.pairing) return 'Scripts can\'t be proposed from a paired window.';
-      if (t.webTainted) return 'Start a new conversation to propose a script.';
-      if ((t.scriptProposals || 0) >= ((g.limits || {}).scripts || 3)) return 'This task has used all of its script proposals.';
-      return null;
     }
     // M9 §7: the finding a web_lookup names (by its id): in the task's scope and research-eligible, else null.
     function lookupFinding(t, ref) {
@@ -644,7 +678,8 @@
         var x = { id: f.id, ruleId: f.ruleId, category: f.category, title: f.title, titleSource: 'rule', severity: f.severity, confidence: f.confidence,
           evidence: f.evidenceIds.map(function (id) { return ev[id]; }).filter(function (e) { return e && e.sensitivity !== 'local'; })
             .map(function (e) { return { id: e.id, subject: e.subject || e.source, source: e.source, observedAt: e.observedAt, quality: e.quality, value: {}, display: e.display }; }),
-          withheld: f.evidenceIds.filter(function (id) { return ev[id] && ev[id].sensitivity === 'local'; }).length, disposition: f.disposition || null };
+          withheld: f.evidenceIds.filter(function (id) { return ev[id] && ev[id].sensitivity === 'local'; }).length,
+          disposition: (ctx.dispositionFor ? ctx.dispositionFor(f) : f.disposition) || null }; // current, as the host's WithDispositions
         var it = ctx.research && ctx.research() ? ctx.research().itemFor(t.scope.reportId, f.id) : null;
         if (it) { x.research = { verdict: it.verdict }; if (names && it.summary) { x.research.summary = it.summary; webText = true; } }
         return x;
@@ -654,6 +689,7 @@
       });
     }
     function diagnostic(t, id) {
+      if (id === FOLDERS.id) return foldersDiagnostic(t);
       var collector = DIAGNOSTICS[id], sample = id === 'process.sample';
       var subject = sample ? 'perf.sample.cpu' : id;
       // A sample takes its window (here 10 s); reads take about a second.
@@ -672,28 +708,48 @@
         });
       });
     }
+    // m9 §20.7: as the host's projection with names not shared: a summary, then items by alias, biggest first; never a path.
+    function foldersDiagnostic(t) {
+      return wait(stream(t.taskId), 1100).then(function () {
+        return ctx.H(t.taskId, FOLDERS.collector, 'folders.item.01').then(function (h) {
+          var at = new Date().toISOString();
+          var list = [
+            { id: 'ev-' + h, subject: 'folders.item.01', source: 'Your own folders', observedAt: at, quality: 'measured',
+              display: 'Folder A in Downloads: 9.7 GiB in 3 files, last changed 2023-04-12.',
+              value: { place: 'downloads', depth: 1, kind: 'folder', typeClass: 'image', sizeMiB: 9916, files: 3, lastChanged: '2023-04-12', cloud: false, link: false, atLeast: false, name: 'Folder A' } },
+            { id: 'ev-' + h.slice(0, 15) + 'b', subject: 'folders.item.02', source: 'Your own folders', observedAt: at, quality: 'measured',
+              display: 'File A in Downloads: 1.2 GiB, last changed 2026-11-20.',
+              value: { place: 'downloads', depth: 1, kind: 'file', typeClass: 'installer', sizeMiB: 1200, lastChanged: '2026-11-20', cloud: false, link: false, atLeast: false, name: 'File A' } }
+          ];
+          list.forEach(function (ev) { A().taskEvidence[t.taskId].push(ev); });
+          return { bytes: size(list), evidenceIds: list.map(function (e) { return e.id; }), evidence: list[0] };
+        });
+      });
+    }
     function pickDiagnostic(t, text, finding) {
       if (/cpu|slow|loud|fan|hot|battery|busy|lag|fps/i.test(text || '')) return 'process.sample';
       return (finding && CATEGORY_DIAG[finding.category]) || t.grant.diagnostics[0] || 'process.sample';
     }
     // The in-app assistant's scripted two-step investigation: read the scoped findings, take one measurement, answer.
     // m9 §17.3: agent.ask's parameters, in the host's order (before the task is read): intent fix needs a card; text is
-    // optional with it and required otherwise; revise only with intent fix; context never with it.
+    // optional with it and required otherwise; revise only with intent fix; context never with it. m9 §20.5: intent
+    // first_look (the host writes the first look; text optional, the user's words) never with a card, revise or context.
     function askParams(p) {
       var bad = function (f) { return E(-32602, 'invalid params', { field: f }); };
       if (p.cardId != null && (typeof p.cardId !== 'string' || p.cardId.length > 64)) throw bad('cardId');
-      if (p.intent != null && p.intent !== 'fix') throw bad('intent');
-      var fix = p.intent === 'fix';
+      if (p.intent != null && p.intent !== 'fix' && p.intent !== 'first_look' && p.intent !== 'recheck') throw bad('intent');
+      var fix = p.intent === 'fix', look = p.intent === 'first_look', recheck = p.intent === 'recheck';
       if (p.text != null && (typeof p.text !== 'string' || p.text.length > 2000)) throw bad('text');
-      if (!fix && !String(p.text || '').trim()) throw bad('text');
-      if (fix && !p.cardId) throw bad('cardId');
+      if (p.intent == null && !String(p.text || '').trim()) throw bad('text');
+      if ((fix || recheck) && !p.cardId) throw bad('cardId');   // m9 §21 P6: Check again on a card's guide
+      if (look && p.cardId != null) throw bad('cardId');
       if (p.revise != null && (typeof p.revise !== 'string' || p.revise.length > 64)) throw bad('revise');
       if (p.revise != null && !fix) throw bad('revise');
-      if (fix && p.context != null) throw bad('context');
-      return fix;
+      if (p.intent != null && p.context != null) throw bad('context');
+      return { fix: fix, look: look, recheck: recheck };
     }
     function ask(p) {
-      var fix = askParams(p);
+      var intent = askParams(p), fix = intent.fix;
       var t = getTask(p.taskId);
       // As the host: an inactive task is refused with its bare status (expired | stopped | exhausted | failed).
       if (t.status !== 'active') throw E(-32013, 'invalid_state', { reason: t.status });
@@ -717,6 +773,11 @@
       // As the host (m5 §9): the question joins the task's history with the ask, before its run starts.
       var question = { turnId: turnId, text: String(p.text || '').trim(), cardId: p.cardId || null };
       if (fx) { question.intent = 'fix'; question.attemptId = fx.attemptId; if (p.revise) question.revise = p.revise; }
+      if (intent.look) question.intent = 'first_look'; // text: the user's words (empty = a plain first look)
+      if (intent.recheck) {
+        if (!fuOf(t) || !fuOf(t).cards[p.cardId]) throw E(-32602, 'invalid params', { field: 'cardId' });
+        question.intent = 'recheck';
+      }
       ctx.emit(s, 'agent.question', question);
       if (entry(t.recipient.kind).status !== 'connected') {
         ctx.emit(s, 'agent.turn', { turnId: turnId, n: n, status: 'started' });
@@ -724,6 +785,7 @@
         return { taskId: t.taskId, turnId: turnId };
       }
       if (fx) { fixTurn(t, turnId, n, origin, fx); return { taskId: t.taskId, turnId: turnId }; }
+      if (intent.recheck) { recheckTurn(t, turnId, n, origin, p.cardId); return { taskId: t.taskId, turnId: turnId }; }
       var fu = ctx.state().followups[t.scope.reportId], card = p.cardId && fu ? fu.cards[p.cardId] : null;
       var rep = ctx.getReport(t.scope.reportId);
       var finding = card ? rep.findings.filter(function (f) { return f.id === card.findingId; })[0] : null;
@@ -735,7 +797,7 @@
         var cats = (ctx.fixture().focus || []).filter(function (f) { return new RegExp(f[0], 'i').test(p.text || ''); }).map(function (f) { return f[1]; });
         finding = scopedFindings(t, null).filter(function (f) { return cats.indexOf(f.category) >= 0; })[0] || null;
       }
-      if (SCAN_ASK.test(p.text || '')) { firstLook(t, turnId, n, origin); return { taskId: t.taskId, turnId: turnId }; }   // starts its own turn
+      if (intent.look || SCAN_ASK.test(p.text || '')) { firstLook(t, turnId, n, origin); return { taskId: t.taskId, turnId: turnId }; }   // starts its own turn
       // M6a §8: benchmark context, the voltage warning and the Run benchmark suggestion get short scripted answers.
       var scripted = benchScript(p);
       if (scripted) {
@@ -783,8 +845,7 @@
         if (f) lines.push(f.title + (f.evidence[0] ? ': ' + f.evidence[0].display + ' [' + f.evidence[0].id + ']' : '.'));
         if (res) lines.push('A fresh check: ' + res.evidence.display + ' [' + res.evidence.id + ']');
         else lines.push('I could not take a new measurement with the current permissions.');
-        if (requested && requested.status === 'awaiting_user' && requested.script) lines.push('I wrote a script for this. Read it to the end in the app and approve it only if you want it to run.');
-        else if (requested && requested.status === 'awaiting_user') lines.push(requested.fix ? 'I proposed a ' + requested.fix + '-step fix for startup; approve it in the app if you want it.'
+        if (requested && requested.status === 'awaiting_user') lines.push(requested.fix ? 'I proposed a ' + requested.fix + '-step fix for startup; approve it in the app if you want it.'
           : 'I asked to switch to ' + requested.target.label + '; approve it in the app if you want it.');
         lines.push('Nothing on this PC was changed.');
         answer(t, turnId, n, lines.join(' '), cited);
@@ -793,95 +854,41 @@
     }
     /* ---------- m9 §17.2 / §17.6 administrator checks (src/Engine/Agent/AgentService.AdminChecks.cs). run_diagnostic with an
        admin-tier id does not run: the waiting calls of one turn form one request (a paired window's join the task's open request
-       until it is approved), 2 per task, waiting 10 minutes. checks.approve (stale revision -32002, frozen from there) runs it
-       through the simulated helper, checks.decline declines it; agent.checks on stream user carries every change, with retryAt
-       during the 60 s cooldown after a decline or cancel by the user. A narrowing, a task end or a change of the chosen AI
+       until it is approved), waiting 10 minutes. checks.approve (stale revision -32002, frozen from there) runs it through the
+       simulated helper, checks.decline declines it; agent.checks on stream user carries every change. m9 §21.11 item 8: no
+       cooldown, no "declined before" and no limit on requests per task. A narrowing, a task end or a change of the chosen AI
        cancels it (permissions | task_ended | ai). The turn that asked gets one continuation when it ends.
        Dev hooks: fixture.setChecksResult {mode, hold?} (how the next sessions end: complete | empty | partial | declined |
        failed | timeout | malformed | interrupted | mixed | unread; hold keeps them running until fixture.finishChecks
        {requestId, mode?}; mixed: the first check read, the others not (failed access_denied, failed unsupported, …) while the
        request completes; unread: none read, the request still complete, as the host keeps each check's own state),
-       fixture.expireChecks {requestId}, fixture.endCooldown {}, fixture.checksTick {} (the status sweep now). ---------- */
+       fixture.expireChecks {requestId}, fixture.checksTick {} (the status sweep now: expiry). ---------- */
     var ADMIN_CHECKS = {
       'security.defender_history': { label: 'Defender detection history', window: [1, 90, 30], version: '1', category: 'security',
         description: 'Administrator check: threats Microsoft Defender found and what it did, over a window of days (1-90, default 30). Runs after the user approves it.' },
+      // m9 §21.11 item 6: entries of the manifest's admin list: fixed read-only commands, their result the filtered output.
       'storage.health': { label: 'Disk health', window: null, version: '1', category: 'storage',
-        description: 'Administrator check: each drive\'s own health counters (temperature, wear, read and write errors, hours on). Runs after the user approves it.' },
+        command: 'Get-PhysicalDisk | Get-StorageReliabilityCounter | Select-Object DeviceId,Temperature,Wear,ReadErrorsTotal,WriteErrorsTotal,PowerOnHours',
+        reads: 'Your drives\u2019 own health reports and warnings.',
+        output: 'DeviceId Temperature Wear ReadErrorsTotal WriteErrorsTotal PowerOnHours\n-------- ----------- ---- --------------- ---------------- ------------\n0                 41    3               0                0         1840',
+        description: 'Administrator check: each drive\'s own health counters (temperature, wear, read and write errors, hours on), as the output of a fixed read-only command. Runs after the user approves it.' },
       'security.encryption': { label: 'Drive encryption status', window: null, version: '1', category: 'security',
-        description: 'Administrator check: whether BitLocker protects each drive, and with which kinds of protector. Runs after the user approves it.' }
+        command: 'Get-BitLockerVolume', reads: 'Whether BitLocker protects each drive.',
+        output: 'MountPoint VolumeStatus   ProtectionStatus EncryptionPercentage EncryptionMethod\n---------- ------------   ---------------- -------------------- ----------------\nC:         FullyEncrypted On                                100 XtsAes128',
+        description: 'Administrator check: whether BitLocker protects each drive (status, protection, percent encrypted, method), as the output of a fixed read-only command. Runs after the user approves it.' }
     };
-    var CHECK_WAIT_MS = 10 * 60 * 1000, COOLDOWN_MS = 60 * 1000, MAX_REQUESTS = 2, MAX_CHECKS = 4;
+    // The AI's own command in a request (run_command {admin:[{command, why}]}); its canned output as the filter leaves it.
+    var COMMAND_ITEM = 'command', ADMIN_OUTPUT = 'TimeCreated            Id LevelDisplayName Message\n-----------            -- ---------------- -------\n30/11/2026 09:12:04  4625 Information      An account failed to log on: <user> on <pc>';
+    var CHECK_WAIT_MS = 10 * 60 * 1000, MAX_CHECKS = 4;
     var CHECK_MODES = ['complete', 'empty', 'partial', 'declined', 'failed', 'timeout', 'malformed', 'interrupted', 'mixed', 'unread'];
     // A check the helper could not read in a completed session (mixed, unread): as the host maps it (op failed, its code).
     var UNREAD_CODES = ['access_denied', 'unsupported'];
     var ADMIN_NOT_ALLOWED = 'Administrator rights are switched off under Permissions.';
     var CHECKS_UNAVAILABLE = 'Administrator checks aren\'t available in this version.';
-    var DECLINED_BEFORE = 'The user declined this check earlier in this conversation. Go on without it.';
-    var REQUESTS_USED = 'This conversation has used its two requests for administrator checks.';
     var OTHER_WINDOW = 'That check is already waiting with another time span.';
-    function CK() { var a = A(); if (!a.checks) a.checks = { requests: {}, ops: {}, continuations: {}, cooldownUntil: 0, next: { mode: 'complete', hold: false } }; return a.checks; }
+    function CK() { var a = A(); if (!a.checks) a.checks = { requests: {}, ops: {}, continuations: {}, next: { mode: 'complete', hold: false } }; delete a.checks.cooldownUntil; return a.checks; }
     function checksAvailable() { return adminFlag(); }
     function hostLabel(id, w) { var d = ADMIN_CHECKS[id]; return d.window && w ? d.label + ' · last ' + (w === 1 ? 'day' : w + ' days') : d.label; }
-    /* The cooldown as the host runs it: the time left counts on the monotonic clock (performance.now), so moving the wall
-       clock neither shortens nor extends it; cooldownUntil (saved with the state) is its wall-clock end, clamped to 60 s
-       and normalised after a reload. retryAt is the wall clock plus the time left, kept stable and recomputed only when
-       the wall clock moved. The sweep (every 2 s while a cooldown runs, or fixture.checksTick) clears a passed cooldown
-       and sends the waiting requests again (retryAt null), and after a wall-clock move stores the corrected end and sends
-       them again with the corrected retryAt. */
-    var cd = null; // {until, monoEnd, shown, moved}: the cooldown in this page, or null
-    var cdSweep = null;
-    function mono() { return typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now(); }
-    function setCooldown(left) {
-      var until = Date.now() + left;
-      CK().cooldownUntil = until;
-      cd = { until: until, monoEnd: mono() + left, shown: until, moved: false };
-      ctx.save();
-      sweepSoon();
-    }
-    // The time left (ms), 0 when none; a saved end this page has not seen (a reload) is resumed, clamped to 60 s.
-    function cooldownLeft() {
-      var u = CK().cooldownUntil;
-      if (!u) { cd = null; return 0; }
-      if (!cd || cd.until !== u) {
-        var rest = Math.min(u - Date.now(), COOLDOWN_MS);
-        if (rest <= 0) { CK().cooldownUntil = 0; cd = null; ctx.save(); return 0; }
-        setCooldown(rest);
-      }
-      return Math.max(0, cd.monoEnd - mono());
-    }
-    function retryAt() {
-      var left = cooldownLeft();
-      if (!left) return null;
-      var expected = Date.now() + left;
-      if (Math.abs(cd.shown - expected) > 1000) { cd.shown = expected; cd.moved = true; }
-      return new Date(cd.shown).toISOString();
-    }
-    function emitWaiting() { Object.keys(CK().requests).forEach(function (k) { var q = CK().requests[k]; if (q.state === 'awaiting_user') emitChecks(q); }); }
-    // The sweep's look at the cooldown: true when it sent the waiting requests again.
-    function sweepCooldown() {
-      if (!CK().cooldownUntil) return false;
-      if (!cooldownLeft()) {
-        if (!CK().cooldownUntil) return false; // a passed end from before a reload: cleared, nothing shown counted down
-        CK().cooldownUntil = 0; cd = null; ctx.save();
-        emitWaiting();
-        return true;
-      }
-      retryAt();
-      if (!cd.moved) return false;
-      cd.moved = false;
-      CK().cooldownUntil = cd.shown; cd.until = cd.shown; ctx.save();
-      emitWaiting();
-      return true;
-    }
-    function sweepSoon() {
-      if (cdSweep) return;
-      cdSweep = setTimeout(function () {
-        cdSweep = null;
-        sweepCooldown();
-        if (CK().cooldownUntil) sweepSoon();
-      }, 2000);
-      if (cdSweep && cdSweep.unref) cdSweep.unref(); // never keeps a test process alive
-    }
     function reqOps(q) { var ops = CK().ops; return Object.keys(ops).map(function (k) { return ops[k]; }).filter(function (o) { return o.requestId === q.requestId; }).sort(function (x, y) { return x.n - y.n; }); }
     function allReqs(states) {
       var r = CK().requests;
@@ -892,20 +899,24 @@
       return Object.keys(r).map(function (k) { return r[k]; }).filter(function (q) { return q.taskId === taskId && (!states || states.indexOf(q.state) >= 0); })
         .sort(function (x, y) { return x.seq - y.seq; });
     }
+    function adminFailCase(code) {
+      var fn = (root && root.OptTool && root.OptTool.adminFailCase) || (typeof require === 'function' ? require('./adapter-fixture-actions.js').adminFailCase : null);
+      return fn ? fn(code) : null;
+    }
     function checksView(q) {
       return { requestId: q.requestId, revision: q.revision, taskId: q.taskId, cardId: q.cardId, state: q.state, code: q.code,
-        retryAt: q.state === 'awaiting_user' ? retryAt() : null, expiresAt: q.expiresAt,
-        checks: reqOps(q).map(function (o) { return { operationId: o.operationId, id: o.checkId, label: hostLabel(o.checkId, o.window), state: o.status }; }) };
+        expiresAt: q.expiresAt,
+        // m9 §20.12: as the host, the case of a failed or declined request's code (the one table, adapter-fixture-actions.js).
+        adminCase: (q.state === 'failed' || q.state === 'declined') ? adminFailCase(q.code) : null,
+        checks: reqOps(q).map(function (o) {
+          var v = { operationId: o.operationId, id: o.checkId, label: o.checkId === COMMAND_ITEM ? o.command : hostLabel(o.checkId, o.window), state: o.status };
+          if (o.command) { v.command = o.command; v.why = o.why; }
+          return v;
+        }) };
     }
     function emitChecks(q) {
       ctx.emit('user', 'agent.checks', checksView(q));
       var f = fixes(); if (q.attemptId && f && f.announce) f.announce(q.attemptId);
-    }
-    function checksRunning(t) { return taskReqs(t.taskId, ['running']).length > 0; }
-    // A decline or cancel by the user (in the app, at UAC, Stop): cooldownUntil is saved with the state, so it survives a reload.
-    function startCooldown() {
-      setCooldown(COOLDOWN_MS);
-      emitWaiting();
     }
     function expireChecks() {
       Object.keys(CK().requests).forEach(function (k) {
@@ -916,7 +927,10 @@
     // The request ends: its open checks take opState(op) → [status, code]; the turn that asked gets its one continuation
     // (dropped when stale or the task ended).
     function endRequest(q, state, code, opState, stale) {
-      reqOps(q).forEach(function (o) { if (o.status === 'awaiting_user' || o.status === 'running') { var s = opState(o); o.status = s[0]; o.code = s[1]; } });
+      reqOps(q).forEach(function (o) {
+        if (o.status === 'awaiting_user' || o.status === 'running') { var s = opState(o); o.status = s[0]; o.code = s[1]; }
+        if (o.command && o.status !== 'complete') adminTrail(q, o, o.status === 'cancelled' ? 'stopped' : 'failed', '', null);
+      });
       q.state = state; q.code = code || null;
       ctx.stop('checks:' + q.requestId);
       if (q.turnId && !CK().continuations[q.requestId]) {
@@ -933,7 +947,7 @@
       var t = A().tasks[q.taskId];
       if (!t || t.status !== 'active') return 'task_ended';
       if (!checksAvailable()) return 'admin_unavailable';
-      if (!t.grant.admin || reqOps(q).some(function (o) { return t.grant.diagnostics.indexOf(o.checkId) < 0; })) return 'permissions';
+      if (!t.grant.admin || reqOps(q).some(function (o) { return o.checkId === COMMAND_ITEM ? !t.grant.checks : t.grant.diagnostics.indexOf(o.checkId) < 0; })) return 'permissions';
       if (!t.pairing && chosenKinds().indexOf(t.recipient.kind) < 0) return 'ai';
       if (t.used.bytesShared >= t.grant.limits.totalBytes) return 'exhausted';
       return null;
@@ -943,7 +957,7 @@
       taskReqs(t.taskId, ['awaiting_user', 'running']).forEach(function (q) { endRequest(q, 'cancelled', code, function () { return ['cancelled', code]; }, true); });
     }
     // run_diagnostic with an admin-tier id, before it is charged: invalid window (charged, as invalid arguments), flag off
-    // (wins), administrator rights off, declined before, two requests used. → {code, message, charge} | null.
+    // (wins), administrator rights off. → {code, message, charge} | null.
     function checkRefusal(t, args, turnId) {
       var d = ADMIN_CHECKS[args.diagnosticId], w = args.window;
       if (w != null && (!d.window || !Number.isInteger(w) || w < d.window[0] || w > d.window[1]))
@@ -951,12 +965,9 @@
       if (!checksAvailable()) return { code: 'admin_unavailable', message: CHECKS_UNAVAILABLE };
       if (!t.grant.admin) return { code: 'admin_not_allowed', message: ADMIN_NOT_ALLOWED };
       expireChecks();
-      if (Object.keys(CK().ops).some(function (k) { var o = CK().ops[k]; return o.taskId === t.taskId && o.checkId === args.diagnosticId && o.status === 'declined'; }))
-        return { code: 'declined_before', message: DECLINED_BEFORE };
       var match = matchCheck(t, args);
       if (match && match.op) return null;
       if (match) return { code: 'not_allowed', message: OTHER_WINDOW };
-      if (!joinable(t, turnId) && taskReqs(t.taskId).length >= MAX_REQUESTS) return { code: 'not_allowed', message: REQUESTS_USED };
       return null;
     }
     function windowOf(args) { var d = ADMIN_CHECKS[args.diagnosticId]; return d.window ? (args.window != null ? args.window : d.window[2]) : null; }
@@ -998,8 +1009,10 @@
           createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + CHECK_WAIT_MS).toISOString() };
         CK().requests[q.requestId] = q;
       }
+      var d = ADMIN_CHECKS[args.diagnosticId];
       var op = { operationId: 'op-' + ctx.randomHex(16), requestId: q.requestId, taskId: t.taskId, checkId: args.diagnosticId, n: reqOps(q).length + 1,
         window: windowOf(args), status: 'awaiting_user', code: null, evidenceIds: [], coverage: null };
+      if (d.command) { op.command = d.command; op.why = d.reads; op.trailId = 'cmd-' + ctx.randomHex(16); op.output = d.output; }
       CK().ops[op.operationId] = op;
       emitChecks(q);
       ctx.save();
@@ -1017,11 +1030,11 @@
       var q = getRequest(p.requestId);
       if (q.state !== 'awaiting_user') throw E(-32013, 'invalid_state', { reason: q.state });
       if (p.revision !== q.revision) throw E(-32002, 'stale_revision', { reason: 'stale_revision', current: checksView(q) });
-      if (retryAt()) throw E(-32013, 'invalid_state', { reason: 'cooldown', retryAt: retryAt() });
       var code = checksRecheck(q);
       if (code) { endRequest(q, 'cancelled', code, function () { return ['cancelled', code]; }, code === 'task_ended' || code === 'ai'); return checksView(q); }
       q.state = 'running'; q.frozen = true;
       reqOps(q).forEach(function (o) { if (o.status === 'awaiting_user') o.status = 'running'; });
+      reqOps(q).forEach(function (o) { if (o.command) adminTrail(q, o, 'running', '', null); });
       emitChecks(q);
       var next = CK().next || { mode: 'complete', hold: false };
       q.session = { mode: next.mode, hold: !!next.hold };
@@ -1032,7 +1045,6 @@
     function checksDecline(p) {
       var q = getRequest(p.requestId);
       if (q.state !== 'awaiting_user') throw E(-32013, 'invalid_state', { reason: q.state });
-      startCooldown();
       endRequest(q, 'declined', 'user_declined', function () { return ['declined', 'user_declined']; });
       return checksView(q);
     }
@@ -1054,12 +1066,14 @@
       mode = mode || (q.session && q.session.mode) || 'complete';
       var code = checksRecheck(q);
       if (code) { endRequest(q, 'cancelled', code, function () { return ['cancelled', code]; }, code === 'task_ended' || code === 'ai'); return Promise.resolve(true); }
-      if (mode === 'declined') { startCooldown(); endRequest(q, 'declined', 'uac_cancelled', function () { return ['declined', 'uac_cancelled']; }); return Promise.resolve(true); }
+      if (mode === 'declined') { endRequest(q, 'declined', 'uac_cancelled', function () { return ['declined', 'uac_cancelled']; }); return Promise.resolve(true); }
       if (mode === 'failed') { endRequest(q, 'failed', 'broker_missing', function () { return ['failed', 'broker_missing']; }); return Promise.resolve(true); }
       if (mode === 'malformed') { endRequest(q, 'failed', 'malformed', function () { return ['failed', 'malformed']; }); return Promise.resolve(true); }
       var ops = reqOps(q);
       // timeout: the first check failed (timeout), the rest skipped; interrupted: the first finished, the rest lost.
       var finished = mode === 'timeout' || mode === 'unread' ? [] : mode === 'interrupted' || mode === 'mixed' ? ops.slice(0, 1) : ops;
+      var commandOps = finished.filter(function (o) { return o.command; });
+      finished = finished.filter(function (o) { return !o.command; });
       // The results are built in temporaries while the hashes are computed; nothing is stored until the rechecks below.
       return Promise.all(finished.map(function (o) {
         var items = mode === 'empty' ? [] : CHECK_ITEMS[o.checkId], complete = mode !== 'partial', total = complete ? items.length : items.length + 4;
@@ -1081,6 +1095,11 @@
         var again = checksRecheck(q);
         if (again) { endRequest(q, 'cancelled', again, function () { return ['cancelled', again]; }, again === 'task_ended' || again === 'ai'); return true; }
         var t = A().tasks[q.taskId];
+        commandOps.forEach(function (o) {
+          o.status = 'complete'; o.code = null;
+          o.result = { state: 'done', exitCode: 0, output: mode === 'empty' ? '' : o.output, omittedLines: 0, masked: 0, truncated: mode === 'partial' };
+          adminTrail(q, o, 'done', o.result.output, 0);
+        });
         built.forEach(function (b) {
           b.evs.forEach(function (ev) { A().taskEvidence[t.taskId].push(ev); });
           b.op.evidenceIds = b.evs.map(function (ev) { return ev.id; }); b.op.coverage = b.coverage; b.op.status = 'complete'; b.op.code = null;
@@ -1098,6 +1117,11 @@
       var o = CK().ops[operationId];
       if (!o || o.taskId !== t.taskId) return null;
       var out = { untrusted: PC_UNTRUSTED, operationId: o.operationId, status: o.status, diagnosticId: o.checkId };
+      if (o.command) { // m9 §21.11 item 6
+        out.kind = 'command';
+        if (o.status === 'complete') out.result = clone(o.result); else if (o.code) out.code = o.code;
+        return { bytes: size(out), evidenceIds: [], result: out };
+      }
       if (o.status === 'complete') {
         var ev = (A().taskEvidence[t.taskId] || []).filter(function (e) { return o.evidenceIds.indexOf(e.id) >= 0; });
         out.result = { diagnosticId: o.checkId, status: o.coverage.complete ? 'complete' : 'partial', observedAt: ev[0] ? ev[0].observedAt : new Date().toISOString(),
@@ -1115,7 +1139,7 @@
         lines.push('- ' + o.checkId + ', operation ' + o.operationId + ': ' + o.status.replace('_', ' ') + (o.status === 'complete' && o.evidenceIds.length ? '; evidence ' + o.evidenceIds.join(', ') : '') + (o.code ? ' (' + o.code + ')' : '') + '.');
       });
       lines.push('Read the results with get_operation and each operationId, and cite evidence as [ev-…]. A declined check can\'t be asked for again in this conversation: go on without it.');
-      if (cardId) lines.push('Then finish the fix request on card ' + cardId + ': end with exactly one plan, or note_card on it with an outcome (needs_user or nothing_to_fix).');
+      if (cardId) lines.push('Then finish the fix request on card ' + cardId + ': end with exactly one plan (a catalog change or a fix, else an approved script where allowed), or note_card on it with an outcome as the fix request said.');
       return lines.join('\n');
     }
     // Pending continuations start through the ask admission: dropped when the task ended, the chosen AI changed or the attempt
@@ -1153,7 +1177,7 @@
     var checksMethods = {
       'checks.approve': function (p) { return ctx.withIdem('checks.approve', p, checksApprove); },
       'checks.decline': function (p) { return checksDecline(p || {}); },
-      // checks.list {} (as the host): every request that has not ended (awaiting_user, also waiting out the cooldown; running), oldest first.
+      // checks.list {} (as the host): every request that has not ended (awaiting_user, running), oldest first.
       'checks.list': function () {
         expireChecks();
         return { requests: allReqs(['awaiting_user', 'running']).map(checksView) };
@@ -1172,15 +1196,10 @@
         if (q.state === 'awaiting_user') { q.expiresAt = new Date(Date.now() - 1000).toISOString(); expireChecks(); }
         return checksView(q);
       },
-      'fixture.endCooldown': function () {
-        CK().cooldownUntil = 0; cd = null;
-        emitWaiting();
-        ctx.save(); return { retryAt: null };
-      },
-      // The status sweep's tick now (as the host's CheckRequestsTick): expiry, then the cooldown's end or a wall-clock move.
+      // The status sweep's tick now (as the host's CheckRequestsTick): expiry.
       'fixture.checksTick': function () {
         expireChecks();
-        return { sent: sweepCooldown(), retryAt: retryAt() };
+        return {};
       }
     };
 
@@ -1262,30 +1281,227 @@
       f.setOpinion(id, outcome, aiName(t.recipient.kind));
       return null;
     }
+    /* ---------- m9 §21 phase 1: run_command and the command trail (src/Engine/Agent/AgentService.Commands.cs), without
+       PowerShell. The fixture's classifier is a small stand-in for the host's (the manifest, the real parse and the rules):
+       a few read cmdlets and native read forms run with canned output; change verbs, assignments and redirections are
+       changes; \\ paths and control or format characters are blocked; reads that need administrator rights are not run.
+       Dev hooks: fixture.setCommands {available?, hold?} (the worker; a held command runs until Stop or
+       fixture.finishCommand {taskId}). ---------- */
+    var MAX_COMMANDS_PER_ASK = 40, MAX_STATEMENTS = 5, MAX_COMMAND_CHARS = 4096, MAX_COMMAND_WHY = 200;
+    var CMD_NAMES = { '%LOCALAPPDATA%': 'C:\\Users\\jamie\\AppData\\Local', '%APPDATA%': 'C:\\Users\\jamie\\AppData\\Roaming',
+      '%USERPROFILE%': 'C:\\Users\\jamie', '<user>': 'jamie', '<pc>': 'DESKTOP-K7Q2' };
+    var CMD_MASK = /<(secret|email|sid|bssid|unscrubbable|mac\d+)>/i, CMD_NAME_PH = /<(user|pc|domain)\d*>/i;
+    var CMD_FORBIDDEN = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F\u00AD\u0600-\u0605\u061C\u06DD\u070F\u180E\u200B-\u200F\u2028-\u202E\u2060-\u2064\u2066-\u206F\uFEFF\uFFF9-\uFFFB]/;
+    var CMD_CHANGE = /^(Set|Remove|New|Stop|Start|Restart|Disable|Enable|Clear|Add|Install|Uninstall|Invoke|Rename|Move|Copy|Reset|Update|Register|Unregister|Suspend|Resume|Format|Out|Export|Import)-[A-Za-z]+/i;
+    var CMD_ADMIN = /^(Get-BitLockerVolume\b|Get-WindowsDriver\b|Get-WinEvent\b.*-LogName\s+Security\b|netstat(\.exe)?\s.*-b\b)/i;
+    // Canned output as the filter leaves it: names as placeholders, the PC's own adapter address shown, another device's masked.
+    var CMD_READS = [
+      [/^ipconfig(\.exe)?\s+\/all\s*$/i, 'Windows IP Configuration\n\n   Host Name . . . . . . . . . . . . : <pc>\n\nEthernet adapter Ethernet:\n\n' +
+        '   Physical Address. . . . . . . . . : A4-C3-F0-11-22-33\n   IPv4 Address. . . . . . . . . . . : 192.168.1.20(Preferred)\n' +
+        '   Default Gateway . . . . . . . . . : 192.168.1.1\n   DNS Servers . . . . . . . . . . . : 192.168.1.1'],
+      [/^arp(\.exe)?\s+-a\s*$/i, 'Interface: 192.168.1.20 --- 0xc\n  Internet Address      Physical Address      Type\n  192.168.1.1           <mac1>                dynamic'],
+      [/^Get-NetAdapter\b/i, 'Name      InterfaceDescription          ifIndex Status MacAddress        LinkSpeed\n----      --------------------          ------- ------ ----------        ---------\n' +
+        'Ethernet  Intel(R) Ethernet Connection  12      Up     A4-C3-F0-11-22-33 1 Gbps'],
+      [/^Get-Process\b/i, 'Handles  NPM(K)    PM(K)      WS(K)     CPU(s)     Id  SI ProcessName\n-------  ------    -----      -----     ------     --  -- -----------\n' +
+        '    512      28    61240      80312      12.50   4120   1 OneDrive'],
+      [/^Get-Service\b/i, 'Status   Name               DisplayName\n------   ----               -----------\nRunning  Dnscache           DNS Client\nRunning  Dhcp               DHCP Client'],
+      [/^Get-ChildItem\b/i, '    Directory: %USERPROFILE%\\Downloads\n\nMode                 LastWriteTime         Length Name\n----                 -------------         ------ ----\n-a----        30/11/2026     10:02       41231872 setup.exe']
+    ];
+    function cmdState() { var a = A(); a.commands = a.commands || {}; return a.commands; }
+    function commandItems(taskId) { var c = cmdState(); return (c[taskId] = c[taskId] || []); }
+    var liveCommands = {}; // taskId → {id, finish(state)}: in memory only (a reload ends a running command, as a host restart)
+    function commandsLive() { return liveCommands; }
+    function commandNotRun(classification, reason, detail) {
+      var r = { state: 'not_run' };
+      if (classification) r.classification = classification;
+      r.reason = reason;
+      if (detail) r.detail = detail;
+      r.message = reason === 'needs_admin' ? 'Not run: this read needs administrator rights. Ask for it with run_command {admin: [{command, why}]}: the user approves it in Optimus and Windows asks first.'
+        : reason === 'masked_value' ? 'Not run: the command holds a masked value (such as <secret> or <mac1>), which can\'t be turned back into the real one.'
+        : reason === 'unknown_placeholder' ? 'Not run: the command holds a placeholder this PC doesn\'t have.'
+        : reason === 'forbidden_character' ? 'Not run: the command holds a control or formatting character.'
+        : reason === 'too_many_statements' ? 'Not run: more than ' + MAX_STATEMENTS + ' statements.'
+        : reason === 'not_offered' ? 'Not run: this command isn\'t available on this PC. Try another way, such as a similar read-only command or another tool.'
+        : classification === 'blocked' ? 'Not run: Optimus refuses this command (' + reason + ').'
+        : 'Not run: this command is not on the read-only list (' + reason + '). Changes can\'t be run this way.';
+      return r;
+    }
+    // As the host's Expand: masks and unknown name placeholders refuse; known ones become the fixture PC's real values.
+    function expandCommand(text) {
+      if (CMD_MASK.test(text)) return { reason: 'masked_value' };
+      var out = text;
+      Object.keys(CMD_NAMES).forEach(function (k) { out = out.split(k).join(CMD_NAMES[k]); });
+      return CMD_NAME_PH.test(out) ? { reason: 'unknown_placeholder' } : { text: out };
+    }
+    function classifyCommand(text) {
+      var bad = CMD_FORBIDDEN.exec(text);
+      if (bad) return commandNotRun('blocked', 'forbidden_character', 'U+' + ('0000' + bad[0].charCodeAt(0).toString(16).toUpperCase()).slice(-4));
+      var statements = text.split(/;|\r?\n/).filter(function (s) { return s.trim(); });
+      if (statements.length > MAX_STATEMENTS) return commandNotRun('change', 'too_many_statements', String(statements.length));
+      var first = statements[0] ? statements[0].trim() : '';
+      if (/(^|[\s'"=(,])(\\\\|\/\/)/.test(text)) return commandNotRun('blocked', 'unc_path', null);
+      if (/^\$[\w:]+\s*=/.test(first)) return commandNotRun('change', 'assignment', null);
+      if (/(^|\s)\d?>{1,2}(?!&)/.test(text)) return commandNotRun('change', 'redirection', null);
+      var verb = CMD_CHANGE.exec(first);
+      if (verb) return commandNotRun('change', 'not_allowed', verb[0]);
+      if (CMD_ADMIN.test(first)) return commandNotRun('readOnly', 'needs_admin', null);
+      var read = CMD_READS.filter(function (x) { return x[0].test(first); })[0];
+      if (read) return { run: true, output: read[1] };
+      return commandNotRun(null, 'not_offered', first.split(/\s+/)[0]); // as the host: no verdict, never a change
+    }
+    // run_command as the host runs it: the permission, 40 per ask, expand, characters, statements, the verdict, the run.
+    function runCommand(t, turnId, args, inv) {
+      var commandId = 'cmd-' + ctx.randomHex(16);
+      function withId(r) { r.commandId = commandId; return r; }
+      function err(code, message) { return Promise.resolve(withId({ untrusted: PC_UNTRUSTED, error: { code: code, message: message } })); }
+      function ok(body) { var result = withId(Object.assign({ untrusted: PC_UNTRUSTED }, body)); return { bytes: size(result), evidenceIds: [], result: result }; }
+      if (args.admin != null) return adminReads(t, turnId, args, err, ok);
+      if (typeof args.command !== 'string' || !args.command.length || args.command.length > MAX_COMMAND_CHARS) return err('invalid_arguments', 'command is required.');
+      if (typeof args.why !== 'string' || !args.why.trim() || args.why.length > MAX_COMMAND_WHY) return err('invalid_arguments', 'why is required.');
+      if (!t.grant.checks) return err('not_allowed', 'This task may not run commands.'); // "Look around with read-only commands"
+      var ask = turnId || '', fc = t.freeCommands && t.freeCommands.turnId === ask ? t.freeCommands.count : 0;
+      if (fc >= MAX_COMMANDS_PER_ASK) {
+        // Runaway protection: the ask ends here (failWord('tooManyCommands')).
+        var turn = A().turnOf[t.taskId];
+        if (turnId && turn && turn.turnId === turnId) {
+          delete A().turnOf[t.taskId];
+          ctx.stop(stream(t.taskId));
+          ctx.emit(stream(t.taskId), 'agent.turn', { turnId: turnId, n: turn.n, status: 'failed', code: 'too_many_commands' });
+          turnEnded(turnId);
+        }
+        return err('too_many_commands', turnId
+          ? 'Command limit reached: this question has used its ' + MAX_COMMANDS_PER_ASK + ' commands, so no more can run for it.'
+          : 'Command limit reached: this task has used its ' + MAX_COMMANDS_PER_ASK + ' commands, so no more can run in it. Answer with what you have; the user can start a new task in Optimus.');
+      }
+      t.freeCommands = { turnId: ask, count: fc + 1 };
+      var expanded = expandCommand(args.command);
+      if (expanded.reason) return Promise.resolve(ok(commandNotRun(null, expanded.reason, null)));
+      if (CMD_FORBIDDEN.test(expanded.text)) return Promise.resolve(ok(classifyCommand(expanded.text)));
+      if (A().commandsAvailable === false) return err('unavailable', 'Commands can\'t run on this PC now.');
+      var verdict = classifyCommand(expanded.text);
+      if (!verdict.run) return Promise.resolve(ok(verdict));
+      var item = { id: commandId, turnId: turnId || null, command: expanded.text, why: args.why.trim(), state: 'running', output: '', admin: false, exitCode: null, at: new Date().toISOString() };
+      commandItems(t.taskId).push(item);
+      ctx.emit(stream(t.taskId), 'agent.command', clone(item));
+      return new Promise(function (resolve) {
+        function finish(state) {
+          if (commandsLive()[t.taskId] && commandsLive()[t.taskId].id === commandId) delete commandsLive()[t.taskId];
+          if (item.state !== 'running') return;
+          item.state = state; item.output = state === 'done' ? verdict.output : ''; item.exitCode = state === 'done' ? 0 : null;
+          ctx.emit(stream(t.taskId), 'agent.command', clone(item));
+          ctx.save();
+          resolve(ok({ state: state, exitCode: item.exitCode, output: item.output, omittedLines: 0, masked: (item.output.match(/<(secret|email|sid|bssid|unscrubbable|mac\d+)>/g) || []).length, truncated: false }));
+        }
+        commandsLive()[t.taskId] = { id: commandId, finish: finish };
+        if (!A().commandHold) ctx.later('cmd:' + t.taskId, function () { finish('done'); }, 300);
+      });
+    }
+    // m9 §21.11 item 6: a command item's trail item (admin: true), live from the helper's start, ended with its operation.
+    function adminTrail(q, o, state, output, exitCode) {
+      if (!o.trailId) return;
+      var list = commandItems(q.taskId), item = list.filter(function (x) { return x.id === o.trailId; })[0];
+      if (!item) {
+        if (state !== 'running') return; // never went live: nothing ran
+        item = { id: o.trailId, turnId: q.turnId || null, command: o.command, why: o.why, state: 'running', output: '', admin: true, exitCode: null, at: new Date().toISOString() };
+        list.push(item);
+      } else {
+        if (item.state !== 'running') return;
+        item.state = state; item.output = output; item.exitCode = exitCode;
+      }
+      ctx.emit(stream(q.taskId), 'agent.command', clone(item));
+    }
+    // run_command {admin:[{command, why}]} as the host: the permissions, each item one of the ask's free commands, expanded
+    // and classified; only reads that need administrator rights join the turn's request, the rest are refused per item.
+    function adminReads(t, turnId, args, err, ok) {
+      var list = args.admin;
+      if (args.command != null || args.why != null) return err('invalid_arguments', 'Send command and why, or admin, not both.');
+      if (!Array.isArray(list) || !list.length || list.length > MAX_CHECKS || list.some(function (i) {
+        return !i || typeof i.command !== 'string' || !i.command.length || i.command.length > MAX_COMMAND_CHARS || typeof i.why !== 'string' || !i.why.trim() || i.why.length > MAX_COMMAND_WHY; }))
+        return err('invalid_arguments', 'Each admin item is {command, why}.');
+      if (!t.grant.checks) return err('not_allowed', 'This task may not run commands.');
+      if (!checksAvailable()) return err('admin_unavailable', CHECKS_UNAVAILABLE);
+      if (!t.grant.admin) return err('admin_not_allowed', ADMIN_NOT_ALLOWED);
+      var ask = turnId || '', fc = t.freeCommands && t.freeCommands.turnId === ask ? t.freeCommands.count : 0;
+      if (fc >= MAX_COMMANDS_PER_ASK) return err('too_many_commands', 'Command limit reached.');
+      var allowed = Math.min(list.length, MAX_COMMANDS_PER_ASK - fc);
+      t.freeCommands = { turnId: ask, count: fc + allowed };
+      var items = [], kept = [];
+      list.forEach(function (i, k) {
+        var n = k + 1;
+        function refuse(body) { body.n = n; delete body.commandId; items.push(Object.assign({ n: n }, body)); }
+        if (k >= allowed) return refuse({ state: 'not_run', reason: 'too_many_commands', message: 'Command limit reached.' });
+        var expanded = expandCommand(i.command);
+        if (expanded.reason) return refuse(commandNotRun(null, expanded.reason, null));
+        var verdict = classifyCommand(expanded.text);
+        if (verdict.run) return refuse({ state: 'not_run', classification: 'readOnly', reason: 'not_admin', message: 'Not asked: this read needs no administrator rights. Run it with run_command {command, why}.' });
+        if (verdict.reason !== 'needs_admin') return refuse(verdict);
+        if (kept.some(function (x) { return x.command === expanded.text; })) return refuse({ state: 'not_run', reason: 'duplicate', message: 'Not asked: the same command is already in this request.' });
+        kept.push({ n: n, command: expanded.text, why: i.why.replace(/[\r\n\t]/g, ' ').trim() });
+      });
+      if (kept.length) {
+        expireChecks();
+        var q = taskReqs(t.taskId, ['awaiting_user']).filter(function (x) { return !x.frozen && (turnId == null || x.turnId === turnId) && reqOps(x).length + kept.length <= MAX_CHECKS; }).pop();
+        if (q) q.revision += 1;
+        else {
+          var f = fixes(), att = f && turnId ? f.ofTurn(turnId) : null;
+          if (att && att.taskId !== t.taskId) att = null;
+          CK().seq = (CK().seq || 0) + 1;
+          q = { requestId: 'chk-' + ctx.randomHex(16), seq: CK().seq, taskId: t.taskId, turnId: turnId || null, attemptId: att ? att.attemptId : null,
+            cardId: att ? att.cardId : null, revision: 1, state: 'awaiting_user', code: null, frozen: false,
+            createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + CHECK_WAIT_MS).toISOString() };
+          CK().requests[q.requestId] = q;
+        }
+        kept.forEach(function (x) {
+          var op = { operationId: 'op-' + ctx.randomHex(16), requestId: q.requestId, taskId: t.taskId, checkId: COMMAND_ITEM, n: reqOps(q).length + 1,
+            window: null, status: 'awaiting_user', code: null, evidenceIds: [], coverage: null, command: x.command, why: x.why,
+            trailId: 'cmd-' + ctx.randomHex(16), output: ADMIN_OUTPUT };
+          CK().ops[op.operationId] = op;
+          items.push({ n: x.n, state: 'awaiting_user', operationId: op.operationId, commandId: op.trailId });
+        });
+        emitChecks(q);
+      }
+      ctx.save();
+      items.sort(function (a, b) { return a.n - b.n; });
+      var body = { status: kept.length ? 'awaiting_user' : 'not_run', items: items };
+      if (kept.length) body.next = turnId == null ? 'The user approves administrator reads in Optimus, then Windows asks. Poll get_operation with each operationId.'
+        : 'The user approves administrator reads in Optimus, then Windows asks. End this answer: Optimus sends you the results when they end.';
+      return Promise.resolve(ok(body));
+    }
+    // The task's end (or a cancel): a running command stops (as the host's EndCommands).
+    function stopCommands(t) {
+      var live = commandsLive()[t.taskId];
+      ctx.stop('cmd:' + t.taskId);
+      if (live) live.finish('stopped');
+    }
+
     // A proposing or noting tool call as the model makes it (the fix turn's plan, fixture.agentTool): the result the tool()
     // wrapper records, or a tool error.
     function modelTool(t, turnId, origin, name, args, inv) {
+      if (name === 'run_command') return runCommand(t, turnId, args, inv);
       var opts = { cardFor: function () { return cardFor(t, turnId, args); } };
       var cardErr = ctx.actions && ctx.actions.fix ? ctx.actions.fix.cardRefError(args) : null;
       if (name === 'request_action') {
         if (cardErr) return Promise.resolve({ untrusted: PC_UNTRUSTED, error: { code: 'invalid_arguments', message: cardErr } });
-        return ctx.actions.requestFromAgent(t, args.actionId, args.parameters || null, args.findingRef || null, inv.invocationId, origin, args.why, opts).then(function (pl) {
+        return ctx.actions.requestFromAgent(t, args.actionId, args.parameters || null, args.findingRef || null, inv.invocationId, origin, args.why, opts, args.targetRef || null).then(function (pl) {
           return pl.error ? pl : { bytes: 180, evidenceIds: [], planId: pl.planId, result: ctx.actions.planSummary(pl) };
         });
       }
       if (name === 'propose_fix') return ctx.actions.proposeFromAgent(t, args, inv.invocationId, origin, opts).then(function (r) {
         return r.error ? r : { bytes: 240, evidenceIds: [], planId: r.planId, result: r };
       });
-      if (name === 'propose_script') return ctx.actions.proposeScript(t, args, inv.invocationId, origin, opts).then(function (r) {
-        return r.error ? r : { bytes: 320, evidenceIds: [], planId: r.planId, result: r };
-      });
       if (name === 'note_card') return noteCard(t, args.cardId, args.text, args.outcome, turnId);
+      // Read tools and add_card, for tests driving a model's call directly (fixture.agentTool).
+      if (name === 'get_cards') return getCards(t);
+      if (name === 'get_findings') return getFindings(t, null);
+      if (name === 'add_card') return addCard(t, args, turnId);
+      if (name === 'explain_card' || name === 'guide_card') return aiPart(t, name, args);   // m9 §21 P6
       return Promise.resolve({ untrusted: PC_UNTRUSTED, error: { code: 'invalid_arguments', message: 'Unknown tool ' + name + '.' } });
     }
-    var FIX_REPLIES = ['none', 'hold', 'plan', 'needs_user', 'nothing_to_fix'];
+    var FIX_REPLIES = ['none', 'hold', 'plan', 'plan_admin', 'needs_user', 'nothing_to_fix', 'recycle', 'uninstall'];
     // The fix ask's turn, simulated. fixture.setFixReply {mode}: none (the default: no plan, no outcome → no_fix) | hold (the
     // turn keeps running until agent.cancel or fixture.finishTurn) | plan (a fix, or with changes "ask" the power plan change,
-    // for the card) | needs_user | nothing_to_fix (note_card with that outcome).
+    // for the card) | plan_admin (the administrator sample fix, for fixture.failAdminSession) | needs_user | nothing_to_fix (note_card with that outcome) | recycle | uninstall (m9 §20.7:
+    // request_action files.recycle with the sample items, two of them left out, or program.uninstall of the sample program).
     function fixTurn(t, turnId, n, origin, fx) {
       var s = stream(t.taskId), mode = A().fixReply || 'none';
       t.used.turns = n; t.lastActivityAt = new Date().toISOString();
@@ -1301,9 +1517,25 @@
           text = mode === 'needs_user' ? 'This is something you need to do yourself; I noted why on the card.' : 'There is nothing to fix on this card; I noted why on it.';
           return tool(t, turnId, origin, 'note_card', nargs, function (inv) { return modelTool(t, turnId, origin, 'note_card', nargs, inv); });
         }
-        if (mode !== 'plan') return null;
-        var name = t.grant.changes === 'fix' ? 'propose_fix' : 'request_action';
-        var args = name === 'propose_fix' ? clone(ctx.actions.fixSample('startup')) : { actionId: 'power.select_scheme', parameters: { personality: 'balanced' } };
+        // m9 §20.7: a removal for the card: the design's sample items to the Recycle Bin (two left out), or a program's uninstaller.
+        if (mode === 'recycle' || mode === 'uninstall') {
+          var rargs = { actionId: mode === 'recycle' ? 'files.recycle' : 'program.uninstall', why: mode === 'recycle' ? 'These are old downloads and backups you haven’t opened in a long time.' : 'You haven’t used it in over a year and it takes 6 GB.' };
+          if (mode === 'recycle') {
+            var ids = ctx.actions.storageItems({ reportId: t.scope.reportId }).evidenceIds;
+            rargs.parameters = { items: ['Old phone backup 2023', 'setup-installer.exe', 'holiday-video-final-final.mp4', 'Old backups', 'Camera roll', 'Temp'].map(function (nm) { return { targetRef: { evidenceId: ids[nm] } }; }) };
+          } else {
+            // The program by its installed-apps evidence (targetRef), from the card's finding: Still installed can ask again.
+            var ufu = ctx.state().followups[t.scope.reportId], ucard = ufu && ufu.cards ? ufu.cards[fx.cardId] : null, ufid = ucard && ucard.findingId || null;
+            rargs.targetRef = { evidenceId: ctx.actions.appEvidence({ reportId: t.scope.reportId, findingId: ufid }) };
+            if (ufid) rargs.findingRef = ufid;
+          }
+          return tool(t, turnId, origin, 'request_action', rargs, function (inv) { return modelTool(t, turnId, origin, 'request_action', rargs, inv); }).then(function (r) {
+            if (r && r.planId) text = 'I proposed a change for this card. Approve it in the app if you want it.';
+          });
+        }
+        if (mode !== 'plan' && mode !== 'plan_admin') return null;
+        var name = t.grant.change || mode === 'plan_admin' ? 'propose_fix' : 'request_action';
+        var args = name === 'propose_fix' ? clone(ctx.actions.fixSample(mode === 'plan_admin' ? 'admin' : 'startup')) : { actionId: 'power.select_scheme', parameters: { personality: 'balanced' } };
         return tool(t, turnId, origin, name, args, function (inv) { return modelTool(t, turnId, origin, name, args, inv); }).then(function (r) {
           if (r && r.planId) text = 'I proposed a change for this card. Approve it in the app if you want it.';
         });
@@ -1428,8 +1660,14 @@
     // note_card / add_card change the deck the user sees (followup.get carries note and origin).
     // m9 §17.3: outcome (needs_user | nothing_to_fix) is the AI's attributed opinion on the card's fix attempt (noteOutcome).
     function noteCard(t, cid, text, outcome, turnId) {
-      if (outcome != null) {
-        if (outcome !== 'needs_user' && outcome !== 'nothing_to_fix') return Promise.resolve({ untrusted: PC_UNTRUSTED, error: { code: 'invalid_arguments', message: 'outcome must be one of: needs_user, nothing_to_fix.' } });
+      if (outcome != null && RECHECK_OUTCOMES.indexOf(outcome) >= 0) {
+        // m9 §21 P6: the AI's opinion after Check again on a guide; stored beside the guide, never the card's status or attempt.
+        var rk = fuOf(t);
+        if (!rk || !Object.prototype.hasOwnProperty.call(rk.cards, cid)) return Promise.resolve({ untrusted: PC_UNTRUSTED, error: { code: 'invalid_arguments', message: 'Unknown cardId for this report.' } });
+        rk.cards[cid].recheck = { outcome: outcome, by: aiName(t.recipient.kind), at: new Date().toISOString() };
+      } else if (outcome != null) {
+        // m9 §21 phase 4: needs_scripts is retired with propose_script (the fixture no longer accepts or emits it).
+        if (outcome !== 'needs_user' && outcome !== 'nothing_to_fix') return Promise.resolve({ untrusted: PC_UNTRUSTED, error: { code: 'invalid_arguments', message: 'outcome must be one of: needs_user, nothing_to_fix, looks_fixed, still_happening.' } });
         var known = fuOf(t);
         if (!known || !Object.prototype.hasOwnProperty.call(known.cards, cid)) return Promise.resolve({ untrusted: PC_UNTRUSTED, error: { code: 'invalid_arguments', message: 'Unknown cardId for this report.' } });
         var refused = noteOutcome(t, turnId || null, cid, outcome);
@@ -1455,6 +1693,18 @@
       var findingIds = (a.findingIds || []).filter(function (id) { return rep.findings.some(function (f) { return f.id === id; }); }).slice(0, 5);
       var evidenceIds = (a.evidenceIds || []).filter(function (id) { return known[id]; }).slice(0, 5);
       var why = String(a.why || '').slice(0, 400);
+      // m9 §21 P6: found, checked (a refusal adds nothing); its sources kept only when they are this task's.
+      var found = null, dropped = 0;
+      if (a.found != null) {
+        var fv = foundArgs(a.found);
+        if (fv.error) return Promise.resolve({ untrusted: PC_UNTRUSTED, error: { code: 'invalid_arguments', message: fv.error } });
+        found = fv.found;
+        if (found.sources) {
+          var keptSrc = found.sources.filter(function (x) { return sourceKnown(t, x, known); });
+          dropped = found.sources.length - keptSrc.length;
+          if (keptSrc.length) found.sources = keptSrc; else delete found.sources;
+        }
+      }
       return ctx.H(t.scope.reportId, 'ai', t.taskId, String(mine)).then(function (h) {
         // Stopped or cancelled while the ID was being made: the card is not added.
         var run = A().turnOf[t.taskId];
@@ -1463,9 +1713,192 @@
         fu.cards[cid] = { id: cid, findingId: findingIds[0] || null, category: a.category || 'misc', title: String(a.title).slice(0, 120), text: why, why: why,
           evidenceIds: evidenceIds, options: ['Ask about this', 'Ignore'], guide: null, preview: null, actionId: null, settingsUri: null,
           origin: 'ai', findingIds: findingIds, addedBy: t.recipient.label, aiTaskId: t.taskId, aiTainted: !!t.webTainted };
+        if (found) fu.cards[cid].found = found;
         fu.queue.push(cid); fu.total += 1; fu.revision += 1; ctx.save();
-        return { bytes: 60, evidenceIds: [], result: { cardId: cid, status: 'added' } };
+        var added = { cardId: cid, status: 'added' };
+        if (dropped) added.droppedSources = dropped;
+        return { bytes: 60, evidenceIds: [], result: added };
       });
+    }
+    /* ---------- m9 §21 phase 6: cards the AI makes (src/Transport/AiCardSchemas.cs and GuidePlaces.cs, Diagnostics' found and
+       guide checks, AgentService.Context's add_card sources, explain_card and guide_card; Followups.FoundView). Sources
+       resolve against this task's command trail, its administrator checks (CK().ops) and the report's or task's evidence.
+       Dev hook: fixture.setRecheckReply {outcome} (looks_fixed, the default, or still_happening) for Check again. ---------- */
+    var AI_CAPS = { summary: 400, facts: 6, factLabel: 40, factValue: 80, meterLabel: 60, meterUnit: 12, meterNote: 120, meterNumber: 1e12,
+      eventsTitle: 40, events: 12, eventAt: 24, eventText: 120, sources: 12, sourceLabel: 80, explain: 1200, guideTitle: 80, guideIntro: 200,
+      guideSteps: 8, stepText: 200, stepDetail: 300, sourceOutput: 16 * 1024 };
+    var FACT_TONES = ['bad', 'good'], EVENT_TONES = ['bad'], FOUND_NEXT = ['explain', 'guide', 'fix'], SOURCE_KINDS = ['command', 'log', 'scan', 'reading', 'file'];
+    var RECHECK_OUTCOMES = ['looks_fixed', 'still_happening'];
+    var GUIDE_TOOLS = ['device_manager', 'event_viewer', 'disk_management', 'task_manager', 'services', 'reliability_monitor'];
+    function guidePlaces() { return (ctx.settingsCatalog || []).concat(GUIDE_TOOLS); }
+    var AI_CARD_ID = /^card-[A-Za-z0-9-]{1,80}$/;
+    function aiPlain(o, key, where, max, required) {
+      if (o[key] == null) { if (required) throw where + ': ' + key + ' is required.'; return null; }
+      if (typeof o[key] !== 'string' || o[key].length > max) throw where + ': ' + key + ' must be text of at most ' + max + ' characters.';
+      var clean = o[key].replace(/[\u0000-\u0009\u000B-\u001F\u007F-\u009F\u00AD\u200B-\u200F\u2028-\u202E\u2060-\u2064\u2066-\u206F\uFEFF]/g, '').trim();
+      if (!clean) { if (required) throw where + ': ' + key + ' must not be empty.'; return null; }
+      return clean;
+    }
+    function aiOnly(o, where, keys) { var bad = Object.keys(o).filter(function (k) { return keys.indexOf(k) < 0; })[0]; if (bad) throw where + ': unknown argument ' + bad + '.'; }
+    function aiOneOf(o, key, where, values) { if (o[key] == null) return null; if (values.indexOf(o[key]) < 0) throw where + ': ' + key + ' must be one of: ' + values.join(', ') + '.'; return o[key]; }
+    function aiNumber(o, key, where, required) {
+      if (o[key] == null) { if (required) throw where + ': ' + key + ' is required.'; return null; }
+      var d = o[key];
+      if (typeof d !== 'number' || !isFinite(d) || d < 0 || d > AI_CAPS.meterNumber) throw where + ': ' + key + ' must be a number from 0 to ' + AI_CAPS.meterNumber + '.';
+      return d;
+    }
+    function aiList(v, key, max) {
+      if (v == null) return [];
+      if (!Array.isArray(v) || v.length > max || v.some(function (x) { return !x || typeof x !== 'object' || Array.isArray(x); })) throw key + ' must be a list of up to ' + max + ' objects.';
+      return v;
+    }
+    // add_card's found → {found} or {error} (Diagnostics.Found).
+    function foundArgs(f) {
+      try {
+        if (!f || typeof f !== 'object' || Array.isArray(f)) throw 'found must be an object.';
+        aiOnly(f, 'found', ['summary', 'facts', 'meter', 'eventsTitle', 'events', 'sources', 'next']);
+        var out = {}, v;
+        if ((v = aiPlain(f, 'summary', 'found', AI_CAPS.summary))) out.summary = v;
+        var facts = aiList(f.facts, 'found.facts', AI_CAPS.facts).map(function (x) {
+          aiOnly(x, 'A fact', ['label', 'value', 'tone']);
+          var fact = { label: aiPlain(x, 'label', 'A fact', AI_CAPS.factLabel, true), value: aiPlain(x, 'value', 'A fact', AI_CAPS.factValue, true) }, tone = aiOneOf(x, 'tone', 'A fact', FACT_TONES);
+          if (tone) fact.tone = tone;
+          return fact;
+        });
+        if (facts.length) out.facts = facts;
+        if (f.meter != null) {
+          var m = f.meter;
+          if (typeof m !== 'object' || Array.isArray(m)) throw 'found.meter must be an object.';
+          aiOnly(m, 'The meter', ['label', 'value', 'max', 'unit', 'mark', 'markLabel', 'note']);
+          var max = aiNumber(m, 'max', 'The meter', true);
+          if (max <= 0) throw 'The meter: max must be more than 0.';
+          var meter = { label: aiPlain(m, 'label', 'The meter', AI_CAPS.meterLabel, true), value: aiNumber(m, 'value', 'The meter', true), max: max };
+          if ((v = aiPlain(m, 'unit', 'The meter', AI_CAPS.meterUnit))) meter.unit = v;
+          if ((v = aiNumber(m, 'mark', 'The meter')) != null) meter.mark = v;
+          if ((v = aiPlain(m, 'markLabel', 'The meter', AI_CAPS.meterLabel))) meter.markLabel = v;
+          if ((v = aiPlain(m, 'note', 'The meter', AI_CAPS.meterNote))) meter.note = v;
+          out.meter = meter;
+        }
+        if ((v = aiPlain(f, 'eventsTitle', 'found', AI_CAPS.eventsTitle))) out.eventsTitle = v;
+        var events = aiList(f.events, 'found.events', AI_CAPS.events).map(function (x) {
+          aiOnly(x, 'An event', ['at', 'text', 'tone']);
+          var ev = { at: aiPlain(x, 'at', 'An event', AI_CAPS.eventAt, true), text: aiPlain(x, 'text', 'An event', AI_CAPS.eventText, true) }, tone = aiOneOf(x, 'tone', 'An event', EVENT_TONES);
+          if (tone) ev.tone = tone;
+          return ev;
+        });
+        if (events.length) out.events = events;
+        var sources = aiList(f.sources, 'found.sources', AI_CAPS.sources).map(function (x) {
+          aiOnly(x, 'A source', ['label', 'kind', 'commandId', 'operationId', 'evidenceId']);
+          var refs = [['commandId', 'cmd'], ['operationId', 'op'], ['evidenceId', 'ev']].filter(function (r) { return x[r[0]] != null; });
+          if (refs.length !== 1) throw 'A source names exactly one of commandId, operationId or evidenceId.';
+          var key = refs[0][0];
+          if (typeof x[key] !== 'string' || !new RegExp('^' + refs[0][1] + '-[A-Za-z0-9-]{1,80}$').test(x[key])) throw 'A source\'s ' + key + ' must be an ID starting with ' + refs[0][1] + '-.';
+          var src = { label: aiPlain(x, 'label', 'A source', AI_CAPS.sourceLabel, true) }, kind = aiOneOf(x, 'kind', 'A source', SOURCE_KINDS);
+          src[key] = x[key];
+          if (kind) src.kind = kind;
+          return src;
+        });
+        if (sources.length) out.sources = sources;
+        if ((v = aiOneOf(f, 'next', 'found', FOUND_NEXT))) out.next = v;
+        return { found: out };
+      } catch (e) { if (typeof e === 'string') return { error: e }; throw e; }
+    }
+    // A source names something this task holds: a command it ran, a check it ran, evidence of the report or released to it.
+    function sourceKnown(t, x, knownEvidence) {
+      if (x.commandId) return commandItems(t.taskId).some(function (c) { return c.id === x.commandId; });
+      if (x.operationId) { var o = CK().ops[x.operationId]; return !!(o && o.taskId === t.taskId); }
+      return !!knownEvidence[x.evidenceId];
+    }
+    function capOutput(text) {
+      if (text.length <= AI_CAPS.sourceOutput) return text;
+      var i = text.lastIndexOf('\n', AI_CAPS.sourceOutput - 1);
+      return text.slice(0, i > 0 ? i : AI_CAPS.sourceOutput);
+    }
+    // Followups.FoundView: the stored found with each source as the user sees it (a command with its output, a check's reading,
+    // an evidence citation); a source no longer held is left out.
+    function foundView(card) {
+      if (!card || !card.found) return null;
+      var view = clone(card.found), taskId = card.aiTaskId || null;
+      view.by = card.addedBy || null;
+      if (!view.sources) return view;
+      var shown = [];
+      view.sources.forEach(function (x) {
+        if (x.evidenceId) { shown.push({ kind: x.kind || 'scan', label: x.label, evidenceId: x.evidenceId }); return; }
+        if (!taskId) return;
+        var item = null;
+        if (x.commandId) item = commandItems(taskId).filter(function (c) { return c.id === x.commandId; })[0] || null;
+        else {
+          var o = CK().ops[x.operationId];
+          if (!o || o.taskId !== taskId) return;
+          if (o.trailId) item = commandItems(taskId).filter(function (c) { return c.id === o.trailId; })[0] || null;
+          else {
+            var ev = (A().taskEvidence[taskId] || []).filter(function (e) { return (o.evidenceIds || []).indexOf(e.id) >= 0; });
+            var reading = { kind: x.kind || 'reading', label: x.label };
+            if (ev.length) reading.output = capOutput(ev.map(function (e) { return e.display; }).join('\n'));
+            shown.push(reading);
+            return;
+          }
+        }
+        if (!item) return;
+        var src = { kind: x.kind || 'command', label: x.label, command: item.command };
+        if (item.state !== 'running') src.output = capOutput(item.output || '');
+        shown.push(src);
+      });
+      if (shown.length) view.sources = shown; else delete view.sources;
+      return view;
+    }
+    // explain_card / guide_card: checked as the host does, then stored on the card (a later one replaces it; a new guide drops
+    // the last Check again opinion). Never the card's status.
+    function aiPart(t, name, a) {
+      var refuse = function (m) { return Promise.resolve({ untrusted: PC_UNTRUSTED, error: { code: 'invalid_arguments', message: m } }); };
+      var part;
+      try {
+        var r = a && a.cardRef;
+        if (r == null) throw 'cardRef is required.';
+        if (typeof r !== 'object' || Array.isArray(r) || Object.keys(r).length !== 1 || typeof r.cardId !== 'string' || !AI_CARD_ID.test(r.cardId))
+          throw 'cardRef must be {"cardId": "card-…"} naming a card from get_cards.';
+        if (name === 'explain_card') part = { text: aiPlain(a, 'text', 'explain_card', AI_CAPS.explain, true) };
+        else {
+          var steps = a.steps;
+          if (!Array.isArray(steps) || !steps.length || steps.length > AI_CAPS.guideSteps || steps.some(function (x) { return !x || typeof x !== 'object' || Array.isArray(x); }))
+            throw 'steps must be a list of 1-' + AI_CAPS.guideSteps + ' steps.';
+          var places = guidePlaces();
+          part = { title: aiPlain(a, 'title', 'guide_card', AI_CAPS.guideTitle, true), intro: aiPlain(a, 'intro', 'guide_card', AI_CAPS.guideIntro, true),
+            steps: steps.map(function (x, i) {
+              var where = 'Step ' + (i + 1);
+              aiOnly(x, where, ['text', 'detail', 'open']);
+              var step = { text: aiPlain(x, 'text', where, AI_CAPS.stepText, true) }, d = aiPlain(x, 'detail', where, AI_CAPS.stepDetail);
+              if (d) step.detail = d;
+              if (x.open != null) { if (places.indexOf(x.open) < 0) throw where + ': open must be a place from the list in the tool\'s schema.'; step.open = x.open; }
+              return step;
+            }) };
+        }
+      } catch (e) { if (typeof e === 'string') return refuse(e); throw e; }
+      var fu = fuOf(t), cid = a.cardRef.cardId;
+      if (!fu || !Object.prototype.hasOwnProperty.call(fu.cards, cid)) return refuse('Unknown cardId for this report.');
+      var c = fu.cards[cid], by = aiName(t.recipient.kind);
+      Object.assign(part, { by: by, at: new Date().toISOString(), taskId: t.taskId, tainted: !!t.webTainted });
+      if (name === 'explain_card') c.explanation = part; else { c.aiGuide = part; delete c.recheck; }
+      fu.revision += 1; ctx.save();
+      return Promise.resolve({ bytes: 40, evidenceIds: [], result: { cardId: cid, status: name === 'explain_card' ? 'explained' : 'guided' } });
+    }
+    // The AI's part as the user sees it (Followups.AiPartView): no task, no taint mark; the guide carries the last Check again opinion.
+    function aiPartView(part, recheck) {
+      if (!part) return null;
+      var v = clone(part); delete v.taskId; delete v.tainted;
+      if (recheck) v.recheck = clone(recheck);
+      return v;
+    }
+    // Check again on a guide (agent.ask intent recheck): the AI looks again and notes its opinion on the card, then answers.
+    function recheckTurn(t, turnId, n, origin, cid) {
+      var s = stream(t.taskId), outcome = A().recheckReply || 'looks_fixed';
+      t.used.turns = n; t.lastActivityAt = new Date().toISOString();
+      A().turnOf[t.taskId] = { turnId: turnId, n: n };
+      ctx.emit(s, 'agent.turn', { turnId: turnId, n: n, status: 'started' });
+      ctx.emit(s, 'agent.task', { status: t.status, used: clone(t.used) });
+      var nargs = { cardId: cid, text: outcome === 'looks_fixed' ? 'I looked again and it looks fixed.' : 'I looked again and it is still happening.', outcome: outcome };
+      wait(s, 700).then(function () { return tool(t, turnId, origin, 'note_card', nargs, function () { return noteCard(t, cid, nargs.text, outcome, turnId); }); })
+        .then(function () { if (t.status === 'active') answer(t, turnId, n, nargs.text, []); });
     }
     // The first-connect scan (m5 §6): cards, specs, history, findings; one note and one new card; the three things that matter.
     function firstLook(t, turnId, n, origin) {
@@ -1521,16 +1954,9 @@
     }
     // With "Can request changes", the assistant asks for the power plan change (M4 request_action); the user approves in the app.
     function maybeRequest(t, turnId, origin, finding, text) {
-      if (!t.grant.canRequestChanges || !ctx.actions || t.status !== 'active') return Promise.resolve(null);
-      // M9 §5: with scripts allowed, a stuck Windows Update gets a script to read and approve (nothing runs before that).
-      if (t.grant.scripts && ctx.actions.proposeScript && /script|windows update|update.*stuck|stuck.*update/i.test(text || '')) {
-        var sres = null, sargs = ctx.actions.scriptSamples.warnings;
-        return tool(t, turnId, origin, 'propose_script', sargs, function (inv) {
-          return ctx.actions.proposeScript(t, sargs, inv.invocationId, origin).then(function (r) { sres = r; return r.error ? r : { bytes: 320, evidenceIds: [], planId: r.planId, result: r }; });
-        }).then(function () { return sres && sres.status === 'awaiting_user' ? { status: 'awaiting_user', script: true } : null; });
-      }
-      // M9 §4: with "multi-step fixes" allowed, a question about slow startup gets one fix plan (propose_fix).
-      if (t.grant.changes === 'fix' && ctx.actions.proposeFromAgent && /startup|boot|sign.?in|speed up/i.test(text || '')) {
+      if (!t.grant.change || !ctx.actions || t.status !== 'active') return Promise.resolve(null);
+      // M9 §4: with changes allowed, a question about slow startup gets one fix plan (propose_fix).
+      if (t.grant.change && ctx.actions.proposeFromAgent && /startup|boot|sign.?in|speed up/i.test(text || '')) {
         var fix = null, fargs = { title: 'Quieter startup', why: 'Two apps open with Windows that you rarely use, and Windows tips keep popping up.',
           steps: [{ actionId: 'startup.disable', targetRef: { evidenceId: 'ev-fx-startup-spotify' } }, { actionId: 'startup.disable', targetRef: { evidenceId: 'ev-fx-startup-steam' } },
             { actionId: 'setting.set', parameters: { settingId: 'notifications.windows_tips', value: 'off' } }] };
@@ -1699,36 +2125,24 @@
       __hasCredential: function (kind) { return !!A().keys[kind] && A().keys[kind] !== 'auth'; },
       // For adapter-fixture.js: onboarding.save tells the gateway the choice before and after (in the same call).
       __choiceSaved: choiceSaved,
+      // m9 §21 P6, for cardView: what the AI found (sources resolved) and its explanation or guide, as the user sees them.
+      __foundView: foundView, __aiPartView: aiPartView,
       // M9 §2: the app guide under the user's defaults (the host generates it from code; this is a short stand-in).
       'guide.get': function (p) {
         var topic = p.topic == null ? 'overview' : p.topic;
         if (!GUIDE[topic]) throw E(-32602, 'invalid params', { field: 'topic' });
         return { guideVersion: GUIDE_VERSION, topic: topic, text: GUIDE[topic], topics: Object.keys(GUIDE) };
       },
-      // M9 §5 dev hook: {taskId?, sample?: plain|warnings|elevated|long|refused|non_ascii, args?} → the propose_script tool result
-      // as the model gets it. With a task it goes through that task's validator and gates (Activity shows the call); a refused
-      // call → {untrusted, error:{code:'not_allowed'|'invalid_arguments', message}}.
-      'fixture.proposeScript': function (p) {
-        if (!ctx.actions || !ctx.actions.proposeScript) throw E(-32601, 'method not found', { method: 'fixture.proposeScript' });
-        var args = p.args || ctx.actions.scriptSamples[p.sample || 'warnings'];
-        if (!args) throw E(-32602, 'invalid params', { field: 'sample' });
-        if (!p.taskId) return ctx.actions.proposeScript(null, args, null);
-        var t = getTask(p.taskId), out = null;
-        var origin = t.pairing ? t.pairing.client : t.recipient.mode === 'headless' ? CLIENT[t.recipient.kind] : 'in_app';
-        return tool(t, null, origin, 'propose_script', args, function (inv) {
-          return ctx.actions.proposeScript(t, args, inv.invocationId, origin).then(function (r) { out = r; return r.error ? r : { bytes: 320, evidenceIds: [], planId: r.planId, result: r }; });
-        }).then(function () {
-          if (out) return out;
-          var last = Object.assign({}, (A().lastResults || {}).propose_script);
-          delete last.taskId;
-          return last.error ? last : { untrusted: PC_UNTRUSTED, error: { code: 'not_allowed', message: scriptRefusal(t) || 'The task ended.' } };
-        });
-      },
       // Dev hook: the last web_lookup result as the model got it (names projection), for tests.
-      // m9 §17.3 dev hooks. fixture.setFixReply {mode: none | hold | plan | needs_user | nothing_to_fix}: how the assistant answers
+      // m9 §17.3 dev hooks. fixture.setFixReply {mode: none | hold | plan | plan_admin | needs_user | nothing_to_fix}: how the assistant answers
       // the next fix asks. fixture.finishTurn {taskId}: a held turn finishes (a plain answer). fixture.agentTool {taskId, tool, args}:
-      // request_action | propose_fix | propose_script | note_card as the model calls it, in the task's running turn if any → the
+      // request_action | propose_fix | note_card as the model calls it, in the task's running turn if any → the
       // tool result as the model gets it.
+      // m9 §21 P6 dev hook: what the AI notes after the next Check again on a guide (looks_fixed | still_happening).
+      'fixture.setRecheckReply': function (p) {
+        if (!p || RECHECK_OUTCOMES.indexOf(p.outcome) < 0) throw E(-32602, 'invalid params', { field: 'outcome' });
+        A().recheckReply = p.outcome; ctx.save(); return { outcome: p.outcome };
+      },
       'fixture.setFixReply': function (p) {
         if (!p || FIX_REPLIES.indexOf(p.mode) < 0) throw E(-32602, 'invalid params', { field: 'mode' });
         A().fixReply = p.mode; ctx.save(); return { mode: p.mode };
@@ -1741,7 +2155,7 @@
       },
       'fixture.agentTool': function (p) {
         var t = getTask(p.taskId), turn = A().turnOf[t.taskId], turnId = turn ? turn.turnId : null, args = (p && p.args) || {}, out = null;
-        if (['request_action', 'propose_fix', 'propose_script', 'note_card', 'run_diagnostic', 'get_operation'].indexOf(p.tool) < 0) throw E(-32602, 'invalid params', { field: 'tool' });
+        if (['request_action', 'propose_fix', 'note_card', 'run_diagnostic', 'get_operation', 'get_cards', 'get_findings', 'add_card', 'run_command', 'explain_card', 'guide_card'].indexOf(p.tool) < 0) throw E(-32602, 'invalid params', { field: 'tool' });
         var origin = t.pairing ? t.pairing.client : t.recipient.mode === 'headless' ? CLIENT[t.recipient.kind] : 'in_app';
         // m9 §17.2: an administrator check (run_diagnostic with an admin-tier id) and get_operation of one, as the model calls them.
         if (p.tool === 'get_operation') {
@@ -1765,10 +2179,10 @@
           return modelTool(t, turnId, origin, p.tool, args, inv).then(function (r) { out = r && r.error ? r : r && r.result ? r.result : r; return r; });
         }).then(function () {
           if (out) return out;
-          // Refused before it ran (propose_script's validator or a gate): the result the wrapper kept, else a plain refusal.
+          // Refused before it ran (a gate): the result the wrapper kept, else a plain refusal.
           var last = (A().lastResults || {})[p.tool];
           if (last && last !== kept) { last = clone(last); delete last.taskId; return last; }
-          return { untrusted: PC_UNTRUSTED, error: { code: 'not_allowed', message: (p.tool === 'propose_script' && scriptRefusal(t)) || 'This task may not do that.' } };
+          return { untrusted: PC_UNTRUSTED, error: { code: 'not_allowed', message: 'This task may not do that.' } };
         });
       },
       'fixture.lastToolResult': function (p) { return p && p.tool ? ((A().lastResults || {})[p.tool] || null) : A().lastToolResult || null; },
@@ -1798,23 +2212,27 @@
         return clientStatus(p);
       },
       'fixture.setProviderState': setProviderState,
+      // Dev hook (m9 §20.7): { available } offers storage.folders as a host with the file seam does (off by default).
+      'fixture.setFoldersCheck': function (p) { A().foldersCheck = !!(p && p.available); ctx.save(); return { available: A().foldersCheck }; },
       // Dev hook: { kind, tools:false } makes an in-app account explain-only (no diagnostics, no change requests).
       'fixture.setTools': function (p) { var a = A(); a.noTools = a.noTools || {}; a.noTools[p.kind] = p.tools === false; return entry(p.kind); },
       // M9 §1.2: the permissions record and what the selected provider can do with it.
       'ai.getPermissions': function () { return permResult(); },
       'ai.setPermissions': function (p) { return ctx.withIdem('ai.setPermissions', p, setPermissions); },
-      // Dev hook: { tools?: boolean, web?: 'yes'|'no'|'unknown', scripts?: boolean } overrides `available`; {} clears it.
+      // Dev hook: { tools?: boolean, web?: 'yes'|'no'|'unknown' } overrides `available`; {} clears it.
       'fixture.setAvailable': function (p) {
         var o = {};
         if (p.tools != null) o.tools = !!p.tools;
         if (p.web === 'yes' || p.web === 'no' || p.web === 'unknown') o.web = p.web;
-        if (p.scripts != null) o.scripts = !!p.scripts;
         A().availableOverride = o; ctx.save();
         return { available: available() };
       },
       // As the host: the diagnostics this build can run, for the pairing panel.
       'provider.list': function () { return { providers: PROVIDERS.map(function (p) { return entry(p.kind); }),
         diagnostics: Object.keys(DIAGNOSTICS).map(function (id) { return { id: id, description: id, arguments: {}, tier: 'user' }; })
+          // m9 §20.7: with the check's name and line from the design (as the host's provider.list).
+          .concat(A().foldersCheck ? [{ id: FOLDERS.id, description: FOLDERS.description, arguments: { type: 'object', properties: {}, additionalProperties: false }, tier: 'user',
+            label: FOLDERS.label, summary: FOLDERS.summary }] : [])
           // m9 §17.2: the administrator checks, only with the flag (fixture.setAdminAvailable).
           .concat(checksAvailable() ? Object.keys(ADMIN_CHECKS).map(function (id) {
             var w = ADMIN_CHECKS[id].window;
@@ -1830,7 +2248,8 @@
       'agent.get': function (p) {
         var t = getTask(p.taskId), h = (A().history || {})[t.taskId];
         var activity = h ? h.slice(-100) : (A().activity[t.taskId] || []).concat(((A().messages || {})[t.taskId]) || []).slice(-100);   // state saved before history
-        return Object.assign(taskView(t), { activity: clone(activity), evidence: clone(A().taskEvidence[t.taskId] || []) });
+        // m9 §21: the free commands it ran (the command trail), the newest 200.
+        return Object.assign(taskView(t), { activity: clone(activity), evidence: clone(A().taskEvidence[t.taskId] || []), commands: commandItems(t.taskId).slice(-200).map(function (c) { var x = clone(c); if (x.state === 'running' && !x.admin && !(liveCommands[t.taskId] && liveCommands[t.taskId].id === x.id)) x.state = 'stopped'; return x; }) });
       },
       // As the host: active tasks, newest first, so the app can re-attach after a restart.
       'agent.active': function () {
@@ -1848,16 +2267,27 @@
       'fixture.setChecksResult': checksMethods['fixture.setChecksResult'],
       'fixture.finishChecks': checksMethods['fixture.finishChecks'],
       'fixture.expireChecks': checksMethods['fixture.expireChecks'],
-      'fixture.endCooldown': checksMethods['fixture.endCooldown'],
       'fixture.checksTick': checksMethods['fixture.checksTick'],
       'agent.stop': function (p) {
         var t = getTask(p.taskId);
         if (t.status === 'active') {
-          if (checksRunning(t)) startCooldown(); // m9 §17.2: the user stopped checks that were running (kept across a reload)
           stopTask(t, 'stopped');
         }
         return taskView(t);
       },
+      // m9 §21: Stop on a running free command ({taskId, commandId} → {taskId, commandId, stopped}); the task goes on.
+      'agent.stopCommand': function (p) {
+        var t = getTask(p.taskId), live = commandsLive()[t.taskId], hit = !!(live && live.id === p.commandId);
+        if (hit) { ctx.stop('cmd:' + t.taskId); live.finish('stopped'); }
+        return { taskId: t.taskId, commandId: p.commandId, stopped: hit };
+      },
+      // Dev hooks (m9 §21): { available?: false = no command worker on this PC, hold?: a command runs until Stop or finishCommand }.
+      'fixture.setCommands': function (p) {
+        if (p && p.available != null) A().commandsAvailable = !!p.available;
+        if (p && p.hold != null) A().commandHold = !!p.hold;
+        ctx.save(); return { available: A().commandsAvailable !== false, hold: !!A().commandHold };
+      },
+      'fixture.finishCommand': function (p) { var live = commandsLive()[getTask(p.taskId).taskId]; if (live) live.finish('done'); return { finished: !!live }; },
       // m5 §8: ends only the running turn or run (failed, code cancelled); the task stays active.
       'agent.cancel': function (p) { var t = getTask(p.taskId); return { taskId: t.taskId, cancelled: cancelRun(t) }; },
       'review.preview': preview,

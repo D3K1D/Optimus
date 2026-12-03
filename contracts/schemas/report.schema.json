@@ -82,10 +82,14 @@
               "type": "object",
               "required": ["status", "scope", "expiresAt"],
               "properties": {
-                "status": { "enum": ["ignored", "snoozed", "intended"] },
+                "status": { "enum": ["ignored", "snoozed", "intended", "resolved"], "description": "resolved (m9 §20.4): the user accepted an AI's conclusion that nothing needs fixing; set only by followup.respond option resolved (finding scope, no expiry, ends when the severity rises)." },
                 "scope": { "enum": ["finding", "rule"] },
-                "expiresAt": { "oneOf": [{ "type": "null" }, { "$ref": "scan.schema.json#/$defs/timestamp" }] }
-              }
+                "expiresAt": { "oneOf": [{ "type": "null" }, { "$ref": "scan.schema.json#/$defs/timestamp" }] },
+                "by": { "type": ["string", "null"], "description": "m9 §20.4, resolved only: the label of the AI that concluded it (absent for the other statuses)." }
+              },
+              "if": { "properties": { "status": { "const": "resolved" } } },
+              "then": { "required": ["by"], "properties": { "scope": { "const": "finding" }, "expiresAt": { "type": "null" } } },
+              "else": { "not": { "required": ["by"] } }
             }
           ]
         }

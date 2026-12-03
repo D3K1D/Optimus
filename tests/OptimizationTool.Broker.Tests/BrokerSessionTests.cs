@@ -192,7 +192,52 @@ public sealed class BrokerSessionTests
         Assert.Equal("different_admin", r.Code);
         Assert.NotNull(sent);
         Assert.Equal(0, _rig.Fw.Writes);
+        // m9 §20.12: every step carries the code, so the host ends the plan failed/different_admin (nothing ran), not unknown.
+        Assert.Equal(("failed", "different_admin"), (sent!.Steps.Single().State, sent.Steps.Single().Code));
+        Assert.Null(sent.ReceiptId);
+        Assert.Equal(BrokerExit.NothingWritten, BrokerExit.Of(r.Code, r.Wrote));
     }
+
+    [Fact]
+    public async Task A_journal_lock_held_by_another_helper_is_journal_busy_and_nothing_is_shown_or_written()
+    {
+        _rig.Ledger.Busy = true;
+        var (r, sent, _) = await _rig.Run(Kit.Request().ToJson());
+        Assert.Equal("journal_busy", r.Code);
+        Assert.False(r.Wrote);
+        Assert.Equal(("failed", "journal_busy"), (sent!.Steps[0].State, sent.Steps[0].Code));
+        Assert.Equal(0, _rig.Fw.Writes);
+        Assert.Empty(_rig.Confirm.Shown);
+    }
+
+    /// <summary>m9 §20.12: the exit codes the host reads when no answer came; only 0 and 3 can follow a write.</summary>
+    [Theory]
+    [InlineData("server_mismatch", false, BrokerExit.ServerMismatch)]
+    [InlineData("session_mismatch", false, BrokerExit.SessionMismatch)]
+    [InlineData("replayed", false, BrokerExit.NothingWritten)]
+    [InlineData("verified", true, BrokerExit.Wrote)]
+    public void The_exit_code_says_whether_anything_was_written(string code, bool wrote, int exit) => Assert.Equal(exit, BrokerExit.Of(code, wrote));
+
+    [Theory]
+    [InlineData(BrokerExit.BadArguments, true, "bad_request")]
+    [InlineData(BrokerExit.ServerMismatch, true, "server_mismatch")]
+    [InlineData(BrokerExit.SessionMismatch, true, "session_mismatch")]
+    [InlineData(BrokerExit.SetupFailed, true, "broker_exited")]
+    [InlineData(BrokerExit.NothingWritten, true, "broker_exited")]
+    [InlineData(BrokerExit.Exception, false, "broker_exited")]
+    [InlineData(BrokerExit.Exception, true, null)]
+    [InlineData(BrokerExit.Wrote, true, null)]
+    [InlineData(null, true, null)]
+    [InlineData(1, true, null)]           // what Windows hands back for a process ended from outside (End task)
+    [InlineData(0, true, null)]
+    [InlineData(255, true, null)]
+    [InlineData(-1073741819, true, null)] // a crash (access violation)
+    // No request frame written yet: the helper had nothing to write from, so any exit is not started (the connect-wait shortcut).
+    [InlineData(1, false, "broker_exited")]
+    [InlineData(0, false, "broker_exited")]
+    [InlineData(null, false, "broker_exited")]
+    public void Only_an_exit_that_proves_nothing_was_written_becomes_not_started(int? exit, bool requestSent, string? code) =>
+        Assert.Equal(code, BrokerExit.NothingWrittenCode(exit, requestSent));
 
     // ---------------------------------------------------------------- undo against the broker's own record
 

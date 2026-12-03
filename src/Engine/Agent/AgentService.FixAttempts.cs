@@ -9,22 +9,57 @@ namespace OptimizationTool.Engine.Agent;
 // attempt that has ended.
 public sealed partial class AgentService
 {
-    public static readonly string[] AskIntents = ["fix"];
+    public static readonly string[] AskIntents = ["fix", FirstLookIntent, RecheckIntent];
 
-    /// <summary>m9 §17.6: the runaway bound on model round trips per task (the task ends exhausted).</summary>
-    public const int TaskTurns = 64;
+    /// <summary>
+    /// m9 §21 phase 6: Check again on a card's guide. The host writes the request (<see cref="RecheckLines"/>); the AI's answer
+    /// is note_card looks_fixed or still_happening, an opinion that changes no status. Needs a card.
+    /// </summary>
+    public const string RecheckIntent = "recheck";
 
-    /// <summary>A fix ask gets this many round trips more than a normal ask (8 + 4 = 12 with the default grant).</summary>
-    public const int FixExtraTurns = 4;
+    /// <summary>
+    /// m9 §21 phase 6: the host-written Check again request (model-facing; phase 5 owns the wording of the guide and prompt).
+    /// </summary>
+    internal static IEnumerable<string> RecheckLines(string cardId)
+    {
+        yield return $"Check again on card {cardId}: the user followed the guide and asks you to look again. Look with run_command or run_diagnostic, as Permissions now allows, " +
+            "then end with note_card on this card, outcome looks_fixed or still_happening, the note saying in a sentence what you saw. " +
+            "This is your opinion only: change nothing (no request_action or propose_fix). If you can't look, say so in the note and leave the outcome out.";
+    }
 
-    /// <summary>The round trips one ask may use (m9 §17.6): grant.limits.turns (8 by default), a fix ask 4 more (12).</summary>
+    /// <summary>m9 §20.5: agent.ask's first look (the host writes the request: <see cref="FirstLookLines"/>). The normal budget (8).</summary>
+    public const string FirstLookIntent = "first_look";
+
+    /// <summary>
+    /// m9 §20.5: the host-written first-look request, added to the ask after the permission line. <paramref name="words"/>: the
+    /// user also wrote something (their "User:" line follows): answer that first.
+    /// </summary>
+    internal static IEnumerable<string> FirstLookLines(bool words)
+    {
+        yield return "First look, started by the app after a new report: look over the user's latest report, PC specs and past reports. Tell them the 3 things that matter most, " +
+            "and improve the suggestion cards where you can.";
+        if (words) yield return "The user also wrote what is below: answer that first.";
+    }
+
+    /// <summary>m9 §17.6, §21.11 item 8: the runaway bound on model round trips per task (the task ends exhausted).</summary>
+    public const int TaskTurns = 200;
+
+    /// <summary>A fix ask gets this many round trips more than a normal ask (16 + 8 = 24 with the default grant; m9 §21.11 item 8).</summary>
+    public const int FixExtraTurns = 8;
+
+    /// <summary>The round trips one ask may use (m9 §17.6, §21.11 item 8): grant.limits.turns (16 by default), a fix ask 8 more (24).</summary>
     internal static int AskTurns(Grant grant, bool fix) => grant.Limits.Turns + (fix ? FixExtraTurns : 0);
 
-    internal const string AskBudgetUsed = "I stopped here because this question used all of its steps. Ask again to go on.";
+    /// <summary>
+    /// m9 §21.11 item 8: the code of an ask stopped by runaway protection (its round trips, or its free commands, used up).
+    /// The ask ends with agent.turn failed {code}; the app shows it as failWord('tooManyCommands').
+    /// </summary>
+    public const string TooManyCommands = "too_many_commands";
 
     /// <summary>One ask: the user's words (may be empty for a fix ask), the card they look at, and the fix request, if any.</summary>
     /// <summary><see cref="Continuation"/> (m9 §17.2): the host-written message after administrator checks, in place of the fix request.</summary>
-    private sealed record AskTurn(string Text, string? CardId, FixAsk? Fix, string? Continuation = null);
+    /// <summary><see cref="FirstLook"/> (m9 §20.5): the host-written first look (intent first_look).</summary>
+    private sealed record AskTurn(string Text, string? CardId, FixAsk? Fix, string? Continuation = null, bool FirstLook = false, bool Recheck = false);
 
     /// <summary>A fix ask: its card and attempt, and for "Change something…" the steps of the plan the user asked to revise.</summary>
     private sealed record FixAsk(string CardId, string AttemptId, string? Revised);
@@ -82,15 +117,36 @@ public sealed partial class AgentService
         return steps.Count == 0 ? $"\"{title}\"" : $"\"{title}\" with steps {string.Join("; ", steps)}";
     }
 
-    /// <summary>The host-written fix request (m9 §17.3), added to the ask after the card line.</summary>
-    private static IEnumerable<string> FixLines(FixAsk fix)
+    /// <summary>
+    /// The host-written fix request (m9 §17.3, §20.2 ladder), added to the ask after the card line. <paramref name="hint"/>: the
+    /// changes that usually fit this card (<see cref="FixHint"/>), or null.
+    /// </summary>
+    private static IEnumerable<string> FixLines(FixAsk fix, string? hint)
     {
         if (fix.Revised is { } revised)
             yield return $"The user asked to change your plan {revised}. It was withdrawn; propose a new plan that follows what the user says below.";
         yield return $"The user asks you to fix the issue on card {fix.CardId}. Investigate first with the checks and lookups your permissions allow. " +
-            "Then end with exactly one of: (a) a plan: propose_fix; request_action for a long tool or a single change; propose_script only where scripts are allowed and nothing in the catalog fits; " +
-            "(b) note_card on this card with an outcome: needs_user (the user has to do it) or nothing_to_fix, the note saying why. " +
-            "Before proposing, say in a sentence or two what will change and why.";
+            "Then end with exactly one of, in this order: (a) a plan: a catalog change (request_action, also for a long tool) or a fix of several (propose_fix); " +
+            "(b) note_card on this card with an outcome: needs_user only when Windows offers no way at all (firmware or BIOS, hardware, something only the user can know), " +
+            "or nothing_to_fix, the note saying why. Before proposing, say in a sentence or two what will change and why.";
+        if (hint is not null) yield return hint;
+    }
+
+    /// <summary>
+    /// m9 §20.2: "Changes that usually fit this card: …" from the card's linked change and its rule's suggestions; a catalog
+    /// action by its id (one this host can't run now says so), anything else as a setting of setting.set. Hints only: the AI
+    /// still finds the real target through evidence. Null when the card has none.
+    /// </summary>
+    private string? FixHint(Db db, string reportId, string cardId)
+    {
+        var (linked, suggests) = Followups.CardHints(db, reportId, cardId);
+        // a linked setting is named by its setting id in suggests
+        var ids = (linked is null or "setting.set" ? suggests : [linked, .. suggests]).Distinct(StringComparer.Ordinal).ToList();
+        if (ids.Count == 0) return null;
+        var handlers = Actions?.HandlerIds ?? [];
+        var requestable = Actions?.RequestableIds ?? [];
+        string Name(string id) => handlers.Contains(id) ? (requestable.Contains(id) ? id : id + " (not available now)") : $"setting.set settingId {id}";
+        return "Changes that usually fit this card (hints: find the real target through evidence): " + string.Join(", ", ids.Select(Name)) + ".";
     }
 
     /// <summary>m9 §17.3 review: the task's running ask is this turn and it was neither cancelled nor revoked.</summary>

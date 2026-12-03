@@ -356,6 +356,29 @@ internal static class ResearchPolicy
     /// Rule 4's input: the file names any Defender record (or other threat evidence) in this report marks as a threat,
     /// lower-case. Read from local-only evidence fields (resourceFiles) that the projection never releases.
     /// </summary>
+    /// <summary>The rules whose findings are threats themselves (an active malware detection): never research, never Resolved.</summary>
+    public static readonly IReadOnlySet<string> ThreatRules = new HashSet<string>(StringComparer.Ordinal) { "av.active_threat" };
+
+    /// <summary>
+    /// m9 §20.4: whether the host treats a finding as a threat, by the same list rule 4 vetoes on: a threat rule's finding, a
+    /// finding citing a threat record itself (evidence with resourceFiles), or one whose cited file (the payload or image a
+    /// research subject is named from) is a file <see cref="ThreatFiles"/> lists for this report.
+    /// </summary>
+    public static bool IsThreat(JsonObject report, JsonObject finding)
+    {
+        if (ThreatRules.Contains(finding["ruleId"] is JsonValue r && r.TryGetValue<string>(out var ruleId) ? ruleId : "")) return true;
+        var cited = Json.Strings(finding["evidenceIds"]).ToHashSet(StringComparer.Ordinal);
+        if (cited.Count == 0) return false;
+        var threats = ThreatFiles(report);
+        foreach (var e in report["evidence"] as JsonArray ?? [])
+        {
+            if (e?["id"] is not JsonValue idv || !idv.TryGetValue<string>(out var id) || !cited.Contains(id) || e["value"] is not JsonObject v) continue;
+            if (v["resourceFiles"] is JsonArray { Count: > 0 }) return true;
+            if ((Str(v["payload"]) ?? Str(v["image"])) is { Length: > 0 } image && threats.Contains(FileName(image).Trim())) return true;
+        }
+        return false;
+    }
+
     public static HashSet<string> ThreatFiles(JsonObject report)
     {
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

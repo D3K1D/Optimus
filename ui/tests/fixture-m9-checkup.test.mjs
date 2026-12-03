@@ -27,7 +27,7 @@ const keys = (o) => Object.keys(o).sort();
 async function setWeb(be, web) {
   const cur = (await be.call('ai.getPermissions')).permissions.revision;
   return be.call('ai.setPermissions', { idempotencyKey: key(), revision: cur,
-    permissions: { see: { specs: true, history: true, names: false }, do: { checks: true, changes: 'ask', scripts: false, web, admin: false } } });
+    permissions: { see: { specs: true, history: true, names: false }, do: { checks: true, change: true, admin: false, web } } });
 }
 async function onboard(be) {
   const o = await be.call('onboarding.get');
@@ -430,7 +430,7 @@ test('check-up: a permissions save cancels a running check-up; with web still on
   const cancelled = waitFor(be, (e) => isCk(e) && e.payload.status === 'cancelled');
   const restarted = waitFor(be, (e) => isCk(e) && e.payload.status === 'running' && e.payload.done === 0);
   const cur = (await be.call('ai.getPermissions')).permissions.revision;
-  await be.call('ai.setPermissions', { idempotencyKey: key(), revision: cur, permissions: { see: { specs: true, history: true, names: true }, do: { checks: true, changes: 'ask', scripts: false, web: true, admin: false } } });
+  await be.call('ai.setPermissions', { idempotencyKey: key(), revision: cur, permissions: { see: { specs: true, history: true, names: true }, do: { checks: true, change: true, web: true, admin: false } } });
   const c = await cancelled;
   assert.equal(c.payload.reportId, reportId);
   const mid = await be.call('research.get', { reportId });

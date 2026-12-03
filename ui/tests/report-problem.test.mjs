@@ -341,7 +341,6 @@ test('which endings are errors: scan, fix, benchmark, AI', () => {
   assert.equal(F.fix({ state: 'failed', error: { code: 'stopped' } }, 'fix'), false);
   assert.equal(F.fix({ state: 'cancelled' }, 'fix'), false);
   assert.equal(F.fix({ state: 'verified' }, 'fix'), false);
-  assert.equal(F.fix({ state: 'failed' }, 'script'), false);
   assert.equal(F.benchmark({ state: 'failed' }), true);
   assert.equal(F.benchmark({ state: 'interrupted' }), true);
   assert.equal(F.benchmark({ state: 'cancelled' }), false);
@@ -379,4 +378,17 @@ test('the app version for the menu comes from shell.crashStatus', async () => {
   assert.equal(c.get().prompt, null);
   const menu = nodes(OT.AppMenu({ open: true, version: '0.9.0', onReport() {} }));
   assert.ok(JSON.stringify(menu.map((n) => n.props && n.props.children)).includes('Optimus 0.9.0'));
+});
+
+test('openReport opens the same preview as the menu, from anywhere (e.g. an administrator-failure message)', async () => {
+  const report = { reportId: 'rpt-1', text: 'T', title: 'Problem: other', trimmed: false };
+  const be = spy({ 'shell.problemReport': report, 'shell.crashStatus': { crashed: false } });
+  const p = OT.useProblemReport(be, {});
+  assert.equal(typeof p.openReport, 'function');
+  assert.equal(typeof p.open, 'boolean');   // open stays the panel-showing flag
+  await p.openReport();                      // as from the menu: no operation
+  await p.openReport('fix');                 // an operation kind is passed through
+  await p.openReport(42);                    // anything else: as from the menu
+  const sent = be.calls.filter((x) => x.method === 'shell.problemReport').map((x) => JSON.stringify(x.params));
+  assert.deepEqual(sent, ['{}', '{"operation":"fix"}', '{}']);
 });

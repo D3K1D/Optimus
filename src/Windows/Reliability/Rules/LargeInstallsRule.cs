@@ -12,6 +12,8 @@ public sealed class LargeInstallsRule : IRule
     public const int Top = 5;
 
     public string Id => "apps.large_installs";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Suggesting(["app.uninstall_store"], missing: "classic uninstall (§20.7 E) not built yet");
     public string Version => "1.0.0";
     public string Category => "storage";
     public IReadOnlyList<string> Inputs { get; } = ["win.apps.installed"];

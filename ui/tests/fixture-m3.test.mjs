@@ -10,7 +10,7 @@ const fixture = JSON.parse(readFileSync(new URL('../fixtures/m1-simulated-audit.
 const extras = JSON.parse(readFileSync(new URL('../fixtures/m2-extras.json', import.meta.url), 'utf8'));
 
 function memStore() { const m = {}; return { getItem: (k) => (k in m ? m[k] : null), setItem: (k, v) => { m[k] = String(v); } }; }
-function adapter(storage) { return createFixtureAdapter({ fixture, extras, storage: storage || memStore(), timeScale: 0.01 }); }
+function adapter(storage) { return createFixtureAdapter({ fixture, extras, storage: storage || memStore(), timeScale: 0.01, adminReleased: false }); }
 function waitFor(be, pred) { return new Promise((r) => { const off = be.onEvent((e) => { if (pred(e)) { off(); r(e); } }); }); }
 const key = () => crypto.randomUUID();
 const ALL = ['power.inventory', 'process.sample', 'startup.list', 'events.recent', 'storage.volumes', 'network.listeners', 'display.modes', 'devices.problems', 'security.status'];

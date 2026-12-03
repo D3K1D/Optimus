@@ -13,6 +13,8 @@ public sealed class UpdateFailuresRule : IRule
     public static readonly string[] Channels = ["system", "update"];
 
     public string Id => "reliability.update_failures";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Suggesting(["repair.dism_restorehealth", "repair.sfc"]);
     public string Version => "1.0.0";
     public string Category => "diagnostics";
     public IReadOnlyList<string> Inputs { get; } = ["win.events.system", "win.events.update"];

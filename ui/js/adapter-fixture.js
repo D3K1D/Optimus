@@ -22,15 +22,18 @@
      followup.respond option "simulate.approve" | "simulate.undo"   fixture-only simulated changes
      fixture.summary {reportId}     the mock AI summary (mockAiSummary), only lines whose evidence is in the report
      fixture.setWindowsLanguage {english}   english false simulates Windows in another display language: from then on no
-                                    settingsPath is sent (findings and cards from the next scan; plans and operations at once) */
+                                    settingsPath is sent (findings and cards from the next scan; plans and operations at once)
+     fixture.setWindowsLanguage {locale}    the same by language tag ("de-DE"); the page writes dates, counts and sizes in it */
 (function (root) {
   'use strict';
 
   var STORE_KEY = 'ot.fixture.v1';
-  var REPORT_OPERATIONS = ['crash', 'scan', 'fix', 'benchmark', 'ai', 'action', 'script', 'bench', 'ai_task', 'checkup', 'research'];
+  var REPORT_OPERATIONS = ['crash', 'scan', 'fix', 'benchmark', 'ai', 'action', 'bench', 'ai_task', 'checkup', 'research'];
   var SETTINGS_CATALOG = ['windowsdefender://threat', 'windowsdefender://network', 'ms-settings:windowsdefender', 'ms-settings:startupapps',
     'ms-settings:powersleep', 'ms-settings:storagesense', 'ms-settings:appsfeatures', 'ms-settings:privacy-feedback',
     'ms-settings:display-advanced', 'ms-settings:display-advancedgraphics', 'ms-settings:personalization-start', 'ms-settings:windowsupdate-history', 'ms-settings:troubleshoot'];
+  // m9 §21 P6: the Windows tools a guide step may open (src/Transport/GuidePlaces.cs Tools; shell.openTool).
+  var GUIDE_TOOLS = ['device_manager', 'event_viewer', 'disk_management', 'task_manager', 'services', 'reliability_monitor'];
   // Design v59 (ReportsMore): each Windows page as Windows 11 names it in English. The host sends it as settingsPath beside
   // every settingsUri / manualUri (findings, cards, plans, operations) only when Windows' display language is English;
   // a page with no path here gets none. The fixture's one table (adapter-fixture-actions.js reads it through ctx).
@@ -105,6 +108,48 @@
    * @param {{fixture?:object, fixtureUrl?:string, extras?:object, extrasUrl?:string, storage?:Storage, timeScale?:number}} opts
    * @returns {import('./backend.js').Backend}
    */
+  /* m9 §20.3 (Followups.EndsInQuestion / IsQuestion): a card asks the user a question when its text (report cards), or its
+     title or reason (AI-added and check-up cards), ends in a question mark of any script once trailing whitespace, exclamation marks, quotes,
+     closing brackets, format characters and combining marks are skipped. One UTF-16 unit at a time, as the host. */
+  var QUESTION_MARKS = '?？﹖︖؟;፧⸮‽⁇⁈⁉❓❔';
+  var QUESTION_SKIP = /[\s\u0085"'`!！\p{Pe}\p{Pf}\p{Pi}\p{Cf}\p{Mn}\p{Me}]/u;
+  function endsInQuestion(text) {
+    if (typeof text !== 'string' || !text) return false;
+    for (var i = text.length - 1; i >= 0; i--) {
+      var ch = text.charAt(i);
+      if (QUESTION_SKIP.test(ch)) continue;
+      return QUESTION_MARKS.indexOf(ch) >= 0;
+    }
+    return false;
+  }
+  function isQuestion(card) {
+    return card.origin === 'ai' ? endsInQuestion(card.title) || endsInQuestion(card.why != null ? card.why : card.text) : endsInQuestion(card.text);
+  }
+
+  /* m9 §20.4 (ResearchPolicy.IsThreat and Followups.CheckResolve): a finding the host treats as a threat (a threat rule's, one
+     citing a threat record, or one whose cited file a threat record of the report names), or a security finding of the
+     highest severity, is never Resolved. → the refusal reason ('threat' | 'highest_severity') or null. */
+  var THREAT_RULES = ['av.active_threat'];
+  function fileName(p) { var s = String(p), i = Math.max(s.lastIndexOf('\\'), s.lastIndexOf('/')); return i >= 0 ? s.slice(i + 1) : s; }
+  function resolveVeto(report, finding) {
+    if (THREAT_RULES.indexOf(finding.ruleId) >= 0) return 'threat';
+    var threats = {}, cited = finding.evidenceIds || [];
+    (report.evidence || []).forEach(function (e) {
+      var v = e && e.value;
+      if (v && Array.isArray(v.resourceFiles)) v.resourceFiles.forEach(function (n) { if (typeof n === 'string' && fileName(n).trim()) threats[fileName(n).trim().toLowerCase()] = true; });
+    });
+    var hit = (report.evidence || []).some(function (e) {
+      var v = e && e.value;
+      if (!v || cited.indexOf(e.id) < 0) return false;
+      if (Array.isArray(v.resourceFiles) && v.resourceFiles.length) return true;
+      var image = typeof v.payload === 'string' && v.payload ? v.payload : typeof v.image === 'string' ? v.image : null;
+      return !!image && !!threats[fileName(image).trim().toLowerCase()];
+    });
+    if (hit) return 'threat';
+    if (finding.category === 'security' && finding.severity === 'critical') return 'highest_severity';
+    return null;
+  }
+
   function createFixtureAdapter(opts) {
     opts = opts || {};
     var storage = opts.storage || null;
@@ -205,7 +250,7 @@
     }
 
     /* ---------- dispositions (stored by fingerprint or rule, so they carry into later scans) ---------- */
-    function activeDisp(d) { return d && (d.status === 'ignored' || d.status === 'intended' || !d.expiresAt || Date.parse(d.expiresAt) > Date.now()) ? d : null; }
+    function activeDisp(d) { return d && (d.status === 'ignored' || d.status === 'intended' || d.status === 'resolved' || !d.expiresAt || Date.parse(d.expiresAt) > Date.now()) ? d : null; }
     function dispositionFor(f) { return activeDisp(S.dispositions.fingerprint[f.fingerprint]) || activeDisp(S.dispositions.rule[f.ruleId]) || null; }
 
     /* ---------- views ---------- */
@@ -235,7 +280,35 @@
       card.noteBy = card.note ? card.noteBy || null : null;
       // m9 §17.3: the card's Fix for me state, derived on read (null: none, the card is in its normal state).
       card.fix = actions && actions.fix ? actions.fix.derive(cid) : null;
+      card.question = S.plainCards ? false : isQuestion(card); // m9 §20.3: derived on read from the card's own text (fixture.setQuestions)
+      card.resolvable = !resolveCheck(fu, cid).refusal; // m9 §20.4: the card offers Resolved
+      // m9 §21 P6: what the AI found, its explanation and its guide (with the last Check again opinion), as the host's View.
+      card.found = agent && agent.__foundView ? agent.__foundView(c) : null;
+      card.explanation = agent && agent.__aiPartView ? agent.__aiPartView(c.explanation) : null;
+      card.aiGuide = agent && agent.__aiPartView ? agent.__aiPartView(c.aiGuide, c.recheck) : null;
+      delete card.recheck;
       return card;
+    }
+    // m9 §20.4 (Followups.CheckResolve): {refusal: reason|null, finding: the finding to dispose|null (a card without one just
+    // leaves), by: who concluded it}. The card's current fix attempt must carry the AI's opinion nothing_to_fix.
+    function resolveCheck(fu, cid) {
+      var c = fu.cards[cid], a = actions && actions.fix ? actions.fix.current(cid) : null;
+      var op = a && a.opinion;
+      if (!op || op.outcome !== 'nothing_to_fix') return { refusal: 'no_opinion', finding: null, by: null };
+      // Every finding the card refers to (findingId and findingIds) is vetoed first, AI cards included; only a card with
+      // no finding reference just leaves.
+      var refs = [].concat(c.findingId ? [c.findingId] : [], Array.isArray(c.findingIds) ? c.findingIds : [])
+        .filter(function (x, k, all) { return typeof x === 'string' && x && all.indexOf(x) === k; });
+      var rep = S.reports[fu.reportId], first = null;
+      for (var k = 0; k < refs.length; k++) {
+        var f = rep && rep.findings.filter(function (x) { return x.id === refs[k]; })[0];
+        if (!f) return { refusal: 'not_found', finding: null, by: op.by, id: refs[k] };
+        var veto = resolveVeto(rep, f);
+        if (veto) return { refusal: veto, finding: f, by: op.by };
+        if (refs[k] === c.findingId) first = f;
+      }
+      if (c.origin === 'ai' || !c.findingId) return { refusal: null, finding: null, by: op.by };
+      return { refusal: null, finding: first, by: op.by };
     }
     // v1.4: the visible card plus up to two upcoming ones.
     function followupView(fu) {
@@ -518,6 +591,19 @@
           decided.status = 'restored';
         } else {
           if (!visible) throw rpcError(-32013, 'invalid_state', { reason: 'not_visible_card' });
+          if (opt === 'resolved') {
+            // m9 §20.4: the user accepts the AI's conclusion. A report card's finding gets the cross-scan disposition resolved
+            // (finding scope, no expiry, by the AI's label); a card without a finding just leaves, as Ignore does.
+            var rc = resolveCheck(fu, cid);
+            if (rc.refusal === 'not_found') throw rpcError(-32001, 'not_found', { kind: 'finding', id: rc.id });
+            if (rc.refusal) throw rpcError(-32013, 'invalid_state', { reason: rc.refusal });
+            if (rc.finding) S.dispositions.fingerprint[rc.finding.fingerprint] = { status: 'resolved', scope: 'finding', expiresAt: null, by: rc.by || null };
+            fu.queue = fu.queue.filter(function (x) { return x !== cid; });
+            fu.decisions = fu.decisions.filter(function (d) { return d.cardId !== cid; })
+              .concat([{ cardId: cid, findingId: card.findingId, status: rc.finding ? 'resolved' : 'ignored', title: card.title }]);
+            fu.revision += 1;
+            return followupView(fu);
+          }
           // Later leaves the deck for this report (restorable); a new scan builds a fresh deck, as the host does.
           if (opt === 'ignore' || opt === 'done' || opt === 'decline' || opt === 'later' || opt === 'simulate.approve') {
             var status = { ignore: 'ignored', done: 'done', decline: 'declined', later: 'later', 'simulate.approve': 'verified' }[opt];
@@ -569,7 +655,12 @@
       hit.sort(function (a, b) { return fu.cards[a].findingId === f.id ? -1 : fu.cards[b].findingId === f.id ? 1 : 0; });
       hit.slice().reverse().forEach(function (cid) {
         var dec = fu.decisions.filter(function (x) { return x.cardId === cid; })[0];
-        if (dec && (dec.status === 'ignored' || dec.status === 'snoozed' || dec.status === 'intended')) {
+        if (dec && (dec.status === 'ignored' || dec.status === 'snoozed' || dec.status === 'intended' || dec.status === 'resolved')) {
+          // Design v96: back from resolved it is a plain card: its attempt ends and its opinion and note go, as the host.
+          if (dec.status === 'resolved') {
+            if (actions && actions.fix && actions.fix.dismissEnded) actions.fix.dismissEnded(cid);
+            ['note', 'noteBy', 'noteTaskId', 'noteTainted'].forEach(function (k) { delete fu.cards[cid][k]; });
+          }
           fu.decisions = fu.decisions.filter(function (x) { return x !== dec; });
           fu.queue = [cid].concat(fu.queue.filter(function (x) { return x !== cid; }));
         }
@@ -695,6 +786,11 @@
         if (SETTINGS_CATALOG.indexOf(p.uri) < 0) throw rpcError(-32602, 'invalid params', { field: 'uri' });
         return { opened: false };
       },
+      // m9 §21 P6: a guide step's Windows tool (GuidePlaces.Tools); shell-handled on the desktop, here only checked.
+      'shell.openTool': function (p) {
+        if (!p || Object.keys(p).length !== 1 || GUIDE_TOOLS.indexOf(p.tool) < 0) throw rpcError(-32602, 'invalid params', { field: 'tool' });
+        return { opened: false };
+      },
       // Report a problem (protocol-v1 §9, shell-handled on the desktop). A canned report; the browser opens nothing.
       'shell.problemReport': function (p) {
         p = p || {};
@@ -743,8 +839,30 @@
         return { state: backendState, detail: backendDetail };
       },
       'fixture.setWindowsLanguage': function (p) {
-        S.windowsEnglish = !(p && p.english === false);
-        return { english: S.windowsEnglish };
+        // m9 §20.7: {locale} also names the language the page writes dates, counts and sizes in (windowsLocale()).
+        var loc = p && typeof p.locale === 'string' && p.locale ? p.locale : null;
+        S.windowsLocale = loc;
+        S.windowsEnglish = loc ? /^en\b/i.test(loc) : !(p && p.english === false);
+        return { english: S.windowsEnglish, locale: loc };
+      },
+      // Browser-check hooks (fixture only, as the app tests' plainCards and gate):
+      //   fixture.setQuestions {plain}   plain true: no card is marked question, so open cards show Fix for me (not Yes / No)
+      //   fixture.holdNext {method}      the next call of that method waits until fixture.release {method}
+      //   fixture.answerNext {method, result}   the next call of that method answers result instead (nothing else changes)
+      'fixture.setQuestions': function (p) { S.plainCards = !!(p && p.plain); return { plain: S.plainCards }; },
+      'fixture.holdNext': function (p) {
+        if (!p || typeof p.method !== 'string' || p.method.indexOf('fixture.') === 0) throw rpcError(-32602, 'invalid params', { field: 'method' });
+        gates[p.method] = { hold: true, waiting: [] }; return { held: p.method };
+      },
+      'fixture.release': function (p) {
+        var g = p && gates[p.method]; delete gates[p && p.method];
+        var n = g && g.waiting ? g.waiting.length : 0;
+        if (g && g.waiting) g.waiting.forEach(function (go) { go(); });
+        return { released: n };
+      },
+      'fixture.answerNext': function (p) {
+        if (!p || typeof p.method !== 'string' || p.method.indexOf('fixture.') === 0) throw rpcError(-32602, 'invalid params', { field: 'method' });
+        gates[p.method] = { answer: p.result === undefined ? null : clone(p.result) }; return { answers: p.method };
       },
       'fixture.summary': function (p) {
         var sc = S.scans[getReport(p.reportId).scanId];
@@ -757,6 +875,7 @@
     var makeActions = (root.OptTool && root.OptTool.createFixtureActions) || (typeof require === 'function' ? require('./adapter-fixture-actions.js').createFixtureActions : null);
     var actions = makeActions ? makeActions({ state: function () { return S; }, emit: emit, later: later, stop: stop, H: H, sha256: sha256, withIdem: withIdem, getReport: getReport,
       rpcError: rpcError, clone: clone, randomHex: randomHex, save: save, settingsPath: settingsPath,
+      adminReleased: opts.adminReleased, // m9 §20.10: tests pin the release switch (null: the mirrored constant)
       ruleOf: function (findingId) {
         for (var id in S.reports) { var f = S.reports[id].findings.filter(function (x) { return x.id === findingId; })[0]; if (f) return F.rules.filter(function (r) { return r.ruleId === f.ruleId; })[0] || null; }
         return null;
@@ -773,7 +892,9 @@
     var makeAgent = (root.OptTool && root.OptTool.createFixtureAgent) || (typeof require === 'function' ? require('./adapter-fixture-agent.js').createFixtureAgent : null);
     var agent = makeAgent ? makeAgent({ state: function () { return S; }, fixture: function () { return F; }, emit: emit, later: later, stop: stop, H: H,
       withIdem: withIdem, getReport: getReport, rpcError: rpcError, clone: clone, randomHex: randomHex, save: save,
+      settingsCatalog: SETTINGS_CATALOG,   // m9 §21 P6: guide_card's open places (with the tools)
       manual: function () { return !!(S && S.agent && S.agent.manual); }, actions: actions,
+      dispositionFor: function (f) { return clone(dispositionFor(f)); },
       research: function () { return research; },
       benchRun: function (runId) { var b = S && S.bench; return b && b.runs[runId] ? clone(b.runs[runId]) : null; } }) : null;
     if (agent) Object.keys(agent).forEach(function (k) { if (k.indexOf('__') !== 0) METHODS[k] = agent[k]; });
@@ -786,10 +907,20 @@
       open: opts.openUrl || (root.document && typeof root.open === 'function' ? function (u) { root.open(u, '_blank', 'noopener,noreferrer'); } : null) }) : null;
     if (research) Object.keys(research.methods).forEach(function (k) { METHODS[k] = research.methods[k]; });
 
+    // m9 §20.7: storage.tree on storage cards (adapter-fixture-storage.js), with an invented sample tree.
+    var makeStorage = (root.OptTool && root.OptTool.createFixtureStorage) || (typeof require === 'function' ? require('./adapter-fixture-storage.js').createFixtureStorage : null);
+    var folderTree = makeStorage ? makeStorage({ state: function () { return S; }, rpcError: rpcError, save: save }) : null;
+    if (folderTree) Object.keys(folderTree.methods).forEach(function (k) { METHODS[k] = folderTree.methods[k]; });
+
+    // fixture.holdNext / fixture.answerNext: one call of a method held until fixture.release, or answered with a set result.
+    var gates = {};
     function call(method, params) {
       return ready.then(function () {
         var fn = METHODS[method];
         if (!fn) throw rpcError(-32601, 'method not found', { method: method });
+        var g = gates[method];
+        if (g && 'answer' in g) { delete gates[method]; return g.answer; }
+        if (g && g.hold) return new Promise(function (go) { g.waiting.push(go); }).then(function () { return fn(params || {}); });
         return fn(params || {});
       }).then(function (res) { save(); return clone(res); });
     }
@@ -803,12 +934,18 @@
       onState: function (fn) { return sub(stateFns, fn); },
       state: function () { return backendState; },
       detail: function () { return backendDetail; },
-      reset: function () { Object.keys(timers).forEach(stop); S = fresh(); save(); }
+      reset: function () { Object.keys(timers).forEach(stop); S = fresh(); save(); },
+      // The Windows display language the fixture simulates (fixture.setWindowsLanguage {locale}); null: the page's own.
+      windowsLocale: function () { return (S && S.windowsLocale) || null; }
     };
   }
 
   createFixtureAdapter.SETTINGS_CATALOG = SETTINGS_CATALOG;
+  createFixtureAdapter.GUIDE_TOOLS = GUIDE_TOOLS;
   createFixtureAdapter.SETTINGS_PATHS = SETTINGS_PATHS;
+  createFixtureAdapter.endsInQuestion = endsInQuestion;
+  createFixtureAdapter.isQuestion = isQuestion;
+  createFixtureAdapter.resolveVeto = resolveVeto;
   if (root) { root.OptTool = root.OptTool || {}; root.OptTool.createFixtureAdapter = createFixtureAdapter; }
   if (typeof module !== 'undefined' && module.exports) module.exports = { createFixtureAdapter: createFixtureAdapter };
 })(typeof window !== 'undefined' ? window : globalThis);

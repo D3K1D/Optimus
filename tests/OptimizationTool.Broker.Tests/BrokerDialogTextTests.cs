@@ -1,17 +1,36 @@
 using System.Windows.Forms;
 using OptimizationTool.Engine.Actions;
-using OptimizationTool.Engine.Actions.Scripts.Guard;
 
 namespace OptimizationTool.Broker.Tests;
 
 /// <summary>
-/// The helper's "Administrator changes" window and its script variant (design README "Windows dialogs", v57, v62): words and order
+/// The helper's "Administrator changes" window (design README "Windows dialogs", v57, v62): words and order
 /// from the views, Esc/Enter as Cancel. The windows are built but never shown.
 /// </summary>
 public sealed class BrokerDialogTextTests
 {
     private static BrokerConfirmStep S(int n, string label, string target = "Public network", bool irr = false, bool loss = false, bool repair = false, params string[] badges) =>
         new(n, label, target, [new PlanRow("Firewall on public networks", "Off", "On"), new PlanRow("Profile", "Public", "Public")], badges, irr, loss, repair);
+
+    [Fact]
+    public void The_read_window_for_checks_and_commands_together_asks_to_read_and_run_and_keeps_the_commands_lines()
+    {
+        // Design v108 "Administrator checks", item 0 ("Checks and commands together"): its own heading (2 or more items, no
+        // singular); the line under it, the commands' closing line and Run stay as they are.
+        var mixed = new BrokerReadView([new("Defender detection history", "Threats Defender found.", null), new(null, "Why", "Get-BitLockerVolume")]);
+        Assert.Equal(
+        [
+            (BrokerLineKind.Heading, "Read and run these as administrator?"),
+            (BrokerLineKind.Explanation, "You allowed this in Optimus. Windows asked for permission because these need administrator rights."),
+            (BrokerLineKind.StepName, "Defender detection history"),
+            (BrokerLineKind.Row, "Threats Defender found."),
+            (BrokerLineKind.Command, "Get-BitLockerVolume"),
+            (BrokerLineKind.Reason, "Why"),
+            (BrokerLineKind.Notice, "They only read. Nothing on your PC is changed. The results go to Optimus and may be shown to the AI you use."),
+        ], mixed.Lines().Select(l => (l.Kind, l.Text)));
+        Assert.Equal("Run", mixed.AcceptText);
+        Assert.Equal("Read and run these as administrator?", BrokerReadView.MixedHeading);
+    }
 
     [Fact]
     public void The_window_reads_heading_explanation_then_each_step()
@@ -59,34 +78,6 @@ public sealed class BrokerDialogTextTests
         Assert.Equal("Steps 1 and 3 may lose unsaved work.", BrokerConfirmView.RedLine([(1, false, true), (2, false, false), (3, false, true)]));
         Assert.Null(BrokerConfirmView.RedLine([(1, false, false), (2, false, false)]));
         Assert.DoesNotContain(new BrokerConfirmView([S(1, "A"), S(2, "B")], false).Lines(), l => l.Kind == BrokerLineKind.Red);
-    }
-
-    [Fact]
-    public void The_script_variant_reads_its_heading_fixed_line_and_found_by_optimus()
-    {
-        var view = new BrokerScriptView("Stop-Service Spooler\r\n", 1, [new GuardFinding("stops_service", 1, "Stops a Windows service")], BypassesPolicy: true);
-        Assert.Equal(
-        [
-            "Run this script as administrator?",
-            "Optimus can’t check what a script does and can’t undo it. No warning here doesn’t mean it is safe.",
-            "Runs even though scripts are normally off on this PC.",
-            "Found by Optimus:",
-            "Line 1: stops a Windows service",
-        ], view.HeaderLines().Select(l => l.Text));
-        var plain = new BrokerScriptView("Get-Date\r\n", 1, [], BypassesPolicy: false);
-        Assert.Equal(["Run this script as administrator?", BrokerScriptView.FixedLine], plain.HeaderLines().Select(l => l.Text));
-        Assert.Equal("Optimus · Administrator changes", BrokerScriptView.TitleBar);
-    }
-
-    [Fact]
-    public void The_script_variant_ends_with_the_red_line_before_the_tick_and_runs_with_Run()
-    {
-        var view = new BrokerScriptView("Get-Date\r\n", 1, [], BypassesPolicy: true);
-        Assert.Equal([(BrokerLineKind.Red, "Can’t be undone")], view.FooterLines().Select(l => (l.Kind, l.Text)));
-        Assert.Contains("Runs even though scripts are normally off on this PC.", view.HeaderLines().Select(l => l.Text));
-        Assert.Equal(("Cancel", "Run", "I understand this can’t be undone"), (BrokerScriptView.CancelText, BrokerScriptView.RunText, BrokerScriptView.TickText));
-        Assert.Equal("Apply", BrokerConfirmView.ApplyText); // administrator changes keep Apply
-        Assert.True(view.NeedsTick);
     }
 
     private sealed class NoTool : OptimizationTool.Windows.Actions.Repair.IRepairTool
@@ -137,17 +128,40 @@ public sealed class BrokerDialogTextTests
         Assert.False(confirm.ApplyButton.Enabled);
         Assert.False(confirm.TickBox!.Checked);
         Assert.Equal(BrokerConfirmView.TickText, confirm.TickBox.Text);
-
-        using var script = new BrokerScriptWindow.ScriptForm(new BrokerScriptView("Get-Date\r\n", 1, [], false));
-        Assert.Equal(BrokerScriptView.TitleBar, script.Text);
-        Assert.Same(script.CancelButton_, script.AcceptButton);
-        Assert.Same(script.CancelButton_, script.CancelButton);
-        Assert.Equal(("Cancel", "Run"), (script.CancelButton_.Text, script.ApplyButton.Text)); // design v62: Run for a script
-        Assert.False(script.TickBox.Checked);
-        // the red "Can’t be undone" after the script box and before the tick
-        var order = script.Controls[0].Controls.Cast<Control>().ToList();
-        var box = order.FindIndex(c => c is TextBox);
-        var red = order.FindIndex(c => c is Label && c.Text == "Can’t be undone");
-        Assert.True(box >= 0 && box < red && red < order.IndexOf(script.TickBox), string.Join(" | ", order.Select(c => c.GetType().Name + ":" + c.Text)));
     });
+
+    [Fact]
+    public void Every_command_box_holds_the_whole_command_is_sized_by_measuring_and_can_always_scroll() => RunSta(() =>
+    {
+        // §21 review C6: no characters-per-line guess; nothing cut. Built, never shown.
+        using var font = new System.Drawing.Font("Consolas", 9.5f);
+        var oneLine = "Get-Date";
+        var wide = string.Concat(Enumerable.Repeat("W", 120)); // wider than its box: wraps where a 58-per-line guess said 3 lines
+        var unbroken = string.Concat(Enumerable.Repeat("Remove-Item-C:\\x\\", 400)); // 6800 characters, no space
+        var tall = string.Join("\n", Enumerable.Range(1, 30).Select(i => "line " + i));
+        Assert.Equal(1, CommandBox.LinesFor(oneLine, font, 470));
+        Assert.True(CommandBox.LinesFor(wide, font, 470) > CommandBox.LinesFor(oneLine, font, 470));
+        Assert.True(CommandBox.LinesFor(tall, font, 470) >= 30);
+        foreach (var text in new[] { oneLine, wide, unbroken, tall })
+        {
+            using var plan = BrokerPlanWindow.PlanForm.CommandBox(text);
+            Assert.Equal(text.ReplaceLineEndings("\r\n"), plan.Text); // every character
+            Assert.Equal(ScrollBars.Vertical, plan.ScrollBars); // always scrollable
+            Assert.True(plan.WordWrap && plan.ReadOnly && plan.TabStop);
+            Assert.True(plan.Height <= CommandBox.MaxLines * plan.Font.Height + 8);
+        }
+        using var small = BrokerPlanWindow.PlanForm.CommandBox(oneLine);
+        using var big = BrokerPlanWindow.PlanForm.CommandBox(wide);
+        Assert.True(big.Height > small.Height);
+        // The run-anyway window and the read window use the same box.
+        using var run = new BrokerPlanWindow.RunAnywayForm(new BrokerRunAnywayView(5, "Install the driver", unbroken, false));
+        Assert.Equal(BrokerRunAnywayView.TitleBar, run.Text);
+        Assert.Contains(Descendants(run).OfType<TextBox>(), b => b.Text == unbroken && b.ScrollBars == ScrollBars.Vertical);
+        Assert.Contains(Descendants(run).OfType<Button>(), b => b.Text == BrokerRunAnywayView.RunText);
+        Assert.Same(run.CancelButton, run.AcceptButton); // Enter and Esc both cancel
+        using var read = new BrokerReadWindow.ReadForm(new BrokerReadView([new(null, "Why", unbroken)]));
+        Assert.Contains(Descendants(read).OfType<TextBox>(), b => b.Text == unbroken && b.ScrollBars == ScrollBars.Vertical);
+    });
+
+    private static IEnumerable<Control> Descendants(Control c) => c.Controls.Cast<Control>().SelectMany(x => Descendants(x).Prepend(x));
 }

@@ -217,7 +217,7 @@ public sealed class M5ChatTests : IDisposable
         Assert.True(Guid.TryParse(first.Arguments[^1], out _));
         Assert.DoesNotContain(first.Arguments, a => a.Contains("Look over", StringComparison.Ordinal));
         Assert.NotNull(ProcessCommand.ForCli(first.CliPath, first.Arguments, @"C:\Windows")); // the .cmd line builder accepts every token
-        Assert.StartsWith("[prompt-v11]", File.ReadAllText(Path.Combine(runDir, "system.md")));
+        Assert.StartsWith("[prompt-v15]", File.ReadAllText(Path.Combine(runDir, "system.md")));
         Assert.False(File.Exists(Path.Combine(runDir, "mcp.json"))); // the token file goes with the run
         Assert.Contains("The user uses this PC for: Gaming. Goals: Improve PC performance.", first.StandardInput);
         Assert.Contains($"Current report {reportId}:", first.StandardInput);
@@ -276,7 +276,7 @@ public sealed class M5ChatTests : IDisposable
         Assert.Equal("failed", failed.Str("status"));
         Assert.Equal("auth", failed.Str("code"));
         Assert.Equal("error/signed_out", State(await Entry(c, "claude_code_mcp")));
-        Assert.Equal(8, /* m9 §17.6: no num_turns reported: the reserved allowance */ (await c.Call("agent.get", new JsonObject { ["taskId"] = taskId }))["used"]!["turns"]!.GetValue<long>());
+        Assert.Equal(16, /* m9 §17.6, §21.11 item 8: no num_turns reported: the reserved allowance */ (await c.Call("agent.get", new JsonObject { ["taskId"] = taskId }))["used"]!["turns"]!.GetValue<long>());
     }
 
     [Fact]
@@ -418,7 +418,7 @@ public sealed class M5ChatTests : IDisposable
         // The cancelled run counted as a turn with its tokens, and its session was kept: the next ask resumed it.
         await Idle(host);
         var task = await c.Call("agent.get", new JsonObject { ["taskId"] = taskId });
-        Assert.Equal(16, /* m9 §17.6: two runs, each its reserved allowance */ task["used"]!["turns"]!.GetValue<long>());
+        Assert.Equal(32, /* m9 §17.6, §21.11 item 8: two runs, each its reserved allowance */ task["used"]!["turns"]!.GetValue<long>());
         Assert.Equal(3, task["used"]!["outputTokens"]!.GetValue<long>());
         Assert.Equal(session, task.Str("clientSession"));
         Assert.Equal(["--resume", session], cli.Launches[1].Arguments.TakeLast(2));
@@ -469,11 +469,11 @@ public sealed class M5ChatTests : IDisposable
         Assert.Equal("failed", failed.Str("status"));
         Assert.Equal("revoked", failed.Str("code"));
 
-        // An active task does become exhausted, with the run's note.
+        // An active task does become exhausted; the ask ends as runaway protection (m9 §21.11 item 8: too_many_commands).
         var live = (await AgentSetup.StartTask(c, reportId)).Str("taskId");
         host.Server.Engine.Agent.Exhaust(live, "turn-000000000002", 3);
         Assert.Equal("exhausted", (await c.Call("agent.get", new JsonObject { ["taskId"] = live })).Str("status"));
-        Assert.Contains("used all of its turns", (await AgentSetup.TaskEvent(c, live, "agent.message"))["payload"].Str("text"));
+        Assert.Equal(AgentService.TooManyCommands, (await AgentSetup.TaskEvent(c, live, "agent.turn", p => p.Str("status") == "failed"))["payload"].Str("code"));
     }
 
     [Fact]
@@ -529,7 +529,7 @@ public sealed class M5ChatTests : IDisposable
         Assert.Equal("cancelled", (await Answer(c, taskId)).Turn.Str("code"));
         await Idle(host);
         var task = await c.Call("agent.get", new JsonObject { ["taskId"] = taskId });
-        Assert.Equal(8, /* m9 §17.6: the reserved allowance */ task["used"]!["turns"]!.GetValue<long>());
+        Assert.Equal(16, /* m9 §17.6, §21.11 item 8: the reserved allowance */ task["used"]!["turns"]!.GetValue<long>());
         Assert.Equal(session, task.Str("clientSession"));
     }
 
@@ -582,7 +582,7 @@ public sealed class M5ChatTests : IDisposable
         Assert.StartsWith("The user uses this PC for:", firstAsk);
         Assert.Contains($"Current report {reportId}:", firstAsk);
         Assert.DoesNotContain("fnd-", firstAsk); // no findings list (m5 §4)
-        Assert.StartsWith("[prompt-v11]", provider.Requests.First().System);
+        Assert.StartsWith("[prompt-v15]", provider.Requests.First().System);
         Assert.Contains(provider.Requests.First().Tools, t => t.Name == "add_card");
 
         await Idle(host);

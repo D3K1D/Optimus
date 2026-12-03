@@ -60,18 +60,21 @@ const noop = () => {};
 
 /* ---------- pure: card.fix → FixPanel ---------- */
 const FIXMAP = { working: 'working', waiting_checks: 'checks', checking: 'checksRunning', plan_ready: 'plan', running: 'applying', fixed: 'verified',
-  done_reduced: 'doneLeftOut', partly_fixed: 'partial', finished: 'finished', failed: 'failed', unclear: 'unclear', stopped: 'scriptOnly', blocked: 'blocked',
+  done_reduced: 'doneLeftOut', partly_fixed: 'partial', finished: 'finished', failed: 'failed', unclear: 'unclear', stopped: 'stopped', blocked: 'blocked',
   needs_you: 'needsYou', nothing_to_fix: 'nothing', no_fix: 'noFix' };
+// m9 §21 phase 4 (U1): needs_scripts (still in the schema) has no panel any more: the card's normal state.
+const GONE = ['needs_scripts'];
 test('fixPanelState: every card.fix state of fix.schema.json maps onto a FixPanel state; null is the card’s normal state', () => {
   const schema = JSON.parse(fs.readFileSync(new URL('../../contracts/schemas/fix.schema.json', import.meta.url), 'utf8'));
-  for (const st of schema.$defs.state.enum) assert.ok(st in FIXMAP, st);   // stopped is new on the host (design v82)
-  // scriptOnly (stopped): no design state of its own, the script pointer or no panel.
-  const designed = ['working', 'checks', 'checksRunning', 'plan', 'blocked', 'finished', 'doneLeftOut', 'unclear', 'scriptOnly', 'script', 'applying', 'verified', 'partial', 'failed', 'needsYou', 'nothing', 'noFix'];
+  for (const st of schema.$defs.state.enum) assert.ok(st in FIXMAP || GONE.includes(st), st);   // stopped is new on the host (design v82)
+  for (const st of GONE) assert.equal(FIX.fixPanelState({ state: st }), null, st);
+  // stopped: no design state of its own, a card-bound checklist or no panel.
+  const designed = ['working', 'checks', 'checksRunning', 'plan', 'blocked', 'finished', 'doneLeftOut', 'unclear', 'stopped', 'applying', 'verified', 'partial', 'failed', 'needsYou', 'nothing', 'noFix'];
   for (const [host, want] of Object.entries(FIXMAP)) {
     const v = FIX.fixPanelState({ state: host });
     assert.equal(v.state, want, host);
     assert.ok(designed.includes(v.state));
-    assert.equal(v.withPlan, ['plan', 'applying', 'verified', 'doneLeftOut', 'partial', 'finished', 'failed', 'unclear', 'scriptOnly'].includes(want), host);
+    assert.equal(v.withPlan, ['plan', 'applying', 'verified', 'doneLeftOut', 'partial', 'finished', 'failed', 'unclear', 'stopped'].includes(want), host);
   }
   assert.equal(FIX.fixPanelState(null), null);
   assert.equal(FIX.fixPanelState({ state: 'something_new' }), null);
@@ -112,8 +115,8 @@ const req = (state, code, extra) => Object.assign({ requestId: 'chk-0123456789ab
   expiresAt: '2026-11-20T10:10:00Z', checks: [{ operationId: 'op-1', id: 'security.defender_history', label: 'Defender detection history · last 30 days', state }] }, extra);
 const CHECK_ROWS = [
   ['awaiting_user', null, {}, ['ask', null, null, false]],
-  ['awaiting_user (cooldown 42 s ahead)', null, { retryAt: new Date(NOW + 41200).toISOString() }, ['wait', null, 42, false]],
-  ['awaiting_user (cooldown passed)', null, { retryAt: new Date(NOW - 10).toISOString() }, ['ask', null, null, false]],
+  // m9 §21 phase 4 (U1): no cooldown; a retryAt an older host may still send changes nothing.
+  ['awaiting_user (a retryAt ahead)', null, { retryAt: new Date(NOW + 41200).toISOString() }, ['ask', null, null, false]],
   ['running', null, {}, ['running', null, null, false]],
   ['complete', null, {}, ['done', null, null, false]],
   ['declined', 'user_declined', {}, ['declined', null, null, false]],
@@ -124,6 +127,13 @@ const CHECK_ROWS = [
   ['failed', 'interrupted', {}, ['failed', 'failed', null, false]],
   ['failed', 'broker_missing', {}, ['failed', 'failed', null, false]],
   ['failed', 'different_admin', {}, ['failed', 'failed', null, false]],
+  // m9 §20.12 / design v93: the host's case (adminCase) is the cause, one sentence everywhere.
+  ['failed', 'broker_missing', { adminCase: 'helperMissing' }, ['failed', 'helperMissing', null, false]],
+  ['failed', 'different_admin', { adminCase: 'otherAccount' }, ['failed', 'otherAccount', null, false]],
+  ['failed', 'malformed', { adminCase: 'internal' }, ['failed', 'internal', null, false]],
+  ['cancelled', 'broker_timeout', { adminCase: 'noStart' }, ['failed', 'noStart', null, false]],
+  ['declined', 'uac_cancelled', { adminCase: 'promptDeclined' }, ['declined', null, null, false]],
+  ['failed', 'broker_missing', { adminCase: 'somethingNew' }, ['failed', 'failed', null, false]],
   ['cancelled', 'permissions', {}, ['cancelled', 'permissions', null, false]],
   ['cancelled', 'ai', {}, ['cancelled', 'ai', null, false]],
   ['cancelled', 'task_ended', { switchedAi: true }, ['cancelled', 'ai', null, false]],
@@ -138,7 +148,7 @@ const CHECK_ROWS = [
 for (const [row, code, extra, [state, cause, secs, unfit]] of CHECK_ROWS) {
   test('checksView: ' + row + (code ? ' / ' + code : ''), () => {
     const v = FIX.checksView(req(row.split(' ')[0], code, extra), NOW);
-    assert.deepEqual([v.state, v.cause, v.secondsLeft, v.unfit], [state, cause, secs, unfit]);
+    assert.deepEqual([v.state, v.cause, v.secondsLeft == null ? null : v.secondsLeft, v.unfit], [state, cause, secs, unfit]);
     assert.deepEqual(v.checks, ['Defender detection history · last 30 days'], 'the host’s labels');
   });
 }
@@ -155,6 +165,7 @@ test('checksView / checksResult (design v83): all read, some unread, none read; 
   assert.deepEqual(FIX.checksResult(req('expired')), { result: 'expired', cause: null });
   assert.deepEqual(FIX.checksResult(req('failed', 'timeout')), { result: 'timeout', cause: 'timeout' });
   assert.deepEqual(FIX.checksResult(req('failed', 'malformed')), { result: 'failed', cause: 'failed' });
+  assert.deepEqual(FIX.checksResult(req('failed', 'malformed', { adminCase: 'internal' })), { result: 'failed', cause: 'internal' });
   assert.deepEqual(FIX.checksResult(req('cancelled', 'stopped')), { result: 'cancelled', cause: 'stopped' });
   assert.deepEqual(FIX.checksResult(req('cancelled', 'admin_unavailable')), { result: 'unavailable', cause: null });
   assert.equal(FIX.checksResult(req('running')), null);
@@ -248,18 +259,14 @@ test('FixPanel working: Stop; checksResult lines (design v82/v83)', () => {
   for (const [res, line] of Object.entries(lines)) assert.ok(text(panel({ state: 'working', checksResult: res })).includes(line), res);
   assert.ok(text(panel({ state: 'working', checksResult: 'cancelled', checksCause: 'stopped' })).includes('Checks cancelled because you stopped Claude.'));
 });
-test('FixPanel checks: ask, wait (Run checks off, seconds), running', () => {
+test('FixPanel checks: ask (no wait any more), running', () => {
   let t = panel({ state: 'checks', checks: ['Defender detection history · last 30 days'], checksState: 'ask', onRunChecks: noop, onDeclineChecks: noop });
   assert.ok(text(t).includes('Claude wants to read these. They need administrator rights.'));
   assert.ok(text(t).includes('Defender detection history · last 30 days'));
   assert.ok(text(t).includes('Nothing is changed. Windows asks first.'));
   assert.deepEqual(buttons(t), ['Not now', 'Run checks']);
-  t = panel({ state: 'checks', checks: ['Disk health'], checksState: 'wait', secondsLeft: 42 });
-  assert.ok(text(t).includes('You said no a moment ago. You can run these in 42 seconds.'));
-  assert.equal(btn(t, 'Run checks').props.disabled, true);
-  assert.equal(!!btn(t, 'Not now').props.disabled, false);
-  t = panel({ state: 'checks', checks: ['Disk health'], checksState: 'wait', secondsLeft: 1 });
-  assert.ok(text(t).includes('in 1 second.'));
+  assert.equal(!!btn(t, 'Run checks').props.disabled, false);
+  assert.ok(!/You can run these in/.test(text(t)));
   t = panel({ state: 'checksRunning', checks: ['Disk health'] });
   assert.ok(text(t).includes('Running checks…'));
   assert.deepEqual(buttons(t), []);
@@ -370,11 +377,16 @@ test('run states in a card keep their badge (applying, verified, partial, failed
 });
 
 /* ---------- permissions ---------- */
-test('permissions: Use administrator rights after Run approved scripts; off by default; disabled with its grey line while not available; the summary', () => {
+test('permissions: Use administrator rights after Make changes you approve; off by default; disabled with its grey line while not available; the summary', () => {
   fresh();
-  let t = render(() => OT.PermissionsPanel({ agent: 'Claude', showScripts: true, skipNote: true, onContinue: noop }));
+  let t = render(() => OT.PermissionsPanel({ agent: 'Claude', skipNote: true, onContinue: noop }));
   const titles = cls(t, 'ot-perm-title').map(text);
-  assert.equal(titles.indexOf('Use administrator rights'), titles.indexOf('Run approved scripts') + 1);
+  // m9 §21.11 item 11 (design CommandPermissions): the model commands' rows, in the design's order.
+  assert.deepEqual(titles, ['Report and measurements', 'PC specs', 'Past reports and benchmarks', 'Share app and device names', 'Names and secrets',
+    'Look around with read-only commands', 'Make changes you approve', 'Use administrator rights', 'Look things up online']);
+  assert.equal(titles.indexOf('Use administrator rights'), titles.indexOf('Make changes you approve') + 1);
+  assert.ok(text(cls(t, 'ot-perm-row').find((r) => text(r).includes('Names and secrets'))).includes('Your name, the PC’s name, passwords and keys stay hidden.'));
+  assert.ok(!text(t).includes('Run approved scripts') && !text(t).includes('Paths, accounts, addresses'));
   const row = cls(t, 'ot-perm-row').find((r) => text(r).includes('Use administrator rights'));
   assert.equal(nodes(row).find((n) => n.type === 'input').props.checked, false);
   fresh();
@@ -393,25 +405,10 @@ test('permissions: Use administrator rights after Run approved scripts; off by d
   assert.ok(text(t).includes('Not available in this version yet'));
   // The summary line.
   const rec = (admin) => ({ version: 1, revision: 1, set: true, see: { specs: true, history: true, names: false }, do: { checks: true, changes: 'fix', scripts: false, web: false, admin } });
-  assert.equal(CS.permissionLine(rec(true), { tools: true, admin: true }), 'Reads your report · runs checks · asks before changes · can ask for administrator rights');
-  assert.equal(CS.permissionLine(rec(true), { tools: true, admin: false }), 'Reads your report · runs checks · asks before changes');
-  assert.equal(CS.permissionLine(rec(false), { tools: true, admin: true }), 'Reads your report · runs checks · asks before changes');
+  // An older host's version 1 record reads the same way (changes fix → change on); the words are the commands model's.
+  assert.equal(CS.permissionLine(rec(true), { tools: true, admin: true }), 'Reads your report · looks around with read-only commands · asks before changes · can ask for administrator rights');
+  assert.equal(CS.permissionLine(rec(true), { tools: true, admin: false }), 'Reads your report · looks around with read-only commands · asks before changes');
+  assert.equal(CS.permissionLine(rec(false), { tools: true, admin: true }), 'Reads your report · looks around with read-only commands · asks before changes');
   assert.equal(CS.permRecord(Object.assign(CS.permToggles(rec(true)), {})).do.admin, true);
   assert.equal(CS.grantFromToggles(CS.permToggles(rec(true)), []).admin, true);
-});
-
-test('design v84: the script pointer, waiting / running / ended, Show script in all three', () => {
-  const want = { waiting: 'Claude wrote a script for this. Read it beside the chat.', running: 'Claude’s script is running. Follow it beside the chat.', ended: 'Claude’s script has ended. See what happened beside the chat.' };
-  for (const [st, line] of Object.entries(want)) {
-    fresh();
-    const t = render(() => OT.FixPanel({ ai: 'Claude', state: 'script', scriptState: st === 'waiting' ? undefined : st, onShowScript: noop }));
-    assert.equal(text(nodes(t).find((n) => has(n, 'ot-fix-line'))), line, st);
-    assert.deepEqual(buttons(t), ['Show script'], st);
-    const spin = nodes(t).some((n) => has(n, 'ot-logo') && has(n, 'is-spinning'));
-    assert.equal(spin, st === 'running', st + ': the turning gears only while it runs');
-  }
-  assert.equal(FIX.scriptPointer({ status: 'awaiting_user' }, null), 'waiting');
-  assert.equal(FIX.scriptPointer({ status: 'approved' }, null), 'running');
-  assert.equal(FIX.scriptPointer({ status: 'running' }, { state: 'running' }), 'running');
-  for (const s of ['completed', 'failed', 'stopped', 'timed_out', 'not_run', 'indeterminate']) assert.equal(FIX.scriptPointer({ status: 'running' }, { state: s }), 'ended', s);
 });

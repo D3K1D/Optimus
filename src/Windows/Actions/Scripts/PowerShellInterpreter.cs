@@ -1,11 +1,9 @@
-using Microsoft.Win32;
-using OptimizationTool.Engine.Actions.Scripts;
 using OptimizationTool.Windows.Security.Common;
 
 namespace OptimizationTool.Windows.Actions.Scripts;
 
 /// <summary>
-/// Windows PowerShell 5.1 for approved scripts (contracts/m9-ai-powers.md §5.4): &lt;system directory&gt;\WindowsPowerShell\
+/// Windows PowerShell 5.1 for command steps and the locked worker: &lt;system directory&gt;\WindowsPowerShell\
 /// v1.0\powershell.exe, the directory from the Windows API (<see cref="Environment.SystemDirectory"/> calls
 /// GetSystemDirectoryW; never an environment variable or PATH), not a reparse point anywhere on its path, and signed by
 /// Microsoft (embedded or catalog) as MpCmdRun is.
@@ -45,7 +43,7 @@ public static class PowerShellInterpreter
     }
 
     /// <summary>
-    /// The child's environment, built from scratch (§5.4; the parser uses the same): system and profile locations from
+    /// The child's environment, built from scratch: system and profile locations from
     /// Windows APIs, PATH = System32, Wbem and the PowerShell folder, PSModulePath = the two system module folders, TEMP/TMP =
     /// the run folder. No inherited variable reaches the child (no profiler, startup hook or module-path injection).
     /// </summary>
@@ -87,15 +85,6 @@ public static class PowerShellInterpreter
         Environment(runFolder, SystemDirectory, System.Environment.GetFolderPath, System.Environment.UserName, System.Environment.UserDomainName,
             System.Environment.MachineName, System.Environment.ProcessorCount, System.Environment.Is64BitOperatingSystem);
 
-    /// <summary>
-    /// Structured arguments (§5.4): -NoProfile -NonInteractive -InputFormat None [-ExecutionPolicy Bypass] -File &lt;path&gt;. Bypass
-    /// only when the local policy would refuse the script (the card said so); never when a Group Policy manages it.
-    /// </summary>
-    public static IReadOnlyList<string> Arguments(string scriptPath, bool bypassPolicy) =>
-    [
-        "-NoProfile", "-NonInteractive", "-InputFormat", "None", .. bypassPolicy ? new[] { "-ExecutionPolicy", "Bypass" } : [], "-File", scriptPath,
-    ];
-
     /// <summary>One command line for CreateProcessW from the interpreter path and the arguments (MSVC argv quoting).</summary>
     public static string CommandLine(string exe, IReadOnlyList<string> args)
     {
@@ -123,40 +112,3 @@ public static class PowerShellInterpreter
     }
 }
 
-/// <summary>
-/// The PowerShell execution policy as it applies to Optimus's run (§5.4). A Group Policy (HKLM or HKCU
-/// SOFTWARE\Policies\Microsoft\Windows\PowerShell, EnableScripts or ExecutionPolicy) → managed: every script is ineligible and
-/// the policy is never weakened. Otherwise the local policy (CurrentUser over LocalMachine; none set means Restricted on
-/// Windows clients) decides whether the run adds -ExecutionPolicy Bypass for its one process.
-/// </summary>
-public sealed class ScriptPolicyReader(Func<RegistryHive, string, string, object?>? read = null) : IScriptPolicy
-{
-    public const string PolicyKey = @"SOFTWARE\Policies\Microsoft\Windows\PowerShell";
-    public const string ShellKey = @"SOFTWARE\Microsoft\PowerShell\1\ShellIds\Microsoft.PowerShell";
-    private readonly Func<RegistryHive, string, string, object?> _read = read ?? ReadRegistry;
-
-    public ScriptPolicyState Read()
-    {
-        foreach (var hive in new[] { RegistryHive.LocalMachine, RegistryHive.CurrentUser })
-            if (_read(hive, PolicyKey, "EnableScripts") is not null || _read(hive, PolicyKey, "ExecutionPolicy") is not null)
-                return new ScriptPolicyState(Managed: true, NeedsBypass: false);
-        var local = _read(RegistryHive.CurrentUser, ShellKey, "ExecutionPolicy") as string;
-        if (string.IsNullOrWhiteSpace(local) || local.Equals("Undefined", StringComparison.OrdinalIgnoreCase))
-            local = _read(RegistryHive.LocalMachine, ShellKey, "ExecutionPolicy") as string;
-        var effective = string.IsNullOrWhiteSpace(local) || local.Equals("Undefined", StringComparison.OrdinalIgnoreCase) ? "Restricted" : local.Trim();
-        var allows = effective.Equals("RemoteSigned", StringComparison.OrdinalIgnoreCase) || effective.Equals("Unrestricted", StringComparison.OrdinalIgnoreCase)
-                     || effective.Equals("Bypass", StringComparison.OrdinalIgnoreCase);
-        return new ScriptPolicyState(Managed: false, NeedsBypass: !allows);
-    }
-
-    private static object? ReadRegistry(RegistryHive hive, string key, string name)
-    {
-        try
-        {
-            using var root = RegistryKey.OpenBaseKey(hive, RegistryView.Registry64);
-            using var k = root.OpenSubKey(key, writable: false);
-            return k?.GetValue(name);
-        }
-        catch (Exception ex) when (ex is System.Security.SecurityException or UnauthorizedAccessException or IOException) { return "unreadable"; }
-    }
-}

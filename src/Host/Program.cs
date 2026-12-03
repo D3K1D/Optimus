@@ -11,9 +11,9 @@ using OptimizationTool.Transport.Logging;
 using OptimizationTool.Windows;
 
 // OptimizationTool.Host [--data-dir <path>] [--pipe-name <name>] [--source windows|fixture] [--fixture-speed <factor>]
-//                       [--sample-seconds <n>] [--idle-exit-seconds <n>] [--dev-allow-any-client] [--enable-firewall-handler] [--enable-admin-actions] [--enable-elevated-scripts] [--dev-log]
+//                       [--sample-seconds <n>] [--idle-exit-seconds <n>] [--dev-allow-any-client] [--enable-firewall-handler] [--enable-admin-actions] [--dev-log]
 const string Usage = "Usage: OptimizationTool.Host [--data-dir <path>] [--pipe-name <name>] [--source windows|fixture] "
-    + "[--fixture-speed <factor>] [--sample-seconds <n>] [--idle-exit-seconds <n>] [--dev-allow-any-client] [--enable-firewall-handler] [--enable-admin-actions] [--enable-elevated-scripts] [--dev-log]";
+    + "[--fixture-speed <factor>] [--sample-seconds <n>] [--idle-exit-seconds <n>] [--dev-allow-any-client] [--enable-firewall-handler] [--enable-admin-actions] [--dev-log]";
 var dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OptimizationTool");
 var pipeName = PipeNames.ForCurrentSession();
 var source = "windows";
@@ -23,7 +23,6 @@ var idleSeconds = 120.0;
 var devAllowAnyClient = false;
 var enableFirewallHandler = false;
 var enableAdminActions = false; // m9 D6: administrator actions added in M9 stay off until the VM pass
-var enableElevatedScripts = false; // m9 §5.4, D6: elevated scripts need this AND --enable-admin-actions
 
 for (var i = 0; i < args.Length; i++)
 {
@@ -39,7 +38,6 @@ for (var i = 0; i < args.Length; i++)
         case "--dev-allow-any-client" or "--dev-allow-any-agent": devAllowAnyClient = true; break; // old name kept as an alias
         case "--enable-firewall-handler": enableFirewallHandler = true; break;
         case "--enable-admin-actions": enableAdminActions = true; break;
-        case "--enable-elevated-scripts": enableElevatedScripts = true; break;
         case DevLogSwitch.Argument: break; // read by DevLogSwitch below
         default:
             Console.Error.WriteLine($"Unknown argument {args[i]}.");
@@ -53,13 +51,19 @@ if (source is not ("windows" or "fixture") || sampleSeconds <= 0)
     return 64;
 }
 
+// m9 §20.7: cloud placeholders visible to this process before anything reads the user's folders (the folder check, the
+// tree, files.recycle); Windows refusing it is ignored.
+var placeholders = source != "windows" ? "skipped" : OptimizationTool.Windows.Storage.PlaceholderMode.Expose() ? "exposed" : "not_exposed";
+
 // Diagnostics go to stderr and to <data dir>\logs\host.log, and to dev.log when the developer log is on (scrubbed of the
 // user's folder, names, SIDs and emails: docs/error-logging.md). The shell starts the host with no console, so the files
 // are the only record of why a host failed or exited.
 var hostLog = AppLog.Open("host", dataDir, DevLogSwitch.IsOn(args, dataDir), echo: Console.Error);
 void Log(string message) => hostLog.Info(message);
 CrashHandlers.Register(hostLog, dataDir, ErrorSites.HostUnhandled);
-Log($"lifecycle: start {typeof(AppLog).Assembly.GetName().Version?.ToString(3)} pid={Environment.ProcessId} source={source} dev-log={DevLogSwitch.Explain(args, dataDir)}");
+Log($"lifecycle: start {typeof(AppLog).Assembly.GetName().Version?.ToString(3)} pid={Environment.ProcessId} source={source} dev-log={DevLogSwitch.Explain(args, dataDir)} placeholders={placeholders}");
+// placeholders (m9 §20.7): not_exposed = Windows refused it or lacks the call (the checks see the default). On the start
+// line, not its own line: the needs-update exit promises exactly "start" plus one line (SingleHostLockTests).
 
 // One host per pipe name. The mutex is held on this (main) thread for the life of the process.
 using var mutex = new Mutex(initiallyOwned: true, @"Local\OptimizationTool.Host." + pipeName, out var owned);
@@ -98,8 +102,19 @@ BenchOptions bench = source == "windows"
     }
     : FixtureBench.Options(speed);
 
-// One broker route for every administrator change: single plans, fix plans and the scripts' restore point (m9 §3.5).
-var elevation = new BrokerElevation { AdminChecksEnabled = enableAdminActions }; // m9 §17.2: administrator checks behind the same flag
+// One broker route for every administrator change: single plans, fix plans and the restore point (m9 §3.5).
+// m9 §20.10: the flags go through the one release switch (AdminRights); nothing here reads a flag directly.
+var admin = OptimizationTool.Engine.AdminRights.Resolve(enableAdminActions, enableFirewallHandler);
+if (admin.Released && (enableAdminActions || enableFirewallHandler)) Log("startup: administrator rights are released; the --enable-* flags are accepted and ignored");
+var elevation = new BrokerElevation { AdminChecksEnabled = admin.AdminActions }; // m9 §17.2: administrator checks with administrator actions
+// m9 §21.3: the command steps' two-way name map, built once from the same identity and own adapter addresses run_command uses.
+var stepMap = new Lazy<OptimizationTool.Engine.Commands.PlaceholderMap>(() => OptimizationTool.Engine.Commands.PlaceholderMap.FromIdentity(
+    source == "windows" ? OptimizationTool.Windows.IdentityNames.Current() : OptimizationTool.Engine.Actions.Scripts.ScrubIdentity.Current(), null, OptimizationTool.Windows.AdapterAddresses.Own()));
+OptimizationTool.Engine.Commands.PlaceholderMap StepMap() => stepMap.Value;
+// m9 §21: one worker factory (its offered check runs once per app run) for run_command and the plans' whole-plan check.
+var commandWorkers = source == "windows"
+    ? new OptimizationTool.Windows.Commands.WindowsCommandWorkerFactory(OptimizationTool.Engine.Commands.CommandManifest.Default)
+    : null;
 
 HostServer server;
 try
@@ -126,22 +141,30 @@ HostServer StartServer() => HostServer.Start(new HostOptions
     // M4: compiled handlers; machine-scope ones elevate through the one-shot broker (UAC). Firewall stays off by default.
     ActionModules = source == "windows" ? WindowsModules.Actions : [],
     Elevation = elevation,
-    EnableFirewallHandler = enableFirewallHandler,
-    EnableAdminActions = enableAdminActions,
-    // m9 §5: approved scripts (the user turns them on; each one is read and approved in the native dialog). Live source only.
-    Scripts = source == "windows"
-        ? new OptimizationTool.Engine.Actions.Scripts.ScriptOptions
+    EnableFirewallHandler = admin.FirewallHandler,
+    EnableAdminActions = admin.AdminActions,
+    // The restore point before a checklist or administrator plan goes through the broker only with --enable-admin-actions; otherwise flag_off.
+    Scripts = new OptimizationTool.Engine.Actions.Scripts.ScriptOptions
+    {
+        RestorePoint = source == "windows" && admin.AdminActions
+            ? new OptimizationTool.Windows.Actions.RestorePoint.BrokerRestorePointStep(elevation, new OptimizationTool.Windows.Actions.RestorePoint.WindowsRestorePointSystem())
+            : null,
+    },
+    // m9 §21.3: command steps in plans (live source only). Run as the user, in their own job, only after the approval.
+    CommandSteps = source == "windows"
+        ? new OptimizationTool.Engine.Commands.CommandStepOptions
         {
-            Runner = new OptimizationTool.Windows.Actions.Scripts.WindowsScriptRunner(),
-            Parser = new OptimizationTool.Windows.Actions.Scripts.PowerShellParser(Path.Combine(dataDir, "script-runs")),
-            Policy = new OptimizationTool.Windows.Actions.Scripts.ScriptPolicyReader(),
-            // m9 §5.2: the restore-point pre-step goes through the broker only with --enable-admin-actions; otherwise flag_off.
-            RestorePoint = enableAdminActions
-                ? new OptimizationTool.Windows.Actions.RestorePoint.BrokerRestorePointStep(elevation, new OptimizationTool.Windows.Actions.RestorePoint.WindowsRestorePointSystem())
-                : null,
-            // m9 §5.4: an elevated script is one broker session, only with both flags; otherwise admin_unavailable.
-            ElevatedRunner = enableAdminActions && enableElevatedScripts ? new BrokerScriptRunner(elevation) : null,
-            EnableElevatedScripts = enableElevatedScripts,
+            Guard = new OptimizationTool.Engine.Commands.StepGuard(), // m9 §21 phase 2: sg-3
+            Runner = new OptimizationTool.Windows.Commands.WindowsCommandStepRunner(),
+            Signatures = new OptimizationTool.Windows.Commands.WindowsProgramSignatures(),
+            Zones = new OptimizationTool.Windows.Commands.WindowsDownloadZones(), // a program marked as from the web is checked whatever its times
+            // The whole plan in order: the ticked commands joined, parsed by a worker of its own at approval and before the run.
+            Parser = new OptimizationTool.Engine.Commands.WorkerStepParser(commandWorkers!),
+            Map = StepMap,
+            // §21 phase 3 H: administrator command steps run in the helper's one plan session (with --enable-admin-actions only).
+            AdminPlans = elevation,
+            // §21 final R item 2: an administrator step is assessed with the environment it runs with in the helper.
+            AdminStepEnvironment = OptimizationTool.Windows.Commands.WindowsCommandStepRunner.AdministratorGuardEnvironment(),
         }
         : new(),
     // Design v59: settingsPath beside Settings links only when Windows shows its pages in English.
@@ -156,6 +179,12 @@ HostServer StartServer() => HostServer.Start(new HostOptions
         CliRunner = new CliRunner(), // m5: headless Claude Code runs in the background
         FileIdentity = source == "windows" ? WindowsModules.FileIdentity : null, // m9 §6.1: research subjects' signature, read locally
         ElevatedReads = elevation, // m9 §17.2: administrator checks through the same one-shot helper (behind --enable-admin-actions)
+        UserFiles = source == "windows" ? new OptimizationTool.Windows.Storage.WindowsUserFiles() : null, // m9 §20.7: storage.folders and storage.tree
+        // m9 §21 phase 1: run_command's per-task locked PowerShell worker (fixture source: none, so commands are unavailable).
+        CommandWorkers = commandWorkers ?? (OptimizationTool.Engine.Commands.ICommandWorkerFactory)OptimizationTool.Engine.Commands.UnavailableCommandWorkerFactory.Instance,
+        OwnMacs = source == "windows" ? OptimizationTool.Windows.AdapterAddresses.Own : null, // m9 §21: own adapter MACs shown in command output
+        // m9 §21 review A5: the name map also holds the full name, owner, Microsoft-account e-mail and DNS domain.
+        CommandIdentity = source == "windows" ? () => (OptimizationTool.Windows.IdentityNames.Current(), (string?)null) : null,
     },
 });
 Console.CancelKeyPress += (_, e) => { e.Cancel = true; _ = server.DisposeAsync().AsTask(); };

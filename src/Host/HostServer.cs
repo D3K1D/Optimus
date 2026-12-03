@@ -43,14 +43,23 @@ public sealed class HostOptions
     public IReadOnlyList<IActionModule> ActionModules { get; init; } = [];
     public IElevation? Elevation { get; init; }
 
-    /// <summary>m9 §5: approved scripts (runner, parser, policy reader, restore point). Default: no script path.</summary>
+    /// <summary>The restore point before a checklist or administrator plan. Default: none (flag_off).</summary>
     public OptimizationTool.Engine.Actions.Scripts.ScriptOptions Scripts { get; init; } = new();
+
+    /// <summary>m9 §21.3: command steps in plans (guard, runner, signature check, name map). Default: none (every command step refused).</summary>
+    public OptimizationTool.Engine.Commands.CommandStepOptions CommandSteps { get; init; } = new();
 
     /// <summary>firewall.enable_public stays off unless set (--enable-firewall-handler), m4 §2.</summary>
     public bool EnableFirewallHandler { get; init; }
 
     /// <summary>m9 §3.2 (D6): every administrator action added in M9 stays off unless set (--enable-admin-actions).</summary>
     public bool EnableAdminActions { get; init; }
+
+    /// <summary>
+    /// m9 §20.10: overrides the compiled release switch (<see cref="OptimizationTool.Engine.AdminRights.AdminRightsReleased"/>) for
+    /// this host; null (the default, and always in the product) takes the switch. Tests set it to cover both values.
+    /// </summary>
+    public bool? AdminRightsReleased { get; init; }
 
     /// <summary>M6a: sensors, hardware and the worker launcher (Windows types or the fixture fakes). Default: unsupported.</summary>
     public OptimizationTool.Engine.Bench.BenchOptions Bench { get; init; } = new();
@@ -114,6 +123,9 @@ public sealed class HostServer : IAsyncDisposable
     /// <summary>Opens the engine and claims the pipe name. Throws if another host already owns it.</summary>
     public static HostServer Start(HostOptions options)
     {
+        // m9 §20.10: the flags go through the one release switch; nothing below reads a flag directly.
+        var admin = OptimizationTool.Engine.AdminRights.Resolve(options.EnableAdminActions, options.EnableFirewallHandler,
+            options.AdminRightsReleased);
         var engine = AuditEngine.Open(new EngineOptions
         {
             DataDir = options.DataDir, Modules = options.Modules, CollectorOptions = options.CollectorOptions,
@@ -121,11 +133,12 @@ public sealed class HostServer : IAsyncDisposable
             Agent = options.Agent, Bench = options.Bench, DisplayLanguage = options.DisplayLanguage,
             Actions = new ActionOptions
             {
-                Handlers = options.ActionModules.SelectMany(m => m.Handlers(new ActionContext(options.Elevation ?? new NoElevation(), options.EnableFirewallHandler, options.EnableAdminActions))).ToList(),
-                EnableFirewallHandler = options.EnableFirewallHandler,
-                EnableAdminActions = options.EnableAdminActions,
+                Handlers = options.ActionModules.SelectMany(m => m.Handlers(new ActionContext(options.Elevation ?? new NoElevation(), admin.FirewallHandler, admin.AdminActions))).ToList(),
+                EnableFirewallHandler = admin.FirewallHandler,
+                EnableAdminActions = admin.AdminActions,
                 Elevation = options.Elevation,
                 Scripts = options.Scripts,
+                CommandSteps = options.CommandSteps,
                 SettingTimeout = options.SettingTimeout,
             },
         });

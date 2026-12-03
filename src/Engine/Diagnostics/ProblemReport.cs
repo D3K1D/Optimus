@@ -33,7 +33,7 @@ public static partial class ProblemReport
 
     /// <summary>The operation kinds a page may name; anything else is <c>other</c>.</summary>
     public static readonly FrozenSet<string> Operations =
-        new[] { "scan", "fix", "action", "script", "bench", "ai_task", "checkup", "research", "crash", "benchmark", "ai" }.ToFrozenSet(StringComparer.Ordinal);
+        new[] { "scan", "fix", "action", "bench", "ai_task", "checkup", "research", "crash", "benchmark", "ai" }.ToFrozenSet(StringComparer.Ordinal);
 
     /// <summary>The per-process logs read, in this order (each with its rotated <c>.1</c> first).</summary>
     public static readonly IReadOnlyList<string> LogProcesses = ["host", "desktop", "mcp"];

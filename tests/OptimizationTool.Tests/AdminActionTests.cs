@@ -145,13 +145,15 @@ public class AdminActionTests
         var approved = await Act.Approve(r.C, plan);
         await r.C.WaitForEvent(e => e.Str("type") == "action.plan" && e["payload"].Str("planId") == plan.Str("planId") && e["payload"].Str("status") == "declined");
         var op = await r.C.Call("operation.get", new JsonObject { ["operationId"] = approved.Str("operationId") });
-        Assert.Equal(["failed", "failed"], States(op));
-        Assert.Equal("uac_cancelled", op["steps"]![0]!["error"].Str("code"));
+        Assert.Equal(["skipped", "skipped"], States(op)); // m9 §20.12: the session never ran: its steps are not run, the code is set once
+        Assert.Equal(("uac_cancelled", "promptDeclined"), (op["error"].Str("code"), op["error"].Str("adminCase")));
+        Assert.Null(op["steps"]![0]!["error"]);
         Assert.Equal("declined", (await r.C.Call("action.get", new JsonObject { ["planId"] = plan.Str("planId") })).Str("status"));
 
         // After a verified user step the same cancel leaves the fix partial.
         var mixed = await Run(r, await Propose(r, S("a"), S("c")));
-        Assert.Equal(["verified", "failed"], States(mixed));
+        Assert.Equal(["verified", "skipped"], States(mixed));
+        Assert.Equal("uac_cancelled", mixed["error"].Str("code"));
         Assert.Equal("partial", mixed.Str("state"));
     }
 

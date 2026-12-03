@@ -134,6 +134,7 @@ public sealed class Store : IDisposable
             Migrations.Upgrade(conn, path, Migrations.Latest);
             Exec(conn, Migrations.ResearchTables); // m9 §6: idempotent; covers a v8 file created before the research tables were appended
             Exec(conn, Migrations.ScriptTables); // m9 §5: the same for script_runs and the script nonce bindings
+            Exec(conn, Migrations.CommandTables); // m9 §21 phase 1: the command trail
             if (before != Migrations.Latest) Checkpoint(conn); // a migrated file carries its new version itself
             return conn;
         }

@@ -2,15 +2,16 @@ using System.Text.Json.Nodes;
 using OptimizationTool.Engine;
 using OptimizationTool.Engine.Actions;
 using OptimizationTool.Engine.Agent;
+using OptimizationTool.Engine.Commands;
 using OptimizationTool.Host.Elevation;
 using OptimizationTool.Transport;
 
 namespace OptimizationTool.Tests;
 
 /// <summary>
-/// contracts/m9-ai-powers.md §17.2 / §17.6 administrator checks on the host: the admin tier, requests (one per turn, two per
-/// task, revision and frozen membership, expiry, declined_before, a paired window joining the open request), checks.approve /
-/// checks.decline, the rechecks before start and before release, the cooldown, intake to evidence (coverage kept, malformed
+/// contracts/m9-ai-powers.md §17.2 / §17.6 administrator checks on the host: the admin tier, requests (one per turn, revision
+/// and frozen membership, expiry, a paired window joining the open request), checks.approve / checks.decline, the rechecks
+/// before start and before release, no cooldown, no "declined before" and no limit per task (§21.11 item 8), intake to evidence (coverage kept, malformed
 /// stores nothing, interrupted keeps finished checks), the one continuation and card.fix. The helper is a fake
 /// (<see cref="FakeReads"/>): nothing here launches it, triggers UAC, reads anything elevated or calls an AI.
 /// </summary>
@@ -53,9 +54,18 @@ public sealed class AdminChecksTests
             return await (Script?.Invoke(request, stop) ?? Task.FromResult(AllOk(request)));
         }
 
+        /// <summary>m9 §21.11 item 6: what a command item's run hands back (raw: the host filters it).</summary>
+        public Func<ElevatedReadCheck, CommandRunResult> CommandRun = _ => new(CommandRunState.Done, 0, "Status  Protection\nOn      100", false, null);
+
         public ElevatedReadResult AllOk(ElevatedReadRequest request) => new("complete", null,
-            [.. request.Checks.Select(c => Ok(c.N, Items.TryGetValue(c.Id, out var items) ? items : []))], true);
+            [.. request.Checks.Select(c => c.Command is not null
+                ? CommandOk(c.N, CommandRun(c))
+                : Ok(c.N, Items.TryGetValue(c.Id, out var items) ? items : []))], true);
     }
+
+    /// <summary>A command item's ok result: one result item with the run's raw output.</summary>
+    public static ElevatedCheckResult CommandOk(int n, CommandRunResult run) =>
+        new(n, "ok", null, new ElevatedReadCoverage(!run.Truncated, 1, 1), [AdminReads.ResultItem(run, run.Output, run.Truncated)]);
 
     public static ElevatedCheckResult Ok(int n, IReadOnlyList<JsonObject> items, bool complete = true, int? total = null) =>
         new(n, "ok", null, new ElevatedReadCoverage(complete, total ?? items.Count, items.Count), items);
@@ -72,7 +82,7 @@ public sealed class AdminChecksTests
         ["protectorTypes"] = new JsonArray("tpm", "recovery_password"),
     };
 
-    private sealed record Rig(TestHost Host, Client C, string ReportId, FakeReads Reads, FakeProvider Provider, SemaphoreSlim Release, FakeCli Cli) : IAsyncDisposable
+    internal sealed record Rig(TestHost Host, Client C, string ReportId, FakeReads Reads, FakeProvider Provider, SemaphoreSlim Release, FakeCli Cli) : IAsyncDisposable
     {
         public AgentService Agent => Host.Server.Engine.Agent;
         public Store Store => Host.Server.Engine.Store;
@@ -90,7 +100,7 @@ public sealed class AdminChecksTests
             return FakeProvider.Say("Done.");
         }))]);
 
-    private static async Task<Rig> Start(bool flag = true, bool reads = true, TimeProvider? time = null)
+    internal static async Task<Rig> Start(bool flag = true, bool reads = true, TimeProvider? time = null, bool released = false, Commands.RunCommandTests.FakeWorkers? workers = null)
     {
         var pc = new FakeSettings();
         pc.Set("a", "off");
@@ -103,9 +113,12 @@ public sealed class AdminChecksTests
         {
             Providers = o.Providers, Credentials = o.Credentials, RetryDelay = o.RetryDelay, McpExecutablePath = o.McpExecutablePath, CliRunner = cli,
             ElevatedReads = reads ? fake : null, LocalIdentities = () => [new LocalIdentity("SAMUEL")],
+            // m9 §21.11 item 6: the task's command worker (parse and classify) and the names the output filter replaces.
+            CommandWorkers = workers ?? new Commands.RunCommandTests.FakeWorkers(), OwnMacs = () => [],
+            CommandIdentity = () => (new Engine.Actions.Scripts.ScrubIdentity(["jamie"], ["DESKTOP-K7Q2"], [@"C:\Users\jamie"]), null),
         };
         var host = TestHost.StartActions([new FakeActionModule(new FakeSettingHandler(pc))], FakeAudit.Modules(new FakeWorld(), new CollectorOptions(), sampler: false),
-            elevation: new FakeElevation(), agent: agent, enableAdmin: flag, time: time);
+            elevation: new FakeElevation(), agent: agent, enableAdmin: flag, time: time, adminReleased: released);
         var c = await host.ConnectAsync(minor: 5);
         var reportId = await AgentSetup.Report(c);
         await AgentSetup.SetKey(c);
@@ -120,19 +133,19 @@ public sealed class AdminChecksTests
         return g;
     }
 
-    private static async Task<string> NewTask(Rig r, JsonObject? grant = null) => (await AgentSetup.StartTask(r.C, r.ReportId, grant: grant ?? AdminGrant())).Str("taskId");
+    internal static async Task<string> NewTask(Rig r, JsonObject? grant = null) => (await AgentSetup.StartTask(r.C, r.ReportId, grant: grant ?? AdminGrant())).Str("taskId");
 
-    private static Task<JsonObject> Check(Rig r, string taskId, string id, string? turnId, int? window = null)
+    internal static Task<JsonObject> Check(Rig r, string taskId, string id, string? turnId, int? window = null)
     {
         var args = new JsonObject { ["diagnosticId"] = id };
         if (window is not null) args["window"] = window;
         return r.Agent.CallToolAsync(taskId, "run_diagnostic", args, "in_app", turnId, default);
     }
 
-    private static Task<JsonObject> GetOp(Rig r, string taskId, string operationId) =>
+    internal static Task<JsonObject> GetOp(Rig r, string taskId, string operationId) =>
         r.Agent.CallToolAsync(taskId, "get_operation", new JsonObject { ["operationId"] = operationId }, "in_app", null, default);
 
-    private static string RequestOf(Rig r, string operationId) =>
+    internal static string RequestOf(Rig r, string operationId) =>
         (string)r.Store.Read(db => db.Scalar("SELECT request_id FROM agent_operations WHERE operation_id = $o", ("$o", operationId)))!;
 
     private static JsonObject LastChecks(Rig r, string requestId) =>
@@ -142,14 +155,14 @@ public sealed class AdminChecksTests
     /// Waits for the request's agent.checks view (at <paramref name="revision"/> or in <paramref name="state"/> when given). A tool
     /// call here runs in process, but the event reaches the client over the socket, so it may arrive after the call returns.
     /// </summary>
-    private static async Task<JsonObject> ChecksView(Rig r, string requestId, long? revision = null, string? state = null) =>
+    internal static async Task<JsonObject> ChecksView(Rig r, string requestId, long? revision = null, string? state = null) =>
         (await r.C.WaitForEvent(e => e.Str("type") == AgentService.ChecksEvent && e["payload"].Str("requestId") == requestId
             && (revision is null || (long)e["payload"]!["revision"]! == revision) && (state is null || e["payload"].Str("state") == state)))["payload"]!.AsObject();
 
-    private static Task<JsonObject> Approve(Rig r, string requestId, long revision) =>
+    internal static Task<JsonObject> Approve(Rig r, string requestId, long revision) =>
         r.C.Call("checks.approve", new JsonObject { ["idempotencyKey"] = Guid.NewGuid().ToString(), ["requestId"] = requestId, ["revision"] = revision });
 
-    private static Task<JsonObject> WaitChecks(Rig r, string requestId, string state) =>
+    internal static Task<JsonObject> WaitChecks(Rig r, string requestId, string state) =>
         r.C.WaitForEvent(e => e.Str("type") == AgentService.ChecksEvent && e["payload"].Str("requestId") == requestId && e["payload"].Str("state") == state);
 
     private static async Task Until(Func<bool> condition, int timeoutMs = 10000)
@@ -173,7 +186,7 @@ public sealed class AdminChecksTests
         await Until(() => !r.Agent.TurnAlive(taskId, turnId));
     }
 
-    private static async Task SetAdmin(Rig r, bool admin)
+    internal static async Task SetAdmin(Rig r, bool admin)
     {
         var record = (await r.C.Call("ai.getPermissions"))["permissions"]!.DeepClone().AsObject();
         record["do"]!["admin"] = admin;
@@ -246,7 +259,7 @@ public sealed class AdminChecksTests
     // ---------------------------------------------------------------- requests
 
     [Fact]
-    public async Task OneTurnsCalls_FormOneRequest_ALaterTurnANew_TwoPerTask_SameCheckUncharged()
+    public async Task OneTurnsCalls_FormOneRequest_ALaterTurnANew_NoLimitPerTask_SameCheckUncharged()
     {
         await using var r = await Start();
         var taskId = await NewTask(r);
@@ -278,10 +291,11 @@ public sealed class AdminChecksTests
         var turn3 = await Turn(r, taskId, "More?");
         var third = await Check(r, taskId, Disks, turn3, null);
         Assert.Equal(c.Str("operationId"), third.Str("operationId")); // the same check already waiting
-        // The first request ends (expired), so Defender with another window would need a third request.
+        // The first request ends (expired), so Defender with another window starts a third request (m9 §21.11 item 8: no limit).
         r.Store.Write(db => db.Exec("UPDATE check_requests SET expires_at = '2020-01-01T00:00:00.000Z' WHERE request_id = $r", ("$r", requestId)));
-        var refused = await r.Agent.CallToolAsync(taskId, "run_diagnostic", new JsonObject { ["diagnosticId"] = Defender, ["window"] = 7 }, "in_app", turn3, default);
-        Assert.Equal(("not_allowed", AgentService.CheckRequestsUsed), (refused["error"].Str("code"), refused["error"].Str("message")));
+        var allowed = await r.Agent.CallToolAsync(taskId, "run_diagnostic", new JsonObject { ["diagnosticId"] = Defender, ["window"] = 7 }, "in_app", turn3, default);
+        Assert.Equal("awaiting_user", allowed.Str("status"));
+        Assert.DoesNotContain(RequestOf(r, allowed.Str("operationId")), new[] { requestId, second });
         await EndTurn(r, taskId, turn3);
     }
 
@@ -327,11 +341,17 @@ public sealed class AdminChecksTests
         Assert.All(stored, s => Assert.Equal("admin", s.Str("source")));
         Assert.Equal("ev-" + Ids.Hash16(taskId, requestId, Defender, $"{Defender}.detection.1"), stored[1].Str("id"));
 
-        // Nothing found (complete, total 0) differs from could not read all of it.
+        // m9 §21.11 item 6: drive encryption is an entry of the admin list: its fixed command went to the helper, and its
+        // result is the command's filtered output (not evidence), counted in the command output budget.
+        Assert.Equal(("Get-BitLockerVolume", (string?)null), (session.Checks[1].Command, session.Checks[1].Why));
         var bit = await GetOp(r, taskId, b.Str("operationId"));
-        Assert.Equal((true, 0), ((bool)bit["result"]!["coverage"]!["complete"]!, (int)bit["result"]!["coverage"]!["total"]!));
-        Assert.Equal("Read in full: nothing found.", bit["result"]!["evidence"]![0].Str("display"));
+        SchemaTests.AssertValid("tool-result", bit);
+        SchemaTests.AssertValidRef("checks.schema.json#/$defs/commandOperation", new JsonObject { ["operationId"] = bit["operationId"]!.DeepClone(), ["status"] = bit["status"]!.DeepClone(),
+            ["diagnosticId"] = bit["diagnosticId"]!.DeepClone(), ["kind"] = bit["kind"]!.DeepClone(), ["result"] = bit["result"]!.DeepClone() });
+        Assert.Equal(("complete", "command", "done"), (bit.Str("status"), bit.Str("kind"), bit["result"].Str("state")));
+        Assert.Equal("Status  Protection\nOn      100", bit["result"].Str("output"));
         Assert.True(Used(r, taskId, "bytesShared") > 0);
+        Assert.True(r.Store.Read(db => AgentService.LoadTask(db, taskId))[AgentService.CommandBytesField]!.GetValue<long>() > 0);
         await EndTurn(r, taskId, turn);
     }
 
@@ -396,7 +416,7 @@ public sealed class AdminChecksTests
     }
 
     [Fact]
-    public async Task Expiry_After10Minutes_AndDecline_WithDeclinedBefore_AndTheCooldown()
+    public async Task Expiry_After10Minutes_AndDecline_WithNoDeclinedBefore_NoRequestLimit_AndNoCooldown()
     {
         await using var r = await Start();
         var taskId = await NewTask(r);
@@ -411,27 +431,24 @@ public sealed class AdminChecksTests
         var declined = await r.C.Call("checks.decline", new JsonObject { ["requestId"] = second });
         SchemaTests.AssertValid("checks", declined);
         Assert.Equal(("declined", "user_declined"), (declined.Str("state"), declined.Str("code")));
+        Assert.False(declined.AsObject().ContainsKey("retryAt")); // m9 §21.11 item 8: no cooldown, so no retryAt
         Assert.Equal("declined", (await GetOp(r, taskId, b.Str("operationId"))).Str("status"));
         Assert.Equal("declined", (await r.C.Fails("checks.decline", new JsonObject { ["requestId"] = second })).ErrorData.Str("reason"));
-        // The same check is refused for the rest of the task; the cooldown is app-wide.
-        var refused = await Check(r, taskId, BitLocker, null);
-        Assert.Equal(("declined_before", AgentService.DeclinedBeforeMessage), (refused["error"].Str("code"), refused["error"].Str("message")));
-        var third0 = await Check(r, taskId, Disks, null);
-        Assert.Equal(("not_allowed", AgentService.CheckRequestsUsed), (third0["error"].Str("code"), third0["error"].Str("message")));
 
-        var other = await NewTask(r); // another task (starting it stopped the first): still inside the 60 s
-        var c = await Check(r, other, Disks, null);
-        var third = RequestOf(r, c.Str("operationId"));
-        var view = await ChecksView(r, third);
-        Assert.NotNull(view.Str("retryAt"));
-        Assert.True(DateTimeOffset.Parse(view.Str("retryAt"), System.Globalization.CultureInfo.InvariantCulture) > DateTimeOffset.UtcNow.AddSeconds(30));
-        var cooling = await r.C.Fails("checks.approve", new JsonObject { ["idempotencyKey"] = "y", ["requestId"] = third, ["revision"] = 1 });
-        Assert.Equal(("cooldown", view.Str("retryAt")), (cooling.ErrorData.Str("reason"), cooling.ErrorData.Str("retryAt")));
-        Assert.Empty(r.Reads.Requests); // nothing was dispatched
+        // m9 §21.11 item 8: the same check may be asked again (no "declined before"), and a third request is allowed (no
+        // limit of two per task); approving it right after the decline runs it (no cooldown).
+        var again = await Check(r, taskId, BitLocker, null);
+        Assert.Equal("awaiting_user", again.Str("status"));
+        var third = RequestOf(r, again.Str("operationId"));
+        Assert.NotEqual(second, third);
+        Assert.Equal(3L, r.Store.Read(db => (long)db.Scalar("SELECT COUNT(*) FROM check_requests WHERE task_id = $t", ("$t", taskId))!));
+        Assert.Equal("running", (await Approve(r, third, 1)).Str("state"));
+        await WaitChecks(r, third, "complete");
+        Assert.Single(r.Reads.Requests);
     }
 
     [Fact]
-    public async Task TwoApprovedRequests_TheFirstDeclinedAtTheHelper_TheSecondMeetsTheCooldown_AndWaitsAgain()
+    public async Task TwoApprovedRequests_TheFirstDeclinedAtTheHelper_TheSecondStillRuns()
     {
         await using var r = await Start();
         var taskId = await NewTask(r);
@@ -456,17 +473,12 @@ public sealed class AdminChecksTests
         Assert.Equal("running", (await Approve(r, second, 1)).Str("state")); // queued behind the helper's session
         gate.SetResult();
         await WaitChecks(r, first, "declined");
-        var waiting = (await r.C.WaitForEvent(e => e.Str("type") == AgentService.ChecksEvent && e["payload"].Str("requestId") == second
-            && e["payload"].Str("state") == "awaiting_user" && e["payload"]?["retryAt"] is JsonValue))["payload"]!;
-        Assert.All(waiting["checks"]!.AsArray(), c => Assert.Equal("awaiting_user", c.Str("state")));
-        Assert.Single(r.Reads.Requests); // the second never reached the helper
-        Assert.Equal("awaiting_user", r.Store.Read(db => db.Scalar("SELECT state FROM check_requests WHERE request_id = $r", ("$r", second))));
-        Assert.Equal("awaiting_user", (await GetOp(r, taskId, b.Str("operationId"))).Str("status"));
-        Assert.Equal("cooldown", (await r.C.Fails("checks.approve", new JsonObject { ["idempotencyKey"] = "z", ["requestId"] = second, ["revision"] = 1 })).ErrorData.Str("reason"));
+        await WaitChecks(r, second, "complete"); // m9 §21.11 item 8: a decline starts no cooldown
+        Assert.Equal(2, r.Reads.Requests.Count);
     }
 
     [Fact]
-    public async Task AReadQueuedBehindAWriteOrScript_MeetsACooldownStartedMeanwhile_AndWaitsAgain()
+    public async Task AReadQueuedBehindAWriteOrScript_RunsAfterADeclineMeanwhile()
     {
         await using var r = await Start();
         var taskId = await NewTask(r);
@@ -482,19 +494,16 @@ public sealed class AdminChecksTests
         r.Reads.Exclusion = held.Task;
         Assert.Equal("running", (await Approve(r, first, 1)).Str("state")); // passed the engine's checks, now waits for the helper
         await Until(() => Volatile.Read(ref r.Reads.Waiting) == 1);
-        await r.C.Call("checks.decline", new JsonObject { ["requestId"] = second }); // the cooldown starts meanwhile
+        await r.C.Call("checks.decline", new JsonObject { ["requestId"] = second });
         held.SetResult(); // the write ends
-        var back = (await r.C.WaitForEvent(e => e.Str("type") == AgentService.ChecksEvent && e["payload"].Str("requestId") == first
-            && e["payload"].Str("state") == "awaiting_user" && e["payload"]?["retryAt"] is JsonValue))["payload"]!;
-        Assert.All(back["checks"]!.AsArray(), c => Assert.Equal("awaiting_user", c.Str("state")));
-        Assert.Empty(r.Reads.Requests); // never launched
-        Assert.Equal("awaiting_user", (await GetOp(r, taskId, a.Str("operationId"))).Str("status"));
+        await WaitChecks(r, first, "complete");
+        Assert.Single(r.Reads.Requests);
     }
 
     [Theory]
     [InlineData("stop")]
     [InlineData("helper_stopped")]
-    public async Task StoppingRunningChecks_ByTheUser_StartsTheCooldown(string how)
+    public async Task StoppingRunningChecks_ByTheUser_StartsNoCooldown(string how)
     {
         await using var r = await Start();
         var taskId = await NewTask(r);
@@ -502,6 +511,7 @@ public sealed class AdminChecksTests
         var gate = new TaskCompletionSource();
         r.Reads.Script = async (req, _) =>
         {
+            if (req.RequestId != first) return r.Reads.AllOk(req);
             await gate.Task;
             return new ElevatedReadResult("stopped", "stopped",
                 [.. req.Checks.Select(c => new ElevatedCheckResult(c.N, "cancelled", "stopped", new ElevatedReadCoverage(false, 0, 0), []))], true);
@@ -517,165 +527,28 @@ public sealed class AdminChecksTests
         gate.SetResult();
         if (how == "helper_stopped") Assert.Equal("stopped", (await WaitChecks(r, first, "cancelled"))["payload"].Str("code"));
         var next = RequestOf(r, (await Check(r, taskId, Defender, null)).Str("operationId"));
-        Assert.NotNull((await ChecksView(r, next)).Str("retryAt"));
-        Assert.Equal("cooldown", (await r.C.Fails("checks.approve", new JsonObject { ["idempotencyKey"] = "c", ["requestId"] = next, ["revision"] = 1 })).ErrorData.Str("reason"));
-    }
-
-    /// <summary>The system clocks, with a wall clock the test can move (a user changing the time); the monotonic clock only runs
-    /// ahead when a test sets <see cref="Ahead"/> (time passing without waiting for it).</summary>
-    private sealed class MovableClock : TimeProvider
-    {
-        public TimeSpan Offset;
-        public TimeSpan Ahead;
-        public override DateTimeOffset GetUtcNow() => System.GetUtcNow() + Offset;
-        public override long GetTimestamp() => System.GetTimestamp() + (long)(Ahead.TotalSeconds * TimestampFrequency);
-    }
-
-    /// <summary>A new task asks for a check: its request's retryAt (null: no cooldown) and whether checks.approve is refused cooldown.</summary>
-    private static async Task<(DateTimeOffset? RetryAt, bool Cooling)> Probe(Rig r, Client c, string id = Defender)
-    {
-        var taskId = (await AgentSetup.StartTask(c, r.ReportId, grant: AdminGrant())).Str("taskId");
-        var op = await r.Agent.CallToolAsync(taskId, "run_diagnostic", new JsonObject { ["diagnosticId"] = id }, "in_app", null, default);
-        var requestId = RequestOf(r, op.Str("operationId"));
-        var view = (await c.WaitForEvent(e => e.Str("type") == AgentService.ChecksEvent && e["payload"].Str("requestId") == requestId))["payload"]!;
-        var retryAt = view["retryAt"] is JsonValue v ? DateTimeOffset.Parse(v.GetValue<string>(), System.Globalization.CultureInfo.InvariantCulture) : (DateTimeOffset?)null;
-        var cooling = false;
-        try { await c.Call("checks.approve", new JsonObject { ["idempotencyKey"] = Guid.NewGuid().ToString(), ["requestId"] = requestId, ["revision"] = 1 }); }
-        catch (JsonRpcException e) { cooling = e.ErrorData.Str("reason") == "cooldown"; }
-        return (retryAt, cooling);
-    }
-
-    private static async Task Decline(Rig r)
-    {
-        var taskId = await NewTask(r);
-        await r.C.Call("checks.decline", new JsonObject { ["requestId"] = RequestOf(r, (await Check(r, taskId, Disks, null)).Str("operationId")) });
-    }
-
-    [Theory]
-    [InlineData(-1)] // the clock moved back a day: still 60 s, not a day and a minute
-    [InlineData(1)]  // the clock moved forward a day: still 60 s, not over at once
-    public async Task TheCooldown_RunsOnTheMonotonicClock_WhenTheWallClockMoves(int days)
-    {
-        var clock = new MovableClock();
-        await using var r = await Start(time: clock);
-        await Decline(r);
-        clock.Offset = TimeSpan.FromDays(days);
-        var (retryAt, cooling) = await Probe(r, r.C);
-        Assert.True(cooling);
-        var now = clock.GetUtcNow();
-        Assert.InRange(retryAt!.Value, now.AddSeconds(30), now.AddSeconds(61)); // retryAt: the wall clock now plus the time left
+        Assert.False((await ChecksView(r, next)).AsObject().ContainsKey("retryAt"));
+        Assert.Equal("running", (await Approve(r, next, 1)).Str("state"));
     }
 
     [Fact]
-    public async Task TheCooldown_AfterARestart_IsClampedTo60s_Normalised_AndAPassedOneIsCleared_EvenAfterARollback()
-    {
-        var clock = new MovableClock { Offset = TimeSpan.FromDays(1) }; // declined while the clock was a day ahead
-        await using var r = await Start(time: clock);
-        await Decline(r);
-        clock.Offset = TimeSpan.Zero; // corrected
-        await r.Host.RestartAsync();
-        var c = await r.Host.ConnectAsync(minor: 5);
-        string? Stored() => r.Store.Read(db => Settings.Get(db, AgentService.CooldownSetting)?.GetValue<string>());
-        var normalised = DateTimeOffset.Parse(Stored()!, System.Globalization.CultureInfo.InvariantCulture);
-        Assert.InRange(normalised, DateTimeOffset.UtcNow.AddSeconds(30), DateTimeOffset.UtcNow.AddSeconds(61)); // not a day ahead
-        var (retryAt, cooling) = await Probe(r, c);
-        Assert.True(cooling);
-        Assert.InRange(retryAt!.Value, DateTimeOffset.UtcNow.AddSeconds(30), DateTimeOffset.UtcNow.AddSeconds(61));
-
-        // A stored end that has passed is cleared at startup, so moving the clock back can't bring it back.
-        r.Store.Write(db => Settings.Set(db, AgentService.CooldownSetting, Time.Format(DateTimeOffset.UtcNow.AddSeconds(-30))));
-        await r.Host.RestartAsync();
-        c = await r.Host.ConnectAsync(minor: 5);
-        Assert.Null(Stored());
-        clock.Offset = TimeSpan.FromMinutes(-10);
-        Assert.Equal(((DateTimeOffset?)null, false), await Probe(r, c, Disks));
-    }
-
-    [Fact]
-    public async Task TheCooldown_SurvivesARestart()
+    public async Task TheCooldownsStoredEnd_FromAnOlderVersion_IsClearedAtStartup_AndBlocksNothing()
     {
         await using var r = await Start();
-        var taskId = await NewTask(r);
-        var first = RequestOf(r, (await Check(r, taskId, Disks, null)).Str("operationId"));
-        await r.C.Call("checks.decline", new JsonObject { ["requestId"] = first });
+        r.Store.Write(db => Settings.Set(db, AgentService.LegacyCooldownSetting, Time.Format(DateTimeOffset.UtcNow.AddSeconds(50))));
         await r.Host.RestartAsync();
         var c = await r.Host.ConnectAsync(minor: 5);
-        var other = (await AgentSetup.StartTask(c, r.ReportId, grant: AdminGrant())).Str("taskId");
-        var op = await r.Agent.CallToolAsync(other, "run_diagnostic", new JsonObject { ["diagnosticId"] = Defender }, "in_app", null, default);
-        var next = RequestOf(r, op.Str("operationId"));
-        var view = (await c.WaitForEvent(e => e.Str("type") == AgentService.ChecksEvent && e["payload"].Str("requestId") == next))["payload"]!;
-        Assert.True(DateTimeOffset.Parse(view.Str("retryAt"), System.Globalization.CultureInfo.InvariantCulture) > DateTimeOffset.UtcNow.AddSeconds(30));
-        Assert.Equal("cooldown", (await c.Fails("checks.approve", new JsonObject { ["idempotencyKey"] = "r", ["requestId"] = next, ["revision"] = 1 })).ErrorData.Str("reason"));
-    }
-
-    /// <summary>A new task's request waiting out the cooldown: its id and the retryAt its first agent.checks showed.</summary>
-    private static async Task<(string RequestId, DateTimeOffset RetryAt)> Waiting(Rig r)
-    {
-        var taskId = (await AgentSetup.StartTask(r.C, r.ReportId, grant: AdminGrant())).Str("taskId");
+        Assert.Null(r.Store.Read(db => Settings.Get(db, AgentService.LegacyCooldownSetting)));
+        var taskId = (await AgentSetup.StartTask(c, r.ReportId, grant: AdminGrant())).Str("taskId");
         var op = await r.Agent.CallToolAsync(taskId, "run_diagnostic", new JsonObject { ["diagnosticId"] = Defender }, "in_app", null, default);
         var requestId = RequestOf(r, op.Str("operationId"));
-        var view = (await r.C.WaitForEvent(e => e.Str("type") == AgentService.ChecksEvent && e["payload"].Str("requestId") == requestId))["payload"]!;
-        return (requestId, ParseAt(view.Str("retryAt")!));
-    }
-
-    private static DateTimeOffset ParseAt(string s) => DateTimeOffset.Parse(s, System.Globalization.CultureInfo.InvariantCulture);
-
-    private static List<JsonNode> ViewsOf(Rig r, string requestId) =>
-        [.. r.C.Events.Where(e => e.Str("type") == AgentService.ChecksEvent && e["payload"].Str("requestId") == requestId).Select(e => e["payload"]!)];
-
-    [Fact]
-    public async Task TheCooldownsEnd_SendsTheWaitingRequestsAgain_WithRetryAtNull_AndTheSweepDeletesTheStoredEnd()
-    {
-        var clock = new MovableClock();
-        await using var r = await Start(time: clock);
-        await Decline(r);
-        var (requestId, _) = await Waiting(r);
-        string? Stored() => r.Store.Read(db => Settings.Get(db, AgentService.CooldownSetting)?.GetValue<string>());
-        Assert.NotNull(Stored());
-
-        r.Agent.CheckRequestsTick(); // still cooling, the clock unmoved: nothing is sent again
-        Assert.Single(ViewsOf(r, requestId));
-        Assert.NotNull(Stored());
-
-        clock.Ahead = TimeSpan.FromSeconds(61); // the 60 s pass on the monotonic clock
-        r.Agent.CheckRequestsTick();
-        var again = await r.C.WaitForEvent(e => e.Str("type") == AgentService.ChecksEvent && e["payload"].Str("requestId") == requestId && e["payload"]!["retryAt"] is null);
-        Assert.Equal("awaiting_user", again["payload"].Str("state"));
-        Assert.Null(Stored()); // deleted once passed: a later clock rollback can't bring it back
-        r.Agent.CheckRequestsTick(); // once only
-        await Task.Delay(300);
-        Assert.Equal(2, ViewsOf(r, requestId).Count);
+        var view = (await c.WaitForEvent(e => e.Str("type") == AgentService.ChecksEvent && e["payload"].Str("requestId") == requestId))["payload"]!;
+        Assert.False(view.AsObject().ContainsKey("retryAt"));
+        Assert.Equal("running", (await c.Call("checks.approve", new JsonObject { ["idempotencyKey"] = "r", ["requestId"] = requestId, ["revision"] = 1 })).Str("state"));
     }
 
     [Fact]
-    public async Task AWallClockMove_SendsTheWaitingRequestsAgain_WithTheCorrectedRetryAt_AndStoresTheCorrectedEnd()
-    {
-        var clock = new MovableClock();
-        await using var r = await Start(time: clock);
-        await Decline(r);
-        var (requestId, shown) = await Waiting(r);
-
-        clock.Offset = TimeSpan.FromDays(-1); // the clock is set back a day: the countdown shown would say a day and a minute
-        r.Agent.CheckRequestsTick();
-        var corrected = (await r.C.WaitForEvent(e => e.Str("type") == AgentService.ChecksEvent && e["payload"].Str("requestId") == requestId
-            && e["payload"].Str("retryAt") is { } at && at != Time.Format(shown)))["payload"]!;
-        var retryAt = ParseAt(corrected.Str("retryAt")!);
-        var now = clock.GetUtcNow();
-        Assert.InRange(retryAt, now.AddSeconds(30), now.AddSeconds(61));
-        Assert.InRange(shown - retryAt, TimeSpan.FromDays(1) - TimeSpan.FromSeconds(5), TimeSpan.FromDays(1) + TimeSpan.FromSeconds(5));
-        var stored = ParseAt(r.Store.Read(db => Settings.Get(db, AgentService.CooldownSetting)!.GetValue<string>()));
-        Assert.Equal(retryAt, stored);
-
-        r.Agent.CheckRequestsTick(); // nothing moved since: not sent again
-        await Task.Delay(300);
-        Assert.Equal(2, ViewsOf(r, requestId).Count);
-        // A refused approve shows the same corrected retryAt.
-        var refused = await r.C.Fails("checks.approve", new JsonObject { ["idempotencyKey"] = "m", ["requestId"] = requestId, ["revision"] = 1 });
-        Assert.Equal(corrected.Str("retryAt"), refused.ErrorData.Str("retryAt"));
-    }
-
-    [Fact]
-    public async Task ChecksList_ShowsEveryRequestNotEnded_WithItsCooldownWait_AsAgentChecksCarriesIt()
+    public async Task ChecksList_ShowsEveryRequestNotEnded_AsAgentChecksCarriesIt()
     {
         await using var r = await Start();
         Assert.Contains("checks.list", AuditEngine.DesktopMethods);
@@ -691,14 +564,13 @@ public sealed class AdminChecksTests
         var turn2 = await Turn(r, taskId, "And the disks?");
         var waiting = RequestOf(r, (await Check(r, taskId, Disks, turn2)).Str("operationId"));
         await EndTurn(r, taskId, turn2);
-        await r.C.Call("checks.decline", new JsonObject { ["requestId"] = declined }); // the cooldown starts
+        await r.C.Call("checks.decline", new JsonObject { ["requestId"] = declined });
 
         var list = await r.C.Call("checks.list", new JsonObject());
         SchemaTests.AssertValidRef("checks.schema.json#/$defs/listResult", list);
         var only = Assert.Single(list["requests"]!.AsArray())!.AsObject(); // the declined request has ended
         Assert.Equal((waiting, "awaiting_user"), (only.Str("requestId"), only.Str("state")));
-        Assert.NotNull(only.Str("retryAt")); // inside its cooldown wait
-        var view = await r.C.WaitForEvent(e => e.Str("type") == AgentService.ChecksEvent && e["payload"].Str("requestId") == waiting && e["payload"]?["retryAt"] is JsonValue);
+        var view = r.C.Events.Last(e => e.Str("type") == AgentService.ChecksEvent && e["payload"].Str("requestId") == waiting);
         Assert.Equal(view["payload"]!.ToJsonString(), only.ToJsonString()); // the same view as agent.checks
 
         r.Store.Write(db => db.Exec("UPDATE check_requests SET expires_at = '2020-01-01T00:00:00.000Z' WHERE request_id = $r", ("$r", waiting)));
@@ -849,7 +721,52 @@ public sealed class AdminChecksTests
         var ended = (await WaitChecks(r, requestId, expected))["payload"]!;
         Assert.Equal(code ?? "timeout", ended.Str("code"));
         Assert.Equal(expected, (await GetOp(r, taskId, a.Str("operationId"))).Str("status"));
-        if (session == "declined") Assert.Equal("declined_before", (await Check(r, taskId, Disks, null))["error"].Str("code"));
+        if (session == "declined") Assert.Equal("awaiting_user", (await Check(r, taskId, Disks, null)).Str("status")); // §21.11 item 8: asked again
+    }
+
+    /// <summary>
+    /// m9 §20.12, the checks path, one row per case: the helper's end reaches the request with its own code and the case the
+    /// UI words it by; nothing is kept as evidence; the one-at-a-time read slot is free again (a new request can run).
+    /// </summary>
+    [Theory]
+    [InlineData("not_started", "broker_missing", "failed", "helperMissing")]
+    [InlineData("not_started", "server_mismatch", "failed", "helperMissing")]
+    [InlineData("refused", "journal_failed", "failed", "helperMissing")]
+    [InlineData("not_started", "broker_not_started", "failed", "windowsBlocked")]
+    [InlineData("declined", "uac_cancelled", "declined", "promptDeclined")]
+    [InlineData("declined", "broker_cancelled", "declined", "cancelled")]
+    [InlineData("refused", "different_admin", "failed", "otherAccount")]
+    [InlineData("not_started", "broker_timeout", "failed", "noStart")]
+    [InlineData("timeout", null, "failed", "tooLong")]
+    [InlineData("refused", "journal_busy", "failed", "busy")]
+    [InlineData("refused", "replayed", "failed", "internal")]
+    [InlineData("malformed", "malformed", "failed", "internal")]
+    public async Task Every_helper_failure_case_ends_the_checks_request_with_its_code_and_case(string session, string? code, string expected, string adminCase)
+    {
+        await using var r = await Start();
+        var taskId = await NewTask(r);
+        var a = await Check(r, taskId, Disks, null);
+        var requestId = RequestOf(r, a.Str("operationId"));
+        r.Reads.Script = (req, _) => Task.FromResult(new ElevatedReadResult(session, code,
+            session == "timeout"
+                ? [new ElevatedCheckResult(1, "failed", "timeout", new ElevatedReadCoverage(false, 0, 0), [])]
+                : [.. req.Checks.Select(c => new ElevatedCheckResult(c.N, session == "declined" ? "cancelled" : "failed", code, new ElevatedReadCoverage(false, 0, 0), []))],
+            session is not "not_started"));
+        await Approve(r, requestId, 1);
+        var ended = (await WaitChecks(r, requestId, expected))["payload"]!;
+        Assert.Equal(code ?? "timeout", ended.Str("code"));         // ended with its code
+        Assert.Equal(adminCase, ended.Str("adminCase"));            // the field the UI words it by
+        Assert.Equal(expected, (await GetOp(r, taskId, a.Str("operationId"))).Str("status"));
+        if (session != "declined")
+        {
+            // Released: a new request on the same task runs (the helper slot and the request are free).
+            r.Reads.Script = null;
+            var b = await Check(r, taskId, BitLocker, null);
+            var next = RequestOf(r, b.Str("operationId"));
+            Assert.NotEqual(requestId, next);
+            await Approve(r, next, 1);
+            await WaitChecks(r, next, "complete");
+        }
     }
 
     // ---------------------------------------------------------------- continuation and card.fix
@@ -1076,14 +993,29 @@ public sealed class AdminChecksTests
             "- security.defender_history, operation op-1: complete; evidence ev-0000000000000001.\n" +
             "- storage.health, operation op-2: failed (timeout).\n" +
             "Read the results with get_operation and each operationId, and cite evidence as [ev-…]. A declined check can't be asked for again in this conversation: go on without it.\n" +
-            "Then finish the fix request on card card-1: end with exactly one plan, or note_card on it with an outcome (needs_user or nothing_to_fix).", text);
+            "Then finish the fix request on card card-1: end with exactly one plan (a catalog change or a fix, else an approved script where allowed), or note_card on it with an outcome as the fix request said.", text);
     }
 
     [Fact]
     public void HostAndHelper_ReadRegistry_ListTheSameChecks_AsTheAdminTier()
     {
-        Assert.Equal(AdminChecks.All.Select(c => c.Id).Order(), Diagnostics.All.Where(d => d.Admin).Select(d => d.Id).Order());
+        // m9 §21.11 item 6: the admin tier is the compiled check plus the entries of the admin list.
+        Assert.Equal(AdminChecks.All.Select(c => c.Id).Concat(AdminReads.Entries.Select(e => e.Id)).Order(), Diagnostics.All.Where(d => d.Admin).Select(d => d.Id).Order());
         Assert.All(EvidenceProjection.CollectorIds.Where(id => id.StartsWith("admin.", StringComparison.Ordinal)), id => Assert.NotNull(AdminChecks.Find(id["admin.".Length..])));
-        Assert.Equal(3, EvidenceProjection.CollectorIds.Count(id => id.StartsWith("admin.", StringComparison.Ordinal)));
+        Assert.Equal(1, EvidenceProjection.CollectorIds.Count(id => id.StartsWith("admin.", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task Released_TheAdministratorChecksAreAvailable_WithoutTheFlag_AndStillAskTheUser()
+    {
+        // m9 §20.10: with the switch on, the flag is ignored: the admin tier is listed and a check request waits for the user.
+        await using var r = await Start(flag: false, released: true);
+        Assert.Contains((await r.C.Call("provider.list"))["diagnostics"]!.AsArray(), d => d.Str("tier") == "admin");
+        var taskId = await NewTask(r);
+        var asked = await Check(r, taskId, Defender, null);
+        Assert.Equal("awaiting_user", asked.Str("status"));
+        // Without the read path it stays unavailable: the switch never invents an elevation route.
+        await using var noReads = await Start(flag: false, reads: false, released: true);
+        Assert.DoesNotContain((await noReads.C.Call("provider.list"))["diagnostics"]!.AsArray(), d => d.Str("tier") == "admin");
     }
 }

@@ -131,10 +131,28 @@ public sealed class ResearchStream(Action? onBlocked = null, int killAboveSearch
     /// <summary>Set when the call was killed for searching more than its limit (m9 §6.8: Claude Code cannot cap searches).</summary>
     public bool OverSearchLimit { get; private set; }
 
-    public const int MaxObserved = 50, MaxLinksPerResult = 20;
+    /// <summary>The links a search returns (a real WebSearch returns exactly 20): read per result entry and per Links line.</summary>
+    public const int MaxLinksPerResult = 20;
+
+    /// <summary>The searches a call without a kill limit is sized for (research: it asks for at most 3).</summary>
+    public const int SearchesWithoutKillLimit = 10;
+
+    /// <summary>
+    /// m9 §20.6: the observed-sources cap fits every search the call may make before it is stopped, so a source a permitted
+    /// search returned is never dropped: <see cref="MaxLinksPerResult"/> × the kill limit (the check-up: 20 × 10 = 200), or
+    /// × <see cref="SearchesWithoutKillLimit"/> when the call has none (0: research, 200).
+    /// </summary>
+    public static int ObservedCapFor(int killAboveSearches) => MaxLinksPerResult * (killAboveSearches > 0 ? killAboveSearches : SearchesWithoutKillLimit);
+
+    /// <summary>This call's observed-sources cap (<see cref="ObservedCapFor"/>).</summary>
+    public int ObservedCap { get; } = ObservedCapFor(killAboveSearches);
+
+    /// <summary>Distinct sources not recorded because the cap was reached (counted, never logged by URL).</summary>
+    public int DroppedOverCap => _dropped.Count;
 
     private readonly HashSet<string> _searchIds = new(StringComparer.Ordinal);
     private readonly List<ObservedSource> _observed = [];
+    private readonly HashSet<string> _dropped = new(StringComparer.Ordinal);
     private readonly List<string> _errors = [];
     private string? _lastText, _result;
     private bool _init;
@@ -175,8 +193,8 @@ public sealed class ResearchStream(Action? onBlocked = null, int killAboveSearch
         onBlocked?.Invoke();
     }
 
-    /// <summary>A type name safe to log: a short plain identifier, else "other".</summary>
-    private static string Name(string? s) => s is { Length: > 0 and <= 64 } && s.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or '-') ? s : "other";
+    /// <summary>A protocol word safe to log: one of <see cref="StreamLogNames.Words"/>, else "other" (never a name the stream chose).</summary>
+    private static string Name(string? s) => StreamLogNames.Word(s);
 
     // ---------------------------------------------------------------- Claude Code (stream-json)
 
@@ -242,7 +260,7 @@ public sealed class ResearchStream(Action? onBlocked = null, int killAboveSearch
             if (node is not JsonObject b || bt is null || !ClaudeResearchProfile.AssistantBlocks.Contains(bt)) { Block("block " + Name(bt)); return; }
             if (bt == "tool_use")
             {
-                if (Str(b["name"]) != ResearchCommand.ClaudeTool) { Block("tool_use " + Name(Str(b["name"]))); return; }
+                if (Str(b["name"]) != ResearchCommand.ClaudeTool) { Block("tool_use " + StreamLogNames.Tool(Str(b["name"]))); return; }
                 if (Str(b["id"]) is not { Length: > 0 } id) { Block("tool_use without id"); return; }
                 calls.Add(id);
                 if (_searchIds.Add(id)) Searches++;
@@ -407,8 +425,8 @@ public sealed class ResearchStream(Action? onBlocked = null, int killAboveSearch
 
     private void AddSource(string? url, string? title)
     {
-        if (_observed.Count >= MaxObserved || UrlHygiene.Clean(url) is not { } clean) return;
-        if (_observed.Any(o => o.Url == clean)) return;
+        if (UrlHygiene.Clean(url) is not { } clean || _observed.Any(o => o.Url == clean)) return;
+        if (_observed.Count >= ObservedCap) { if (_dropped.Count < 10_000) _dropped.Add(clean); return; }
         _observed.Add(new ObservedSource(clean, title is { Length: > 0 and <= 1000 } ? title : null));
     }
 
@@ -481,6 +499,8 @@ internal sealed class HeadlessResearcher(ICliRunner runner, string dataDir, Func
                 exit = await runner.RunAsync(new CliLaunch(client.Path, args, stdin, runDir, env), stream.Feed, guard.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stream.Blocked is not null && !ct.IsCancellationRequested) { }
+            if (stream.DroppedOverCap > 0) // once per call, counts only (never a URL)
+                Warn($"observed sources capped cap={stream.ObservedCap} dropped={stream.DroppedOverCap} searches={stream.Searches}", ErrorSites.ResearchCliObservedCapped);
             if (stream.OverSearchLimit)
             {
                 log($"research call stopped: more than {call.KillAboveSearches} searches");
@@ -489,7 +509,7 @@ internal sealed class HeadlessResearcher(ICliRunner runner, string dataDir, Func
             }
             if (stream.Blocked is { } blocked)
             {
-                log($"research call stopped: tool blocked ({blocked})");
+                log($"research call stopped: tool blocked ({LogToken(blocked)})");
                 Warn($"call stopped reason=tool_blocked what={LogToken(blocked)}", ErrorSites.ResearchCliToolBlocked);
                 throw new ProviderException("tool_blocked", "The research call used something it must not have.", false);
             }

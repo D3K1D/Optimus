@@ -322,7 +322,7 @@ test('app-flow: the pill panel comes from pillPanelState; Local only opens it; b
 });
 
 /* ---------- designer (after v87): an error Optimus doesn't recognise says Not working everywhere ---------- */
-test('Not working: picker tile word, the ChatGPT line, the chat answer word; a network error reads as before', () => {
+test('Not working: picker tile word, the ChatGPT line, the chat answer word; a network error reads Can’t reach it (v91)', () => {
   for (const d of ['something_new', null]) {
     assert.equal(CS.tileStatus('api-key', null, key('error', d)), 'Not working');
     assert.equal(CS.tileStatus('chatgpt', null, plan('error', d)), 'Not working');
@@ -333,14 +333,14 @@ test('Not working: picker tile word, the ChatGPT line, the chat answer word; a n
     const t = login('chatgpt', { chatgpt_plan: plan('error', d) });
     assert.ok(text(t).includes('Not working') && text(t).includes('Try again') && !text(t).includes('Sign-in didn’t finish'));
   }
-  assert.equal(CS.tileStatus('api-key', null, key('error', 'network')), 'Offline');
-  assert.equal(CS.tileStatus('chatgpt', null, plan('error', 'network')), 'Offline');
-  assert.equal(key('error', 'network').word, 'Offline');
+  assert.equal(CS.tileStatus('api-key', null, key('error', 'network')), 'Can’t reach it');
+  assert.equal(CS.tileStatus('chatgpt', null, plan('error', 'network')), 'Can’t reach it');
+  assert.equal(key('error', 'network').word, 'Can’t reach it');
   assert.equal(CS.chatgptState(plan('error', 'network')), 'failed');
   assert.ok(text(login('chatgpt', { chatgpt_plan: plan('error', 'network') })).includes('Sign-in didn’t finish'));
   // The picker tile marks it like the other warning words.
   fresh();
   const tile = render(() => OT.ProviderOption({ value: 'api-key', title: 'API key', status: 'Not working' }));
-  const off = render(() => OT.ProviderOption({ value: 'api-key', title: 'API key', status: 'Offline' }));
+  const off = render(() => OT.ProviderOption({ value: 'api-key', title: 'API key', status: 'Can’t reach it' }));
   assert.equal(JSON.stringify(nodes(tile).map((n) => n.props && n.props.className)), JSON.stringify(nodes(off).map((n) => n.props && n.props.className)));
 });

@@ -33,11 +33,11 @@ public sealed class BridgeTests
         Assert.Contains("call get_app_guide. Do not guess features.", instructions); // m9 §2: the same pointer as prompt v9
 
         var tools = await mcp.Client.ListToolsAsync();
-        Assert.Equal(["add_card", "get_app_guide", "get_benchmarks", "get_cards", "get_fan_guidance", "get_findings", "get_operation", "get_pc_specs", "get_report_history", "list_capabilities", "note_card", "propose_fix", "propose_script", "request_action", "run_diagnostic", "web_lookup"], tools.Select(t => t.Name).Order().ToArray());
+        Assert.Equal(["add_card", "explain_card", "get_app_guide", "get_benchmarks", "get_cards", "get_fan_guidance", "get_findings", "get_operation", "get_pc_specs", "get_report_history", "guide_card", "list_capabilities", "note_card", "propose_fix", "request_action", "run_command", "run_diagnostic", "web_lookup"], tools.Select(t => t.Name).Order().ToArray());
         foreach (var tool in tools)
         {
             var annotations = tool.ProtocolTool.Annotations!;
-            Assert.Equal(tool.Name is not ("request_action" or "propose_fix" or "propose_script" or "note_card" or "add_card"), annotations.ReadOnlyHint);
+            Assert.Equal(tool.Name is not ("request_action" or "propose_fix" or "note_card" or "add_card" or "explain_card" or "guide_card"), annotations.ReadOnlyHint);
             Assert.False(annotations.OpenWorldHint);
             Assert.False(annotations.DestructiveHint);
             Assert.False(annotations.IdempotentHint);
@@ -48,7 +48,7 @@ public sealed class BridgeTests
         }
 
         var run = JsonNode.Parse(tools.Single(t => t.Name == "run_diagnostic").ProtocolTool.InputSchema.GetRawText())!;
-        Assert.Equal(13, /* m9 §17.2: ten user-tier diagnostics and three administrator checks */ run["properties"]!["diagnosticId"]!["enum"]!.AsArray().Count);
+        Assert.Equal(14, /* m9 §17.2: eleven user-tier diagnostics (m9 §20.7 storage.folders) and three administrator checks */ run["properties"]!["diagnosticId"]!["enum"]!.AsArray().Count);
         Assert.Contains("sensors.snapshot", run["properties"]!["diagnosticId"]!["enum"]!.AsArray().Select(n => n!.GetValue<string>()));
         Assert.Equal("diagnosticId", run["required"]![0]!.GetValue<string>());
         Assert.Equal(["system", "application", "update", "defender", "exposed", "all"], run["properties"]!["target"]!["enum"]!.AsArray().Select(n => n!.GetValue<string>()).ToArray());

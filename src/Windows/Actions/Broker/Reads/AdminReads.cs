@@ -41,5 +41,5 @@ public interface IAdminReadAdapter
 /// <summary>The helper's read registry: every adapter compiled into it. Host ↔ helper parity is asserted on this list.</summary>
 public static class BrokerReads
 {
-    public static IReadOnlyList<IAdminReadAdapter> Create(IReadWmi wmi) => [new DefenderHistoryRead(wmi), new EncryptionRead(wmi), new StorageHealthRead(wmi)];
+    public static IReadOnlyList<IAdminReadAdapter> Create(IReadWmi wmi) => [new DefenderHistoryRead(wmi)]; // m9 §21.11 item 6: disks and BitLocker are command entries now
 }

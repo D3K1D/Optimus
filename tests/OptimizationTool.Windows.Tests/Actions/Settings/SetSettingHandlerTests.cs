@@ -227,6 +227,44 @@ public class SetSettingHandlerTests
         Assert.Equal(0, store.Writes);
     }
 
+    [Theory]
+    [InlineData("start.recent_items", "Start_TrackDocs", SettingsCatalog.Windows11)]
+    [InlineData("start.recommendations", "Start_IrisRecommendations", 22621)]
+    public void The_two_start_rows_write_their_exact_value_and_read_it_back(string id, string name, int minBuild)
+    {
+        // m9 §20.2 / §20.12: HKCU …\Explorer\Advanced, DWORD 1 on / 0 off, absent = on, the policy HideRecommendedSection manages it.
+        var row = SettingsCatalog.Find(id)!;
+        Assert.Equal(("user", "HKCU", 64, @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", name, "dword"),
+            (row.Scope, row.Hive, row.View, row.Key, row.Name, row.Type));
+        Assert.Equal(["on:1", "off:0"], row.Values.Select(v => $"{v.Value}:{v.Data}"));
+        Assert.Equal(("on", minBuild, "explorer"), (row.AbsentMeans, row.MinBuild, row.Notify));
+        Assert.All(row.PolicyKeys, p =>
+        {
+            Assert.Equal(@"software\policies\microsoft\windows\explorer", p.Key.ToLowerInvariant());
+            Assert.Equal("HideRecommendedSection", p.Name);
+        });
+        Assert.Equal(["HKCU", "HKLM"], row.PolicyKeys.Select(p => p.Hive));
+
+        // Absent (Windows' default, on) → off: written, read back, then undo removes the value again.
+        var (h, store, notifier) = New(build: minBuild);
+        var off = h.Resolve(Req(id, "off"));
+        Assert.True(off.Eligible, off.IneligibleMessage);
+        Assert.Equal(new PlanRow(row.Label, "Not set", "Off"), Assert.Single(off.Rows));
+        Assert.Equal("verified", h.Execute(Stored(off)).State);
+        Assert.Equal("0", store.Read(row.Location).Data!.ToJsonString());
+        Assert.Equal(["explorer"], notifier.Calls);
+        var undo = h.Resolve(h.UndoRequest(off.Target, off.Before)!);
+        Assert.Equal("verified", h.Execute(Stored(undo)).State);
+        Assert.False(store.Read(row.Location).Present);
+
+        // The policy key present → managed, nothing written.
+        var (m, managedStore, _) = New();
+        managedStore.Policies.Add(FakeRegistryStore.K(row.PolicyKeys[0]));
+        Assert.Equal("managed", m.Resolve(Req(id, "off")).IneligibleCode);
+        Assert.Equal(0, managedStore.Writes);
+        Assert.Equal("unsupported", New(build: minBuild - 1).H.Resolve(Req(id, "off")).IneligibleCode);
+    }
+
     [Fact]
     public void A_value_of_another_type_is_not_touched()
     {

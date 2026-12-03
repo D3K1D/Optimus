@@ -240,5 +240,6 @@ test('a typed question: no answer in the Activity panel; the question is its hea
   // app-flow passes the answer only for the first look (a scan answer), never for a typed question.
   const flow = fs.readFileSync(new URL('../js/app-flow.js', import.meta.url), 'utf8');
   assert.match(flow, /answer: lastDone && lastDone\.scan && !runInProgress \? OT\.runAnswer\(/);
-  assert.match(flow, /goal: lastDone && !lastDone\.scan \? lastDone\.q : null/);
+  // m9 §20.5: a first look that carried the kept first question is titled with that question.
+  assert.match(flow, /goal: lastDone && \(!lastDone\.scan \|\| lastDone\.kept\) \? lastDone\.q : null/);
 });

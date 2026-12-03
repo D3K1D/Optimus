@@ -76,7 +76,8 @@ public class FixPlanTests
         await AgentSetup.SetKey(r.C);
         var agent = r.Host.Server.Engine.Agent;
 
-        foreach (var level in new[] { "off", "ask" })
+        // m9 §21.11 item 11: one switch, change: only off refuses (a legacy "ask" grant is change on).
+        foreach (var level in new[] { "off" })
         {
             var t = (await AgentSetup.StartTask(r.C, reportId, grant: GrantWith(level))).Str("taskId");
             var refused = await agent.CallToolAsync(t, "propose_fix", FixArgs(), "in_app", null, default);
@@ -85,6 +86,8 @@ public class FixPlanTests
             Assert.DoesNotContain(Diagnostics.Tools(grant), s => s.Name == "propose_fix");
         }
 
+        var legacyAsk = (await AgentSetup.StartTask(r.C, reportId, grant: GrantWith("ask"))).Str("taskId");
+        Assert.Contains(Diagnostics.Tools(Grant.FromJson((await r.C.Call("agent.get", new JsonObject { ["taskId"] = legacyAsk }))["grant"]!)), s => s.Name == "propose_fix");
         var taskId = (await AgentSetup.StartTask(r.C, reportId, grant: GrantWith("fix"))).Str("taskId");
         Assert.Contains(Diagnostics.Tools(Grant.FromJson((await r.C.Call("agent.get", new JsonObject { ["taskId"] = taskId }))["grant"]!)), s => s.Name == "propose_fix");
         var proposed = await agent.CallToolAsync(taskId, "propose_fix", FixArgs(), "in_app", null, default);
@@ -145,8 +148,8 @@ public class FixPlanTests
         var taskId = (await AgentSetup.StartTask(r.C, reportId, grant: GrantWith("fix"))).Str("taskId");
         var proposed = await r.Host.Server.Engine.Agent.CallToolAsync(taskId, "propose_fix", FixArgs(), "in_app", null, default);
         var plan = await r.C.Call("action.get", new JsonObject { ["planId"] = proposed.Str("planId") });
-        // The task's grant narrows to single changes between the dialog and the approve.
-        r.Host.Server.Engine.Store.Write(db => db.Exec("UPDATE agent_tasks SET body = json_set(body, '$.grant.changes', 'ask') WHERE task_id = $t", ("$t", taskId)));
+        // The task's grant loses change (m9 §21.11 item 11) between the dialog and the approve.
+        r.Host.Server.Engine.Store.Write(db => db.Exec("UPDATE agent_tasks SET body = json_set(body, '$.grant.change', json('false')) WHERE task_id = $t", ("$t", taskId)));
         var nonce = await Act.Nonce(r.C, plan.Str("planId"));
         var refused = await r.C.Fails("action.approve", Act.ApproveParams(plan, nonce));
         Assert.Equal("cancelled", refused.ErrorData.Str("reason"));

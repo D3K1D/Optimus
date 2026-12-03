@@ -7,7 +7,7 @@
   "$defs": {
     "state": {
       "enum": ["working", "waiting_checks", "checking", "plan_ready", "running", "fixed", "done_reduced", "partly_fixed", "finished", "failed", "stopped", "unclear", "blocked", "needs_you", "nothing_to_fix", "no_fix"],
-      "description": "In this order of precedence: working (the attempt's turn runs) · waiting_checks / checking (administrator checks, §17.2; not produced before that phase) · plan_ready · running · fixed (verified, plan not reduced) · done_reduced (verified, steps left out or switched off) · partly_fixed (partial) · finished (a report-only tool or a script ended completed: never fixed) · failed (failed, not_run) · stopped (the run was stopped or ran out of time: stopped, timed_out) · unclear (indeterminate) · blocked (the attempt's last plan is ineligible; code says why) · needs_you / nothing_to_fix (the AI's opinion, below every host state) · no_fix (the turn ended with neither a plan nor an outcome, or failed). A declined, expired or cancelled last plan returns the card to normal (fix null)."
+      "description": "In this order of precedence: working (the attempt's turn runs) · waiting_checks / checking (administrator checks, §17.2; not produced before that phase) · plan_ready · running (approved or running; m9 §21.3: a paused checklist too) · fixed (verified, plan not reduced) · done_reduced (verified, steps left out or switched off) · partly_fixed (partial) · finished (a report-only tool ended completed, or m9 §21.3 a checklist ended done: never fixed) · failed (failed, not_run) · stopped (the run was stopped or ran out of time: stopped, timed_out) · unclear (indeterminate) · blocked (the attempt's last plan is ineligible; code says why) · needs_you / nothing_to_fix (the AI's opinion, below every host state) · no_fix (the turn ended with neither a plan nor an outcome, or failed). A declined, expired or cancelled last plan returns the card to normal (fix null)."
     },
     "opinion": {
       "type": "object", "required": ["outcome", "by", "taskId", "at"], "additionalProperties": false,
@@ -33,6 +33,7 @@
         "requestId": { "type": ["string", "null"], "description": "waiting_checks / checking: the administrator check request (§17.2)." },
         "opinion": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/opinion" }] },
         "code": { "type": ["string", "null"], "description": "blocked: the ineligible plan's code (e.g. admin_not_allowed, not_supported, too_large); null otherwise." },
+        "adminCase": { "$ref": "operation.schema.json#/$defs/adminCase", "description": "m9 §20.12: blocked: an administrator plan whose helper never ran (its code above), or an ineligible plan with a case; null otherwise." },
         "updatedAt": { "$ref": "scan.schema.json#/$defs/timestamp" }
       }
     },
@@ -47,18 +48,21 @@
     },
     "askParams": {
       "type": "object", "required": ["idempotencyKey", "taskId"], "additionalProperties": false,
-      "description": "agent.ask. intent fix needs cardId; text is optional with it (required otherwise); revise (with intent fix only) names the awaiting plan of this card's current attempt in this task (else -32602): after the ask's admission it is cancelled (revised) and a new attempt starts. Refusals: busy (-32013), cardId outside the task's report or scope (-32602), card_not_open (-32013), fix_active (-32013: something is waiting or running on the card).",
+      "description": "agent.ask. m9 §20.5: intent first_look is the host-written first look (the normal budget of 8 round trips); text is optional with it (the user's words, answered first; empty = a plain first look); cardId, revise or context with it → -32602. intent fix needs cardId; text is optional with it (required otherwise); revise (with intent fix only) names the awaiting plan of this card's current attempt in this task (else -32602): after the ask's admission it is cancelled (revised) and a new attempt starts. Refusals: busy (-32013), cardId outside the task's report or scope (-32602), card_not_open (-32013), fix_active (-32013: something is waiting or running on the card).",
       "properties": {
         "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 64 },
         "taskId": { "type": "string", "pattern": "^task-" },
         "text": { "type": "string", "maxLength": 2000 },
         "cardId": { "type": "string", "pattern": "^card-" },
-        "intent": { "const": "fix" },
+        "intent": { "enum": ["fix", "first_look", "recheck"], "description": "m9 §21 phase 6: recheck is Check again on the card's AI guide (needs cardId; the host writes the request, the AI answers with note_card looks_fixed | still_happening, an opinion that changes no status)." },
         "revise": { "type": "string", "pattern": "^plan-" },
         "context": { "type": "object" }
       },
       "allOf": [
-        { "if": { "required": ["intent"] }, "then": { "required": ["cardId"], "not": { "required": ["context"] } }, "else": { "required": ["text"], "properties": { "text": { "minLength": 1 } }, "not": { "required": ["revise"] } } }
+        { "if": { "required": ["intent"] }, "then": { "not": { "required": ["context"] } }, "else": { "required": ["text"], "properties": { "text": { "minLength": 1 } }, "not": { "required": ["revise"] } } },
+        { "if": { "required": ["intent"], "properties": { "intent": { "const": "fix" } } }, "then": { "required": ["cardId"] } },
+        { "if": { "required": ["intent"], "properties": { "intent": { "const": "recheck" } } }, "then": { "required": ["cardId"], "not": { "required": ["revise"] } } },
+        { "if": { "required": ["intent"], "properties": { "intent": { "const": "first_look" } } }, "then": { "not": { "anyOf": [{ "required": ["cardId"] }, { "required": ["revise"] }] } } }
       ]
     },
     "narrowParams": {

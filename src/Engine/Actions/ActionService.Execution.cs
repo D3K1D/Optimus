@@ -30,12 +30,12 @@ public sealed partial class ActionService
         return operationId;
     }
 
-    private static void Step(Db db, string operationId, string state, string? detail)
+    private static void Step(Db db, string operationId, string state, string? detail, string? why = null)
     {
         var seq = (long)db.Scalar("SELECT COALESCE(MAX(seq), 0) + 1 FROM operation_steps WHERE operation_id = $o", ("$o", operationId))!;
         db.Exec("INSERT INTO operation_steps (operation_id, seq, state, at, detail) VALUES ($o, $s, $st, $t, $d)",
             ("$o", operationId), ("$s", seq), ("$st", state), ("$t", db.Now()), ("$d", detail));
-        LogStep(db, operationId, state, detail);
+        LogStep(db, operationId, state, detail, why);
     }
 
     /// <summary>Operation id → when its last journal step was written (the step's duration in the developer log).</summary>
@@ -43,11 +43,12 @@ public sealed partial class ActionService
 
     /// <summary>
     /// One line per journal step: the operation, its kind, the state (verified, completed, failed, indeterminate…), the
-    /// detail (an error code or "step n") and the time since its previous step. Failures are Warn with the kind's site.
+    /// detail (an error code or "step n"), the log-only why (an administrator failure's code and case) and the time since its
+    /// previous step. Failures (a script out of time included) are Warn with the kind's site.
     /// </summary>
-    private static void LogStep(Db db, string operationId, string state, string? detail)
+    private static void LogStep(Db db, string operationId, string state, string? detail, string? why)
     {
-        var failed = state is "failed" or "indeterminate" or "partial" or "rolled_back_failed";
+        var failed = state is "failed" or "indeterminate" or "partial" or "rolled_back_failed" or "timed_out";
         var dev = AppLog.Current.DevEnabled;
         if (!failed && !dev) return;
         var stepLevel = detail?.StartsWith("step ", StringComparison.Ordinal) == true;
@@ -66,10 +67,9 @@ public sealed partial class ActionService
         var (area, site) = kind switch
         {
             FixKind => ("fix", stepLevel ? ErrorSites.FixStepFailed : ErrorSites.FixOpFailed),
-            ScriptKind => ("script", ErrorSites.ScriptOpFailed),
             _ => ("action", ErrorSites.ActionOpFailed),
         };
-        var line = $"{area}: op {operationId} {state}{(string.IsNullOrEmpty(detail) ? "" : " " + detail)}{ms}";
+        var line = $"{area}: op {operationId} {state}{(string.IsNullOrEmpty(detail) ? "" : " " + detail)}{(string.IsNullOrEmpty(why) ? "" : " " + why)}{ms}";
         if (failed) AppLog.Current.Warn(line, site);
         else AppLog.Current.Debug(line);
     }
@@ -99,6 +99,8 @@ public sealed partial class ActionService
         if (op["manualUri"] is JsonValue manualUri) payload["manualUri"] = manualUri.DeepClone();
         if (op["settingsPath"] is JsonValue settingsPath) payload["settingsPath"] = settingsPath.DeepClone(); // design v59, beside manualUri
         if (op["result"] is JsonValue result) payload["result"] = result.DeepClone(); // a provider operation's own result name
+        if (op["itemList"] is JsonObject itemList) payload["itemList"] = itemList.DeepClone(); // m9 §20.11: each item's state, "n of k"
+        if (op["adminSession"] is JsonValue adminSession) payload["adminSession"] = adminSession.DeepClone(); // §21 P4: the helper's session opening
         db.AppendEvent("user", "operation.state", payload);
     }
 
@@ -196,8 +198,21 @@ public sealed partial class ActionService
                 {
                     using var deadline = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token, stop.Token);
                     deadline.CancelAfter(provider ? _options.ProviderTimeout : _options.SettingTimeout);
-                    work = handler.ExecuteAsync(execution, provider ? progress : null, deadline.Token);
+                    // m9 §20.11: an item-list handler reports each item as it ends, whatever its kind: its state and "n of k" in
+                    // one operation.state event (ItemDone), so its progress lines are not needed.
+                    var run = handler is IItemListHandler ? execution with { ItemDone = item => ItemDone(operationId, item) } : execution;
+                    work = handler.ExecuteAsync(run, provider ? progress : null, deadline.Token);
                     try { outcome = await work.WaitAsync(deadline.Token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) when (handler.WaitsForUser)
+                    {
+                        // m9 §20.7: Stop waiting (or the host's deadline) ends only Optimus's waiting: the handler takes one
+                        // last look and returns; the program it started is never ended. No answer in time: not confirmed.
+                        try { outcome = await work.WaitAsync(StopGrace).ConfigureAwait(false); }
+                        catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
+                        {
+                            outcome = new ActionOutcome("indeterminate", [], "Not confirmed: Optimus stopped waiting.", NotConfirmed, "Stopped waiting.");
+                        }
+                    }
                     catch (OperationCanceledException) when (stop.IsCancellationRequested)
                     {
                         // Give the handler a moment to end its tool; if it does not, its task keeps the plan's locks (Straggler).
@@ -207,7 +222,8 @@ public sealed partial class ActionService
                     }
                 }
                 finally { if (provider) lock (_gate) _stopSignals.Remove(operationId); }
-                if (stop.IsCancellationRequested) outcome = Stopped(outcome);
+                // A waiting action's Stop is "stopped waiting" (its own outcome), unless it came before the program started.
+                if (stop.IsCancellationRequested && (!handler.WaitsForUser || outcome.Code == "cancelled")) outcome = Stopped(outcome);
             }
             if (admin is not null && provider && outcome.Code == "stopped") outcome = Stopped(outcome);
         }
@@ -221,7 +237,7 @@ public sealed partial class ActionService
             outcome = new ActionOutcome("indeterminate", [], "The result could not be confirmed.", "error", ex.GetType().Name);
         }
         if (Both(pendingBroker, Straggler(work, handler.ActionId)) is { } stillWriting) keep(stillWriting);
-        _store.Write(db => Finish(db, handler, operationId, outcome, provider, brokerReceiptId));
+        _store.Write(db => Finish(db, handler, operationId, outcome, provider, brokerReceiptId, elevated: admin is not null));
     }
 
     private static Task? Both(Task? a, Task? b) => a is null ? b : b is null ? a : Task.WhenAll(a, b);
@@ -315,6 +331,23 @@ public sealed partial class ActionService
         }
         catch (OperationCanceledException)
         {
+            // m9 §20.12: a call that ends at once with nothing sent (it was still waiting for another helper's exclusion,
+            // helper_busy) is that not-started failure, not an unknown result.
+            if (run is not null)
+            {
+                try
+                {
+                    if (await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(1), CancellationToken.None)).ConfigureAwait(false) == run
+                        && run.IsCompletedSuccessfully && !run.Result.Dispatched && run.Result.Ended is not { IsCompleted: false })
+                    {
+                        var code = run.Result.Steps.Count > 0 ? run.Result.Steps[0].Outcome.Code : null;
+                        AppLog.Current.Info($"action: deadline passed; the helper call ended not started reason={code ?? "none"} adminCase={AdminFailCases.Of(code) ?? "none"}",
+                            ErrorSites.ActionElevationNotStarted);
+                        return run.Result;
+                    }
+                }
+                catch (Exception) { /* fall through: unknown */ }
+            }
             // The broker session may still be writing: whoever holds the steps' locks keeps them until it ends, i.e. until
             // the call returns AND the process it launched has exited. The call may already have completed while the deadline
             // won (m9 review S1): its Ended still counts, so the session's end is taken whether or not the call completed.
@@ -357,7 +390,18 @@ public sealed partial class ActionService
         }
     }
 
-    private void Finish(Db db, IActionHandler handler, string operationId, ActionOutcome outcome, bool provider, string? brokerReceiptId = null)
+    /// <summary>
+    /// The plan's record of an administrator session that never ran (m9 §20.12), in the plan's ineligible field as a declined
+    /// plan has always had it: {code, message, adminCase?}.
+    /// </summary>
+    internal static JsonObject NotRunError(string code, string? message, string? adminCase)
+    {
+        var e = new JsonObject { ["code"] = code, ["message"] = message };
+        if (adminCase is not null) e["adminCase"] = adminCase;
+        return e;
+    }
+
+    private void Finish(Db db, IActionHandler handler, string operationId, ActionOutcome outcome, bool provider, string? brokerReceiptId = null, bool elevated = false)
     {
         var op = LoadOperation(db, operationId);
         var plan = LoadPlan(db, op.Text("planId"));
@@ -367,8 +411,9 @@ public sealed partial class ActionService
         // A handler that only relays a tool's report (repairs, DNS flush) ends "completed": never verified (m9 §3.8).
         var (state, planStatus) = outcome.State switch
         {
-            "completed" when handler.ReportsOnly => ("completed", "completed"),
+            "completed" when handler.ReportsOnly || handler.WaitsForUser => ("completed", "completed"),
             "verified" or "completed" => ("verified", "verified"),
+            "partial" when handler is IItemListHandler => ("partial", "partial"), // m9 §20.11: some items moved, some not
             "failed" => ("failed", "failed"),
             "declined" => ("failed", "declined"),
             "cancelled" => ("failed", "cancelled"),
@@ -393,19 +438,29 @@ public sealed partial class ActionService
             };
         // m9 §3.5: the broker's protected record of an administrator write; its undo names it (undoOf {receiptId, n}).
         if (state == "verified" && brokerReceiptId is not null) op["receipt"]!["brokerReceiptId"] = brokerReceiptId;
+        var code = outcome.State == "declined" ? outcome.Code ?? "uac_cancelled" : outcome.Code ?? outcome.State;
+        // m9 §20.12: an administrator write's helper failure carries its case (the one table), and when nothing was written
+        // (failed or declined with a case: the helper never ran it) the plan carries the code once, as a declined plan does.
+        var adminCase = elevated && state is not ("verified" or "completed") ? AdminFailCases.Of(code) : null;
         op["error"] = state is "verified" or "completed" ? null : new JsonObject
         {
-            ["code"] = outcome.State == "declined" ? outcome.Code ?? "uac_cancelled" : outcome.Code ?? outcome.State,
+            ["code"] = code,
             ["message"] = outcome.Message ?? outcome.ReceiptText,
         };
+        if (adminCase is not null) op["error"]!["adminCase"] = adminCase;
+        if (op["error"] is JsonObject oe) ErrorDetail(oe, outcome);
         if (state is not ("verified" or "completed")) op["observed"] = outcome.Observed.DeepClone();
         // A plan whose resolution withdrew undo (no execution fingerprint, m9 §3.2) is not undoable either.
         var undoable = state == "verified" && handler.SupportsUndo && !provider && plan["undo"]?["supported"]?.GetValue<bool>() != false;
+        // m9 §20.11: an item-list operation keeps each item's state and its local records; it can be put back while an item moved.
+        if (handler is IItemListHandler) undoable = FinishItems(db, op, plan, outcome, handler, undoable);
         op["undo"] = undoable ? new JsonObject { ["available"] = true, ["reason"] = null }
             : new JsonObject { ["available"] = false, ["reason"] = state is "verified" or "completed" ? "not_supported" : "not_verified" };
-        Step(db, operationId, state, op["error"]?["code"]?.GetValue<string>());
+        // The log carries the administrator failure's case (the one table; none when the code keeps its own words).
+        Step(db, operationId, state, op["error"]?["code"]?.GetValue<string>(), elevated && state is not ("verified" or "completed") ? $"adminCase={adminCase ?? "none"}" : null);
         SaveOperation(db, op);
-        SavePlan(db, plan, planStatus, planStatus == "declined" ? new JsonObject { ["code"] = op["error"]!.Text("code"), ["message"] = "Approval was cancelled in Windows." } : null);
+        var notWritten = adminCase is not null && planStatus is "failed" or "declined";
+        SavePlan(db, plan, planStatus, planStatus == "declined" || notWritten ? NotRunError(code, planStatus == "declined" ? "Approval was cancelled in Windows." : op["error"]!.Text("message"), adminCase) : null);
         StateEvent(db, op);
 
         // A verified change shows as a decision on its card (m9 §17.3: plan.cardId, else the finding's), with undo availability.
@@ -421,8 +476,9 @@ public sealed partial class ActionService
     {
         var op = (JsonObject)LoadOperation(db, operationId).DeepClone();
         op.Remove("preimage");
+        op.Remove(ItemRecordsField); // m9 §20.7: the local put-back anchors never leave the host
         if (op.Text("kind") == FixKind) return FixOperationView(db, op);
-        if (op.Text("kind") == ScriptKind) return op; // m9 §5.7: steps null; its own lifecycle, receipt and options
+        if (op.Text("kind") == ChecklistKind) return ChecklistOperationView(db, op); // m9 §21.3
         op["steps"] = new JsonArray(db.Query("SELECT state, at, detail FROM operation_steps WHERE operation_id = $o ORDER BY seq",
             r => (JsonNode?)new JsonObject { ["state"] = r.GetString(0), ["at"] = r.GetString(1), ["detail"] = r.IsDBNull(2) ? null : r.GetString(2) },
             ("$o", operationId)).ToArray());
@@ -466,6 +522,7 @@ public sealed partial class ActionService
         var key = P.IdempotencyKey(p);
         var operationId = P.Req(p, "operationId", 64);
         var wanted = UndoSteps(p);
+        var wantedItems = UndoItemNumbers(p); // m9 §20.11: put back these items (null: every moved item)
         return await IdempotentAsync("action.undo", key, p, async () =>
         {
             AppLog.Current.Debug($"action: undo requested op={operationId}{(wanted is null ? "" : " steps=" + wanted.Count)}");
@@ -475,10 +532,17 @@ public sealed partial class ActionService
                 return (o, LoadPlan(db, o.Text("planId")));
             });
             // m9 §4: a fix is undone as a new fix plan of its verified, undoable steps (or the ones named in steps).
-            if (IsScript(plan)) throw new RpcError(ErrorCodes.InvalidState, "A script can't be undone.", new JsonObject { ["reason"] = "not_undoable" });
+            if (wantedItems is not null && (IsFix(plan) || Handler(plan.Text("actionId")) is not IItemListHandler))
+                throw RpcError.Params("items", "items applies to a change with an item list only.");
             if (IsFix(plan)) return await UndoFixAsync(op, plan, wanted).ConfigureAwait(false);
+            if (IsChecklist(plan)) // m9 §21.3: the undo commands in reverse order, as a new checklist
+            {
+                if (wantedItems is not null) throw RpcError.Params("items", "items applies to a change with an item list only.");
+                return await UndoChecklistAsync(op, plan, wanted).ConfigureAwait(false);
+            }
             if (wanted is not null) throw RpcError.Params("steps", "steps applies to a multi-step fix only.");
             var handler = Handler(plan.Text("actionId")) ?? throw RpcError.State("unavailable", "That action is not available in this build.");
+            if (handler is IItemListHandler itemHandler) return await UndoItemsAsync(itemHandler, op, plan, wantedItems).ConfigureAwait(false);
             var findingId = plan["findingId"]?.GetValue<string>();
             var manualUri = plan["ineligible"]?["manualUri"]?.GetValue<string>();
 
@@ -520,12 +584,11 @@ public sealed partial class ActionService
     /// </summary>
     internal async Task ReconcileAsync()
     {
-        ReconcileScripts(); // m9 §5.4: never replayed; indeterminate or not_run, never through the setting journal below
+        ReconcileChecklists(); // m9 §21.3: never resumed; a step that was running failed (interrupted)
         var pending = _store.Read(db => db.Query("SELECT operation_id FROM operations WHERE state IN ('prepared','attempted')", r => r.GetString(0)));
         foreach (var operationId in pending)
         {
             var kind = _store.Read(db => LoadOperation(db, operationId)).Text("kind");
-            if (kind == ScriptKind) continue;
             if (kind == FixKind)
             {
                 await ReconcileFixAsync(operationId).ConfigureAwait(false);
@@ -553,6 +616,15 @@ public sealed partial class ActionService
                 : new ActionOutcome("indeterminate", live, "The setting has another value after a restart.", "interrupted", "Unexpected value.");
             var provider = plan.Text("kind") == "provider";
             if (provider && live is null) outcome = outcome with { State = "indeterminate" };
+            // m9 §20.7: a program the user was working through when the host stopped: gone is verified, anything else is not
+            // confirmed (never "failed": the uninstaller may still be open), so Check again can settle it.
+            if (handler?.WaitsForUser == true && outcome.State != "verified")
+            {
+                AppLog.Current.Warn($"action: reconcile {operationId} waiting action reason={NotConfirmed} was={outcome.State} read={(live is null ? "no" : "yes")}",
+                    ErrorSites.ActionReconcileNotConfirmed);
+                outcome = new ActionOutcome("indeterminate", live ?? [], "Not confirmed: Optimus stopped while waiting. Check again reads whether the program is gone.",
+                    NotConfirmed, "The app stopped while waiting.");
+            }
             string? brokerReceiptId = null;
             if (plan.Text("privilege") == "admin")
             {
@@ -604,6 +676,74 @@ public sealed partial class ActionService
         public Task<ActionOutcome> ExecuteAsync(ActionExecution execution, IProgress<string>? progress, CancellationToken ct) => throw new InvalidOperationException();
         public ActionRequest? UndoRequest(JsonObject target, JsonObject before) => null;
     }
+
+    // ---------------------------------------------------------------- Check again (m9 §20.7, §20.11)
+
+    /// <summary>The error code of a waiting action that ended without an answer (Stop waiting, its own limit, a restart).</summary>
+    public const string NotConfirmed = "not_confirmed";
+
+    /// <summary>m9 §20.7: the outcome's finer reason and Windows error number on an operation (or step) error.</summary>
+    internal static void ErrorDetail(JsonObject error, ActionOutcome outcome)
+    {
+        if (outcome.Reason is { Length: > 0 } reason) error["reason"] = reason;
+        if (outcome.Win32 is { } win32 && win32 != 0) error["win32"] = win32;
+    }
+
+    /// <summary>
+    /// operation.recheck {operationId} (desktop): Check again for a waiting action (<see cref="IActionHandler.WaitsForUser"/>)
+    /// that ended not confirmed. Reads the target once: the change is there (equals the plan's after) → verified, with a
+    /// receipt and the card closed as any verified change; still as before → completed ("still installed"); unreadable →
+    /// stays as it was (-32013 unavailable). Starts nothing and ends nothing. Any other operation → -32013 not_recheckable.
+    /// Returns the operation.
+    /// </summary>
+    public async Task<JsonNode> OperationRecheckAsync(JsonObject p)
+    {
+        var operationId = P.Req(p, "operationId", 64);
+        var (op, plan) = _store.Read(db =>
+        {
+            var o = LoadOperation(db, operationId);
+            return (o, LoadPlan(db, o.Text("planId")));
+        });
+        var handler = IsFix(plan) ? null : Handler(plan.Text("actionId"));
+        if (handler is null || !handler.WaitsForUser || !Unconfirmed(op))
+        {
+            AppLog.Current.Warn($"action: check again {operationId} refused reason=not_recheckable state={op.Text("state")}", ErrorSites.ActionCheckAgain);
+            throw RpcError.State("not_recheckable", "Only a change Optimus stopped waiting for can be checked again.");
+        }
+        JsonObject live;
+        try
+        {
+            using var cts = new CancellationTokenSource(_options.ResolveTimeout);
+            live = await handler.ReadTargetAsync(plan["target"]!.DeepClone().AsObject(), cts.Token).WaitAsync(cts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not RpcError)
+        {
+            AppLog.Current.Warn($"action: check again {operationId} unreadable reason=unavailable ex={ex.GetType().Name}", ErrorSites.ActionCheckAgain);
+            throw RpcError.State("unavailable", "Optimus couldn't read it just now. Try again.");
+        }
+        var outcome = handler.RecheckOutcome(live, Same(live, plan["after"]));
+        if (outcome.State is not ("verified" or "completed"))
+        {
+            AppLog.Current.Warn($"action: check again {operationId} unreadable reason=unavailable state={outcome.State}", ErrorSites.ActionCheckAgain);
+            throw RpcError.State("unavailable", "Optimus couldn't read it just now. Try again.");
+        }
+        return _store.Write(db =>
+        {
+            var current = LoadOperation(db, operationId);
+            if (Unconfirmed(current))
+            {
+                Finish(db, handler, operationId, outcome, provider: true);
+                var after = LoadOperation(db, operationId);
+                after["rechecked"] = true;
+                SaveOperation(db, after);
+                AppLog.Current.Info($"action: check again {operationId} ended state={outcome.State}",
+                    ErrorSites.ActionCheckAgain);
+            }
+            return (JsonNode)OperationView(db, operationId);
+        });
+    }
+
+    private static bool Unconfirmed(JsonObject op) => op.Text("state") == "indeterminate" && op["error"]?["code"]?.GetValue<string>() == NotConfirmed;
 
     // ---------------------------------------------------------------- manual tasks
 

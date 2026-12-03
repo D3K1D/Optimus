@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.optimizationtool.invalid/v1/storage-tree.schema.json",
+  "title": "Folder tree on storage cards",
+  "description": "m9 §20.7 storage.tree (desktop only, read-only): one level at a time under a storage card's subject, biggest first, at most 25 rows and \"N more\". The subject is the storage.folders items the card cites (an AI card), else the user's own folders on the card's drive. Sizes are bytes; the page formats them (the design's CardContents {total, items, more}; `open` is the page's own state). A folder's size is counted in the background: until it is done the row has counting true and the bytes found so far (or null), and the level has counting true and retryAfterMs; the page asks for the same node again (no event). Node IDs are opaque, bound to the report and the card, and unknown after a restart (-32602 field node). Links and cloud items are shown as such and never opened. Errors: -32001 unknown report or card; -32013 {reason: unavailable | not_storage_card | node_gone | node_not_folder | unreadable}; -32602 an unknown parameter or node.",
+  "$ref": "#/$defs/result",
+  "$defs": {
+    "nodeId": { "type": "string", "pattern": "^nd-[0-9a-f]{20}$" },
+    "params": {
+      "type": "object", "required": ["reportId", "cardId"], "additionalProperties": false,
+      "properties": {
+        "reportId": { "type": "string", "maxLength": 64 },
+        "cardId": { "type": "string", "maxLength": 64 },
+        "node": { "oneOf": [{ "$ref": "#/$defs/nodeId" }, { "type": "null" }], "description": "Absent or null: the card's own level (its subject). Else an id from an earlier answer for this report and card." }
+      }
+    },
+    "item": {
+      "type": "object",
+      "required": ["id", "name", "kind", "bytes", "files", "counting", "atLeast", "remove", "expandable", "cloud", "link"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/nodeId" },
+        "name": { "type": "string", "description": "The item's real name (shown to the user on this PC only; never sent to an AI). One of the user's own folders at the top of a drive card is named by its class: Downloads, Desktop, Documents, Pictures, Videos, Music, Temporary files." },
+        "kind": { "enum": ["folder", "file"] },
+        "bytes": { "type": ["integer", "null"], "minimum": 0, "description": "A file's size, or a folder's size (so far while counting). null: a link or a cloud folder (not counted), or a folder whose count has found nothing yet. A cloud placeholder file whose data is online counts 0." },
+        "files": { "type": ["integer", "null"], "minimum": 0, "description": "A folder's number of files (so far while counting); null for a file." },
+        "counting": { "type": "boolean" },
+        "atLeast": { "type": "boolean", "description": "The count stopped at its time or size bound, or a folder inside could not be read: the figures are a lower bound." },
+        "remove": { "type": "boolean", "description": "A plan waiting for the user's decision on this card would move this item to the Recycle Bin." },
+        "expandable": { "type": "boolean", "description": "A folder that opens (not a link, not a cloud item)." },
+        "cloud": { "type": "boolean" },
+        "link": { "type": "boolean" }
+      }
+    },
+    "result": {
+      "type": "object",
+      "required": ["reportId", "cardId", "node", "total", "counting", "items", "more"],
+      "additionalProperties": false,
+      "properties": {
+        "reportId": { "type": "string" },
+        "cardId": { "type": "string" },
+        "node": { "oneOf": [{ "$ref": "#/$defs/nodeId" }, { "type": "null" }] },
+        "total": { "type": "integer", "minimum": 0, "description": "The level's bytes known now, the rows beyond the cap included." },
+        "counting": { "type": "boolean" },
+        "retryAfterMs": { "type": "integer", "minimum": 100, "description": "Only while counting: when to ask again." },
+        "items": { "type": "array", "maxItems": 25, "items": { "$ref": "#/$defs/item" } },
+        "more": { "oneOf": [{ "type": "null" }, { "type": "object", "required": ["count", "bytes"], "additionalProperties": false,
+          "properties": { "count": { "type": "integer", "minimum": 1 }, "bytes": { "type": "integer", "minimum": 0 } } }] }
+      }
+    }
+  }
+}

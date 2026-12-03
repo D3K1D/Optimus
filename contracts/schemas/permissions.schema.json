@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.optimizationtool.invalid/v1/permissions.schema.json",
   "title": "AI permissions",
-  "description": "The user's AI permissions record (m9-ai-powers §1.1, settings key ai.permissions) and the result of ai.getPermissions / ai.setPermissions (§1.2). The record is the defaults every new task's grant is built from.",
+  "description": "The user's AI permissions record (m9-ai-powers §1.1, settings key ai.permissions; version 2 is the permissions model commands of §21.11 item 11) and the result of ai.getPermissions / ai.setPermissions (§1.2). The record is the defaults every new task's grant is built from. A stored version 1 record (do.changes off|ask|fix, do.scripts) is migrated on read: ask or fix → change on, scripts dropped, nothing lowered; an unreadable record reads all off with set false. The row \"Names and secrets · Never\" is display only, not a field.",
   "$ref": "#/$defs/result",
   "$defs": {
     "result": {
@@ -19,7 +19,7 @@
       "required": ["version", "revision", "set", "see", "do"],
       "additionalProperties": false,
       "properties": {
-        "version": { "const": 1 },
+        "version": { "const": 2 },
         "revision": { "type": "integer", "minimum": 0, "description": "0 until the first save; ai.setPermissions must send the current value (else -32002) and bumps it." },
         "set": { "type": "boolean", "description": "false until the user has finished the permissions page once." },
         "see": {
@@ -34,29 +34,25 @@
         },
         "do": {
           "type": "object",
-          "required": ["checks", "changes", "scripts", "web"],
+          "required": ["checks", "change", "admin", "web"],
           "additionalProperties": false,
           "properties": {
-            "checks": { "type": "boolean", "description": "every read-only diagnostic available on this PC" },
-            "changes": { "enum": ["off", "ask", "fix"] },
-            "scripts": { "type": "boolean", "description": "requires changes = fix (the host refuses it otherwise, -32602)" },
-            "web": { "type": "boolean" },
-            "admin": { "type": "boolean", "description": "m9 §17.1: administrator rights. Absent reads as false (a record stored before it, and ai.setPermissions from a page without the row); never pre-selected. The host writes it on every record and keeps it whatever available.admin says." }
+            "checks": { "type": "boolean", "description": "\"Look around with read-only commands\": run_command and every read-only diagnostic available on this PC (off gates both)." },
+            "change": { "type": "boolean", "description": "\"Make changes you approve\": request_action and propose_fix, each approved in the app. Replaces version 1's changes (off|ask|fix) and scripts." },
+            "admin": { "type": "boolean", "description": "m9 §17.1: \"Use administrator rights\"; never pre-selected. The host keeps it whatever available.admin says." },
+            "web": { "type": "boolean", "description": "\"Look things up online\"." }
           }
         }
-      },
-      "if": { "properties": { "do": { "properties": { "scripts": { "const": true } } } } },
-      "then": { "properties": { "do": { "properties": { "changes": { "const": "fix" } } } } }
+      }
     },
     "available": {
       "type": "object",
-      "required": ["tools", "web", "scripts", "admin"],
+      "required": ["tools", "web", "admin"],
       "additionalProperties": false,
-      "description": "What the selected provider can do with the record. tools: false for an explain-only account. web: computed by §6.4 (unknown until then). scripts: false until §5 ships. admin (m9 §17.1): the --enable-admin-actions flag; false = administrator rights are not available in this version.",
+      "description": "What the selected provider can do with the record. tools: false for an explain-only account. web: computed by §6.4 (unknown until then). admin (m9 §17.1): the --enable-admin-actions flag; false = administrator rights are not available in this version. No scripts entry (§21.11 item 11: scripts are part of change).",
       "properties": {
         "tools": { "type": "boolean" },
         "web": { "enum": ["yes", "no", "unknown"] },
-        "scripts": { "type": "boolean" },
         "admin": { "type": "boolean" }
       }
     },
@@ -70,9 +66,9 @@
           "type": "object",
           "required": ["see", "do"],
           "additionalProperties": false,
-          "description": "see and do with every field. version, revision and set may be echoed back; the host owns them.",
+          "description": "see and do with every field (version 2; the version 1 fields changes and scripts are refused). version, revision and set may be echoed back; the host owns them.",
           "properties": {
-            "version": { "const": 1 }, "revision": {}, "set": {},
+            "version": { "const": 2 }, "revision": {}, "set": {},
             "see": { "$ref": "#/$defs/record/properties/see" },
             "do": { "$ref": "#/$defs/record/properties/do" }
           }

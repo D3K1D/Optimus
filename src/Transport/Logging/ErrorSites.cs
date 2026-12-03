@@ -6,8 +6,9 @@ public sealed record ErrorSite(string Id, string Area, string Summary);
 /// <summary>
 /// The table of error-site ids. Every <c>"E-XXX-nnn"</c> literal under <c>src/</c> must be listed here (a test checks).
 /// To add one: a constant and one line in <see cref="All"/>, in its area's group.
-/// Areas: RES research, CHK check-up, PRV providers, ACT actions, FIX fix plans, SCR scripts, BEN bench, SCN scan,
-/// HST host, APP desktop shell, MCP bridge, BRK broker, UNH unhandled exceptions.
+/// Areas: RES research, CHK check-up, PRV providers, ACT actions, FIX fix plans, BEN bench, SCN scan,
+/// HST host, APP desktop shell, MCP bridge, BRK broker, UNH unhandled exceptions, FIL files.recycle, UNI program.uninstall,
+/// STO storage folders and tree, CMD commands (run_command, its worker, job and download zones), AGT agent tasks (permissions, card tools, asks).
 /// </summary>
 public static class ErrorSites
 {
@@ -41,6 +42,61 @@ public static class ErrorSites
     public const string ActionReconcile = "E-ACT-005";
     public const string ActionRecheck = "E-ACT-006";
     public const string ActionShutdown = "E-ACT-007";
+    public const string ActionElevationNotStarted = "E-ACT-008";
+    public const string AdminChecksEnded = "E-ACT-009";
+    public const string ActionCheckAgain = "E-ACT-010";
+    public const string ActionReconcileNotConfirmed = "E-ACT-011";
+    public const string AdminPlanNotOpened = "E-ACT-012";
+    public const string AdminPlanRestorePoint = "E-ACT-013";
+    public const string AdminPlanStepEnded = "E-ACT-014";
+    public const string AdminPlanEndFailed = "E-ACT-015";
+    public const string ChecklistSequenceRefused = "E-ACT-016";
+    public const string ChecklistFolder = "E-ACT-017";
+    public const string ChecklistRunFailed = "E-ACT-018";
+    public const string ChecklistRestorePoint = "E-ACT-019";
+    public const string ChecklistProgramUnresolved = "E-ACT-020";
+    public const string ChecklistHelperWait = "E-ACT-021";
+    public const string ChecklistUndoRead = "E-ACT-022";
+    public const string ChecklistCommandStep = "E-ACT-023";
+
+    // FIL: files.recycle (move to the Recycle Bin, put back, Try again, Show in File Explorer)
+    public const string FilesItemProgress = "E-FIL-001";
+    public const string FilesPutBackRefused = "E-FIL-002";
+    public const string FilesRetryRefused = "E-FIL-003";
+    public const string FilesDeletedPermanently = "E-FIL-004";
+    public const string FilesNotRecyclable = "E-FIL-005";
+    public const string FilesRecycleFailed = "E-FIL-006";
+    public const string FilesPutBackFailed = "E-FIL-007";
+    public const string FilesScanUnreadable = "E-FIL-008";
+    public const string FilesCloudCheck = "E-FIL-009";
+    public const string FilesRecycleCom = "E-FIL-010";
+    public const string FilesBinRecord = "E-FIL-011";
+    public const string FilesBinLookup = "E-FIL-012";
+    public const string FilesStaleBinRecord = "E-FIL-013";
+    public const string FilesPutBackException = "E-FIL-014";
+    public const string FilesRevealRefused = "E-FIL-015";
+    public const string FilesRevealOpenFailed = "E-FIL-016";
+    public const string FilesRunEnded = "E-FIL-017";
+    public const string FilesChangedAtDelete = "E-FIL-018";
+    public const string FilesRevealTask = "E-FIL-019";
+
+    // UNI: program.uninstall
+    public const string UninstallCommandRefused = "E-UNI-001";
+    public const string UninstallProtected = "E-UNI-002";
+    public const string UninstallReadFailed = "E-UNI-003";
+    public const string UninstallPinMismatch = "E-UNI-004";
+    public const string UninstallNotStarted = "E-UNI-005";
+    public const string UninstallNotConfirmed = "E-UNI-006";
+    public const string UninstallStillInstalled = "E-UNI-007";
+    public const string UninstallPollRead = "E-UNI-008";
+    public const string UninstallEnded = "E-UNI-009";
+    public const string UninstallProcessSnapshot = "E-UNI-010";
+
+    // STO: storage.folders and storage.tree
+    public const string StorageCountStopped = "E-STO-001";
+    public const string StorageTreeRefused = "E-STO-002";
+    public const string StorageNodesCleared = "E-STO-003";
+    public const string StorageFoldersPartial = "E-STO-004";
 
     // FIX: fix plans
     public const string FixOpFailed = "E-FIX-001";
@@ -50,14 +106,6 @@ public static class ErrorSites
     public const string FixBrokerFailed = "E-FIX-005";
     public const string FixReconcile = "E-FIX-006";
     public const string FixUndoStepFailed = "E-FIX-007";
-
-    // SCR: scripts
-    public const string ScriptOpFailed = "E-SCR-001";
-    public const string ScriptPolicyRead = "E-SCR-002";
-    public const string ScriptParser = "E-SCR-003";
-    public const string ScriptRunFailed = "E-SCR-004";
-    public const string ScriptRestorePoint = "E-SCR-005";
-    public const string ScriptTranscript = "E-SCR-006";
 
     // BEN: bench
     public const string BenchRunFailed = "E-BEN-001";
@@ -75,6 +123,30 @@ public static class ErrorSites
     public const string BrokerRefused = "E-BRK-003";
     public const string BrokerNoAnswer = "E-BRK-004";
     public const string BrokerExitError = "E-BRK-005";
+    public const string BrokerAnswerRefused = "E-BRK-006";
+    public const string BrokerNotStartedAfterRequest = "E-BRK-007";
+    public const string BrokerCheckTimeout = "E-BRK-008";
+    public const string BrokerPlanRefused = "E-BRK-009";
+    public const string BrokerPlanNotOpened = "E-BRK-010";
+    public const string BrokerPlanBroken = "E-BRK-011";
+    public const string BrokerPlanCallback = "E-BRK-012";
+
+    // CMD: commands (run_command: the worker, the parse, the classifier's refusals, runaway protection; the job and download zones)
+    public const string CommandWorkerUnavailable = "E-CMD-001";
+    public const string CommandNotStarted = "E-CMD-002";
+    public const string CommandRunFailed = "E-CMD-003";
+    public const string CommandTimedOut = "E-CMD-004";
+    public const string CommandParseUnavailable = "E-CMD-005";
+    public const string CommandIdentityUnreadable = "E-CMD-006";
+    public const string CommandAskStopped = "E-CMD-007";
+    public const string CommandWorkerClose = "E-CMD-008";
+    public const string CommandJobQuery = "E-CMD-009";
+    public const string CommandZoneUnreadable = "E-CMD-010";
+
+    // AGT: agent tasks (permissions, card tools, asks)
+    public const string PermissionsFailClosed = "E-AGT-001";
+    public const string CardToolRefused = "E-AGT-002";
+    public const string RecheckAskRefused = "E-AGT-003";
 
     // SCN: scan
     public const string ScanFailed = "E-SCN-001";
@@ -134,6 +206,7 @@ public static class ErrorSites
     public const string ResearchCliNoAnswer = "E-RES-030";
     public const string ResearchCliFolderAcl = "E-RES-031";
     public const string ResearchCliCleanup = "E-RES-032";
+    public const string ResearchCliObservedCapped = "E-RES-033";
 
     // CHK: check-up
     public const string CheckupNotStarted = "E-CHK-001";
@@ -181,6 +254,61 @@ public static class ErrorSites
         new ErrorSite(ActionReconcile, "ACT", "Action: restart reconcile failed"),
         new ErrorSite(ActionRecheck, "ACT", "Action: a manual recheck failed"),
         new ErrorSite(ActionShutdown, "ACT", "Action: stopping actions at shutdown failed"),
+        new ErrorSite(ActionElevationNotStarted, "ACT", "Action: the engine's deadline passed, but the helper call ended not started (code, case)"),
+        new ErrorSite(AdminChecksEnded, "ACT", "Administrator checks: how a request ended (state, code, case)"),
+        new ErrorSite(ActionCheckAgain, "ACT", "Check again (operation.recheck) of a waiting action: refused, unreadable, or its outcome"),
+        new ErrorSite(ActionReconcileNotConfirmed, "ACT", "Restart reconcile: a waiting action (program.uninstall) not seen done ends not_confirmed"),
+        new ErrorSite(AdminPlanNotOpened, "ACT", "Checklist: the helper's plan session did not open (code and case, or the exception type)"),
+        new ErrorSite(AdminPlanRestorePoint, "ACT", "Checklist: the restore point in the helper's session was not made (state, code, or the exception type)"),
+        new ErrorSite(AdminPlanStepEnded, "ACT", "Checklist: an administrator step ended other than done (state, code, exit code) or its exchange threw"),
+        new ErrorSite(AdminPlanEndFailed, "ACT", "Checklist: ending the helper's plan session failed (exception type)"),
+        new ErrorSite(ChecklistSequenceRefused, "ACT", "Checklist: the whole plan in order was refused at proposal or approval (code, n), had no parser, or its parser failed to close"),
+        new ErrorSite(ChecklistFolder, "ACT", "Checklist: the plan's scratch folder could not be made or removed (exception type)"),
+        new ErrorSite(ChecklistRunFailed, "ACT", "Checklist: the run, its finish, the step runner or a change step's handler threw (exception type)"),
+        new ErrorSite(ChecklistRestorePoint, "ACT", "Checklist: the restore point before user steps threw (exception type)"),
+        new ErrorSite(ChecklistProgramUnresolved, "ACT", "Checklist: a step's program was missing, locked or could not be placed before the step ran (code)"),
+        new ErrorSite(ChecklistHelperWait, "ACT", "Checklist: no answer from the helper's window in time after Run it anyway, or still ending 10 s after Stop"),
+        new ErrorSite(ChecklistUndoRead, "ACT", "Checklist: reading a change step's target for its undo failed (exception type)"),
+        new ErrorSite(ChecklistCommandStep, "ACT", "Checklist command step: stopped or timed out (whether PowerShell exited, processes left in the job), or not launched"),
+
+        // FIL
+        new ErrorSite(FilesItemProgress, "FIL", "files.recycle: an item's progress could not be saved (the final state is written at the end)"),
+        new ErrorSite(FilesPutBackRefused, "FIL", "files.recycle put back: refused (not_verified, not_supported, not_undoable)"),
+        new ErrorSite(FilesRetryRefused, "FIL", "Try again refused: files.recycle items (not_retryable, nothing_to_retry) or a single change on an evidence target (not_retryable)"),
+        new ErrorSite(FilesDeletedPermanently, "FIL", "files.recycle: Windows deleted an item for good instead of recycling it; the run stopped"),
+        new ErrorSite(FilesNotRecyclable, "FIL", "files.recycle: the progress sink refused a permanent delete; the item is left out (noRecycleBin)"),
+        new ErrorSite(FilesRecycleFailed, "FIL", "files.recycle: an item could not be moved (HRESULT)"),
+        new ErrorSite(FilesPutBackFailed, "FIL", "files.recycle put back: an item could not be moved back (HRESULT)"),
+        new ErrorSite(FilesScanUnreadable, "FIL", "files.recycle: a folder could not be read in full while checking it"),
+        new ErrorSite(FilesCloudCheck, "FIL", "files.recycle: the cloud sync-root check is unavailable (cldapi)"),
+        new ErrorSite(FilesRecycleCom, "FIL", "files.recycle: the shell file operation failed with a COM error"),
+        new ErrorSite(FilesBinRecord, "FIL", "files.recycle: a bin item's $I record could not be read"),
+        new ErrorSite(FilesBinLookup, "FIL", "files.recycle: looking a bin item up in the shell's Recycle Bin failed"),
+        new ErrorSite(FilesStaleBinRecord, "FIL", "files.recycle put back: the item is back but its $I record was not removed"),
+        new ErrorSite(FilesPutBackException, "FIL", "files.recycle put back: the move threw"),
+        new ErrorSite(FilesRevealRefused, "FIL", "Show in File Explorer: refused (bad params, unknown item, or a stored path that is not plain and local)"),
+        new ErrorSite(FilesRevealOpenFailed, "FIL", "Show in File Explorer: File Explorer could not be opened"),
+        new ErrorSite(FilesRunEnded, "FIL", "files.recycle: a recycle or put back ended (state and counts)"),
+        new ErrorSite(FilesChangedAtDelete, "FIL", "files.recycle: the item changed before the delete (D2); it is left out (reason=changed)"),
+        new ErrorSite(FilesRevealTask, "FIL", "Show in File Explorer from a confirm window: the reveal task threw (exception type)"),
+
+        // UNI
+        new ErrorSite(UninstallCommandRefused, "UNI", "program.uninstall: the uninstall command was refused by the parser (its key)"),
+        new ErrorSite(UninstallProtected, "UNI", "program.uninstall: the program is protected (its category)"),
+        new ErrorSite(UninstallReadFailed, "UNI", "program.uninstall: the registration or the uninstaller could not be read at preview"),
+        new ErrorSite(UninstallPinMismatch, "UNI", "program.uninstall: the uninstaller no longer matches its pin (changed_since)"),
+        new ErrorSite(UninstallNotStarted, "UNI", "program.uninstall: the uninstaller was not started (cancelled, failed with its Win32 error, not opened)"),
+        new ErrorSite(UninstallNotConfirmed, "UNI", "program.uninstall: Optimus stopped waiting (Stop waiting or the 30-minute limit)"),
+        new ErrorSite(UninstallStillInstalled, "UNI", "program.uninstall: the uninstaller closed and the program is still installed"),
+        new ErrorSite(UninstallPollRead, "UNI", "program.uninstall: reading the registration threw while waiting"),
+        new ErrorSite(UninstallEnded, "UNI", "program.uninstall: the registration is gone (uninstalled)"),
+        new ErrorSite(UninstallProcessSnapshot, "UNI", "program.uninstall: no process snapshot while waiting (Win32 error); Optimus keeps waiting"),
+
+        // STO
+        new ErrorSite(StorageCountStopped, "STO", "storage.tree: a folder count stopped at its bound (time or entries) or a folder could not be read"),
+        new ErrorSite(StorageTreeRefused, "STO", "storage.tree: a request was refused (unreadable, node_gone)"),
+        new ErrorSite(StorageNodesCleared, "STO", "storage.tree: the node-id table was full and was cleared"),
+        new ErrorSite(StorageFoldersPartial, "STO", "storage.folders: the check ended partial (counts)"),
 
         // FIX
         new ErrorSite(FixOpFailed, "FIX", "Fix plan: the operation ended failed, partial or indeterminate"),
@@ -192,12 +320,6 @@ public static class ErrorSites
         new ErrorSite(FixUndoStepFailed, "FIX", "Fix plan: preparing the undo of a step failed"),
 
         // SCR
-        new ErrorSite(ScriptOpFailed, "SCR", "Script: the run ended failed or indeterminate"),
-        new ErrorSite(ScriptPolicyRead, "SCR", "Script: the execution policy could not be read"),
-        new ErrorSite(ScriptParser, "SCR", "Script: the PowerShell parser is unavailable"),
-        new ErrorSite(ScriptRunFailed, "SCR", "Script: the runner, a transition or the finish failed"),
-        new ErrorSite(ScriptRestorePoint, "SCR", "Script: the restore point failed"),
-        new ErrorSite(ScriptTranscript, "SCR", "Script: the transcript could not be stored or read"),
 
         // BEN
         new ErrorSite(BenchRunFailed, "BEN", "Bench: the run failed or could not be finished"),
@@ -212,9 +334,33 @@ public static class ErrorSites
         // BRK
         new ErrorSite(BrokerUacCancelled, "BRK", "Broker: the user cancelled the UAC prompt"),
         new ErrorSite(BrokerNotConnected, "BRK", "Broker: not started, timed out, or failed verification (mismatch, different admin)"),
-        new ErrorSite(BrokerRefused, "BRK", "Broker: the request was refused before launch (bad request, action not allowed, missing)"),
-        new ErrorSite(BrokerNoAnswer, "BRK", "Broker: no or a bad answer after the request was sent (result unknown)"),
-        new ErrorSite(BrokerExitError, "BRK", "Broker: exited with 2 (bad arguments), 3 (exception) or an unknown code"),
+        new ErrorSite(BrokerRefused, "BRK", "Broker: refused before launch on a write, script or checks (bad request, not allowed, missing, nonce reuse, helper busy, checks off)"),
+        new ErrorSite(BrokerNoAnswer, "BRK", "Broker: no or a bad answer after the request was sent (result unknown), or checks interrupted or malformed"),
+        new ErrorSite(BrokerExitError, "BRK", "Broker: its exit (by name, or the number), when it is not its own wrote or nothing-written end"),
+        new ErrorSite(BrokerAnswerRefused, "BRK", "Broker: the helper answered with a code (a refusal before anything ran, a step not done, a script's not-started frame, a checks end other than complete)"),
+        new ErrorSite(BrokerNotStartedAfterRequest, "BRK", "Broker: no answer after the request, but the helper's exit proves nothing was written or run"),
+        new ErrorSite(BrokerCheckTimeout, "BRK", "Broker: an administrator check ran past the helper's watchdog (timeout)"),
+        new ErrorSite(BrokerPlanRefused, "BRK", "Broker plan session: refused by the host before launch (bad_request, broker_missing, nonce_reuse)"),
+        new ErrorSite(BrokerPlanNotOpened, "BRK", "Broker plan session: the helper was launched but the session did not open (code and case)"),
+        new ErrorSite(BrokerPlanBroken, "BRK", "Broker plan session: a step's frames broke off (step n, started or not); the result is unknown"),
+        new ErrorSite(BrokerPlanCallback, "BRK", "Broker plan session: a host callback threw (window shown, step started)"),
+
+        // CMD
+        new ErrorSite(CommandWorkerUnavailable, "CMD", "Commands: the worker could not be started (the factory's reason, the step that failed, or it threw); commands are unavailable"),
+        new ErrorSite(CommandNotStarted, "CMD", "Commands: the worker refused a spec before anything ran (code, element kind)"),
+        new ErrorSite(CommandRunFailed, "CMD", "Commands: a run failed in the worker (worker_failed, launch_failed, an error frame) or the worker threw"),
+        new ErrorSite(CommandTimedOut, "CMD", "Commands: a run timed out in the worker, or the host's backstop fired"),
+        new ErrorSite(CommandParseUnavailable, "CMD", "Commands: the parse timed out, threw or was unavailable (fail closed)"),
+        new ErrorSite(CommandIdentityUnreadable, "CMD", "Commands: the name map's identity or this PC's own adapter addresses could not be read"),
+        new ErrorSite(CommandAskStopped, "CMD", "Commands: runaway protection ended an ask, a run or a task (too_many_commands: commands, turns, the CLI's max turns, exhausted)"),
+        new ErrorSite(CommandWorkerClose, "CMD", "Commands: closing a worker failed, or its gate wait timed out"),
+        new ErrorSite(CommandJobQuery, "CMD", "Commands: a job's process count could not be read (Win32 error); the step stops waiting"),
+        new ErrorSite(CommandZoneUnreadable, "CMD", "Downloaded-installer check: the Zone.Identifier stream could not be read; treated as no zone"),
+
+        // AGT
+        new ErrorSite(PermissionsFailClosed, "AGT", "Permissions: the stored record could not be read; everything is off (fail closed)"),
+        new ErrorSite(CardToolRefused, "AGT", "explain_card / guide_card refused (unknown card, a place to open not on the list)"),
+        new ErrorSite(RecheckAskRefused, "AGT", "agent.ask recheck (Check again on a guide) refused (no cardId, card out of scope)"),
 
         // SCN
         new ErrorSite(ScanFailed, "SCN", "Scan: the run failed"),
@@ -274,6 +420,7 @@ public static class ErrorSites
         new ErrorSite(ResearchCliNoAnswer, "RES", "Headless research: the CLI gave no answer (exit code, stderr length)"),
         new ErrorSite(ResearchCliFolderAcl, "RES", "Headless research: restricting the run folder failed"),
         new ErrorSite(ResearchCliCleanup, "RES", "Headless research: deleting the run folder failed"),
+        new ErrorSite(ResearchCliObservedCapped, "RES", "Headless research: the observed-sources cap was reached and later sources were not recorded (counts)"),
 
         // CHK
         new ErrorSite(CheckupNotStarted, "CHK", "Check-up: not started (refused or web \"no\")"),

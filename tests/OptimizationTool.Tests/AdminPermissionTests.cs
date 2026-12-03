@@ -1,9 +1,7 @@
 using System.Text.Json.Nodes;
 using OptimizationTool.Engine;
 using OptimizationTool.Engine.Actions;
-using OptimizationTool.Engine.Actions.Scripts;
 using OptimizationTool.Engine.Agent;
-using OptimizationTool.Tests.Scripts;
 using OptimizationTool.Transport;
 
 namespace OptimizationTool.Tests;
@@ -11,8 +9,8 @@ namespace OptimizationTool.Tests;
 /// <summary>
 /// contracts/m9-ai-powers.md §17.1: administrator rights as a permission. do.admin in the record (absent = false), grant.admin,
 /// available.admin (the --enable-admin-actions flag), and the one enforcement rule for AI-requested plans by their resolved
-/// privilege, at insert and again at approve, for single changes, fix plans and elevated scripts; fix steps blocked only by
-/// administrator rights are left out. The broker and the script runners are fakes: nothing is elevated, nothing touches this PC.
+/// privilege, at insert and again at approve, for single changes and fix plans; fix steps blocked only by
+/// administrator rights are left out. The broker is a fake: nothing is elevated, nothing touches this PC.
 /// </summary>
 public sealed class AdminPermissionTests
 {
@@ -42,7 +40,15 @@ public sealed class AdminPermissionTests
     };
 
     /// <summary>Settings a, b (user scope) and c (a machine-scope target: administrator), with an in-app provider and a fake CLI.</summary>
-    private static async Task<Rig> Start(bool flag, ScriptOptions? scripts = null, bool firewall = false)
+    /// <summary>
+    /// m9 §20.10: the release switch for this test's hosts (false: the flags gate, the compiled default in these tests), and the
+    /// host flags when they differ from what a test body expects (a released host ignores them; the body's flag then means
+    /// "administrator rights are available").
+    /// </summary>
+    private bool _released;
+    private bool? _hostFlags;
+
+    private async Task<Rig> Start(bool flag, bool firewall = false)
     {
         var pc = new FakeSettings().Set("a", "off").Set("b", "off").Set("c", "off");
         pc.Privilege["c"] = "admin";
@@ -54,18 +60,19 @@ public sealed class AdminPermissionTests
             McpExecutablePath = o.McpExecutablePath, CliRunner = new FakeCli(),
         };
         var host = TestHost.StartActions([new FakeActionModule(new FakeSettingHandler(pc))],
-            FakeAudit.Modules(new FakeWorld(), new CollectorOptions(), sampler: false), elevation: broker, agent: agent, scripts: scripts, enableAdmin: flag, enableFirewall: firewall);
+            FakeAudit.Modules(new FakeWorld(), new CollectorOptions(), sampler: false), elevation: broker, agent: agent, enableAdmin: _hostFlags ?? flag, enableFirewall: _hostFlags ?? firewall,
+            adminReleased: _released);
         var c = await host.ConnectAsync(minor: 5);
         var reportId = await AgentSetup.Report(c);
         await AgentSetup.SetKey(c);
         return new Rig(host, pc, broker, c, reportId);
     }
 
-    private static JsonObject GrantOf(string changes, bool? admin, bool checks = false, bool scripts = false)
+    /// <summary>m9 §21.11 item 11: the legacy changes value is still accepted on a grant.</summary>
+    private static JsonObject GrantOf(string changes, bool? admin, bool checks = false)
     {
         var g = AgentSetup.Grant(checks ? null : []);
         g["changes"] = changes;
-        if (scripts) g["scripts"] = true;
         if (admin is not null) g["admin"] = admin;
         return g;
     }
@@ -86,7 +93,7 @@ public sealed class AdminPermissionTests
 
     private static JsonObject Perms(string changes = "fix", bool? admin = false)
     {
-        var d = new JsonObject { ["checks"] = true, ["changes"] = changes, ["scripts"] = false, ["web"] = false };
+        var d = new JsonObject { ["checks"] = true, ["change"] = changes != "off", ["web"] = false };
         if (admin is not null) d["admin"] = admin;
         return new JsonObject { ["see"] = new JsonObject { ["specs"] = true, ["history"] = true, ["names"] = false }, ["do"] = d };
     }
@@ -124,7 +131,7 @@ public sealed class AdminPermissionTests
     public void AbsentAdmin_ReadsFalse_InAStoredRecordAndAStoredOrGivenGrant()
     {
         var stored = Permissions.FromStored(Engine.Json.Parse("""{"version":1,"revision":4,"set":true,"see":{"specs":true,"history":true,"names":false},"do":{"checks":true,"changes":"fix","scripts":false,"web":false}}"""));
-        Assert.Equal((4L, true, "fix", false), (stored.Revision, stored.Set, stored.Changes, stored.Admin));
+        Assert.Equal((4L, true, true, false), (stored.Revision, stored.Set, stored.Change, stored.Admin)); // version 1 migrated: fix → change
         Assert.False(Permissions.Default.Admin);
         Assert.False((bool)Permissions.Default.ToJson()["do"]!["admin"]!);
 
@@ -255,7 +262,7 @@ public sealed class AdminPermissionTests
         var fixTask = await NewTask(r, GrantOf(changes, admin, checks));
         var fix = await r.Agent.CallToolAsync(fixTask, "propose_fix", FixArgs("c", "a"), "in_app", null, default);
         SchemaTests.AssertValid("tool-result", fix);
-        if (changes != "fix")
+        if (changes == "off") // m9 §21.11 item 11: one switch, change (a legacy "ask" is change on)
         {
             Assert.Equal("not_allowed", fix["error"].Str("code"));
             return;
@@ -346,65 +353,6 @@ public sealed class AdminPermissionTests
         Assert.Equal("fix", started.Str("kind"));
     }
 
-    // ---------------------------------------------------------------- scripts
-
-    private static ScriptOptions ScriptWiring(FakeScriptRunner broker) => new()
-    {
-        Runner = new FakeScriptRunner(), ElevatedRunner = broker, EnableElevatedScripts = true, Parser = new FakeScriptParser(), Policy = new FakeScriptPolicy(),
-        ProgressInterval = TimeSpan.FromMilliseconds(40), Identity = () => new ScrubIdentity(["Sam"], ["DESKTOP-SAM7"], []),
-    };
-
-    private static JsonObject ScriptArgs(bool elevated) => ScriptPlanTests.Args(elevated: elevated);
-
-    [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task ElevatedScripts_AtInsert_FlagThenPermission(bool flag, bool admin)
-    {
-        var broker = new FakeScriptRunner { Lines = [(false, "as admin")] };
-        await using var r = await Start(flag, ScriptWiring(broker));
-        var task = await NewTask(r, GrantOf("fix", admin, scripts: true));
-        var res = await r.Agent.CallToolAsync(task, "propose_script", ScriptArgs(elevated: true), "in_app", null, default);
-        SchemaTests.AssertValid("tool-result", res);
-        var plan = await Plan(r, res.Str("planId"));
-        SchemaTests.AssertValid("action-plan", plan);
-        var code = !flag ? ActionService.AdminUnavailable : !admin ? ActionService.AdminNotAllowed : null;
-        Assert.Equal(code is null ? "awaiting_user" : "ineligible", res.Str("status"));
-        if (code is not null)
-        {
-            Assert.Equal(code, res["guard"]!["refused"]![0].Str("rule"));
-            Assert.Equal(code, plan["ineligible"].Str("code"));
-            if (code == ActionService.AdminNotAllowed) Assert.Equal(ActionService.AdminNotAllowedMessage, plan["ineligible"].Str("message"));
-        }
-        // A user-scope script never needs administrator rights.
-        var userTask = await NewTask(r, GrantOf("fix", admin, scripts: true));
-        Assert.Equal("awaiting_user", (await r.Agent.CallToolAsync(userTask, "propose_script", ScriptArgs(elevated: false), "in_app", null, default)).Str("status"));
-        Assert.Equal(0, broker.Calls);
-    }
-
-    [Fact]
-    public async Task ElevatedScript_Approve_RechecksAdmin_AndAPreUpgradePlanIsCancelledNotAllowed()
-    {
-        var broker = new FakeScriptRunner { Lines = [(false, "as admin")] };
-        await using var r = await Start(flag: true, ScriptWiring(broker));
-        var task = await NewTask(r, GrantOf("fix", admin: true, scripts: true));
-        var res = await r.Agent.CallToolAsync(task, "propose_script", ScriptArgs(elevated: true), "in_app", null, default);
-        Assert.Equal("awaiting_user", res.Str("status"));
-        EditGrant(r, task, g => g.Remove("admin"));
-        var options = new JsonObject { ["restorePoint"] = false, ["shareOutput"] = true };
-        var nonce = (await r.C.Call("action.challenge", new JsonObject { ["planId"] = res.Str("planId"), ["options"] = options.DeepClone() })).Str("nonce");
-        var current = await Plan(r, res.Str("planId"));
-        var p = new JsonObject { ["planId"] = res.Str("planId"), ["planHash"] = current.Str("planHash"), ["nonce"] = nonce, ["options"] = options };
-        var refused = await r.C.Fails("action.approve", p);
-        Assert.Equal("cancelled", refused.ErrorData.Str("reason"));
-        var after = await Plan(r, res.Str("planId"));
-        Assert.Equal(("cancelled", "not_allowed"), (after.Str("status"), after["ineligible"].Str("code")));
-        Assert.Equal(ActionService.AdminNotAllowedMessage, after["ineligible"].Str("message"));
-        Assert.Equal(0, broker.Calls);
-    }
-
     // ---------------------------------------------------------------- left out
 
     [Fact]
@@ -446,5 +394,93 @@ public sealed class AdminPermissionTests
         Assert.Contains(ActionService.AdminNotAllowed, codes);
         Assert.DoesNotContain(mixed["steps"]!.AsArray(), s => s.Str("status") == "left_out");
         SchemaTests.AssertValid("tool-result", mixed);
+    }
+
+    // ---------------------------------------------------------------- m9 §20.10: the release switch
+
+    [Fact]
+    public void TheSwitch_ResolvesTheFlags_OrIgnoresThem()
+    {
+        // false: today's gating (each flag gates its own); true: everything on, whatever the flags say.
+        foreach (var a in new[] { false, true })
+            foreach (var fw in new[] { false, true })
+            {
+                Assert.Equal(new AdminGates(false, a, fw), AdminRights.Resolve(a, fw, released: false));
+                Assert.Equal(new AdminGates(true, true, true), AdminRights.Resolve(a, fw, released: true));
+            }
+        // null takes the compiled switch.
+        Assert.Equal(AdminRights.AdminRightsReleased, AdminRights.Resolve(false, false).Released);
+        Assert.Equal(AdminRights.Resolve(false, false, AdminRights.AdminRightsReleased), AdminRights.Resolve(false, false));
+    }
+
+    /// <summary>Runs <paramref name="body"/> on released hosts whose flags are all off, then all on (accepted and ignored).</summary>
+    private async Task Released(Func<Task> body)
+    {
+        _released = true;
+        foreach (var flags in new[] { false, true })
+        {
+            _hostFlags = flags;
+            await body();
+        }
+    }
+
+    [Fact]
+    public Task Released_AvailableAdminIsTrue_AndChecksFollow_WhateverTheFlags() =>
+        Released(async () =>
+        {
+            await SetPermissions_RequiresAdmin_AvailableAdminIsEitherFlag(flag: true, firewall: false);
+            await using var r = await Start(flag: false);
+            Assert.True(r.Actions.AdminActionsEnabled);
+            Assert.True(r.Actions.AdminChecksEnabled);
+            Assert.True((bool)(await r.C.Call("ai.getPermissions"))["available"]!["admin"]!);
+            // The administrator catalog entries are requestable (none disabled as admin_unavailable).
+            Assert.Contains("setting.set", r.Actions.RequestableIds);
+        });
+
+    [Fact]
+    public Task Released_Matrix_AtInsert_SingleAndFix_AsIfTheFlagWereOn() =>
+        Released(async () =>
+        {
+            foreach (var admin in new[] { false, true })
+                foreach (var changes in new[] { "ask", "fix" })
+                    await Matrix_AtInsert_SingleAndFix(flag: true, admin, changes, checks: false);
+        });
+
+    [Fact]
+    public Task Released_Approve_StillRechecksTheGrant() =>
+        Released(() => Approve_RechecksAdmin_SingleAndFix_PlansFromBeforeTheUpgradeAreCancelledNotAllowed());
+
+    [Fact]
+    public async Task NotReleased_TheFlagsStillGate_AndTheGuideSaysNotAvailable()
+    {
+        _released = false;
+        _hostFlags = false;
+        await using var r = await Start(flag: false);
+        Assert.False((bool)(await r.C.Call("ai.getPermissions"))["available"]!["admin"]!);
+        var task = await NewTask(r, GrantOf("fix", admin: true));
+        var plan = await Plan(r, (await r.Agent.CallToolAsync(task, "request_action", RequestC(), "in_app", null, default)).Str("planId"));
+        Assert.Equal(ActionService.AdminUnavailable, plan["ineligible"].Str("code"));
+        var guide = await r.Agent.CallToolAsync(task, "get_app_guide", new JsonObject { ["topic"] = "permissions" }, "in_app", null, default);
+        Assert.Contains("Administrator rights: not available in this version.", guide.Str("text"));
+        var fixing = await r.Agent.CallToolAsync(task, "get_app_guide", new JsonObject { ["topic"] = "fixing" }, "in_app", null, default);
+        Assert.Contains("Administrator rights: not available in this version.", fixing.Str("text"));
+    }
+
+    [Fact]
+    public async Task Released_TheGuideNeverSaysNotAvailable_AndSaysWhatAdministratorRightsAllow()
+    {
+        _released = true;
+        _hostFlags = false;
+        await using var r = await Start(flag: false);
+        var on = await NewTask(r, GrantOf("fix", admin: true));
+        var permissions = await r.Agent.CallToolAsync(on, "get_app_guide", new JsonObject { ["topic"] = "permissions" }, "in_app", null, default);
+        Assert.Contains("Administrator rights: on.", permissions.Str("text"));
+        var fixing = (await r.Agent.CallToolAsync(on, "get_app_guide", new JsonObject { ["topic"] = "fixing" }, "in_app", null, default)).Str("text");
+        Assert.Contains("Administrator rights are on: you may propose administrator changes", fixing);
+        Assert.DoesNotContain("not available in this version", fixing + permissions.Str("text"));
+        var off = await NewTask(r, GrantOf("fix", admin: false));
+        var offText = (await r.Agent.CallToolAsync(off, "get_app_guide", new JsonObject { ["topic"] = "fixing" }, "in_app", null, default)).Str("text");
+        Assert.Contains("point the user to Permissions", offText);
+        Assert.Equal(0, r.Broker.Calls); // nothing is ever elevated in these tests
     }
 }

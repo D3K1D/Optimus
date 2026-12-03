@@ -2,38 +2,45 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.optimizationtool.invalid/v1/operation.schema.json",
   "title": "Operation",
-  "description": "Result of action.approve, operation.get, operation.stop and operation.list entries (m4-actions §3). One per approved plan. A single operation's journal is in steps; a fix operation (m9 §4.1, kind fix) has one entry per step in steps and its journal in history. A script operation (m9 §5.4/§5.7, kind script) has its own lifecycle, options, restore point, receipt and shared output; steps null; never verified, never undone.",
+  "description": "Result of action.approve, operation.get, operation.stop and operation.list entries (m4-actions §3). One per approved plan. A single operation's journal is in steps; a fix operation (m9 §4.1, kind fix) has one entry per step in steps and its journal in history. A checklist operation (m9 §21.3, kind checklist) has one entry per step and its journal in history.",
   "type": "object",
   "required": ["operationId", "planId", "actionId", "state", "receipt", "undo", "error", "steps"],
   "properties": {
     "operationId": { "type": "string", "pattern": "^op-[0-9a-f]{16}$" },
     "planId": { "type": "string", "pattern": "^plan-" },
     "actionId": { "type": ["string", "null"], "description": "null on a fix operation." },
-    "kind": { "enum": ["fix", "script"], "description": "Present on fix and script operations only." },
-    "state": { "enum": ["prepared", "attempted", "verified", "failed", "indeterminate", "partial", "rolled_back_failed", "running", "completed", "stopped", "timed_out", "not_run"],
-      "description": "partial (m9 §4, terminal): at least one step verified and a later one failed, or the run was stopped. A script (m9 §5.4): prepared → running → completed | failed | stopped | timed_out | not_run | indeterminate." },
+    "kind": { "enum": ["fix", "checklist"], "description": "Present on fix and checklist (m9 §21.3) operations only." },
+    "state": { "enum": ["prepared", "attempted", "verified", "failed", "indeterminate", "partial", "rolled_back_failed", "running", "completed", "stopped", "timed_out", "not_run", "done", "paused"],
+      "description": "partial (m9 §4, terminal): at least one step verified and a later one failed, or the run was stopped." },
     "progress": { "type": ["string", "null"], "description": "Provider operations: the handler's latest progress line while running. Fix operations: Step n of k." },
-    "result": { "type": "string", "description": "Provider operations: updated | already_current | no_threats | threats_found | threats_unknown (scan finished, but Defender's event history was not fully readable); restore points created | reused; repairs (m9 P3b-2) repair.sfc no_violations | repaired | could_not_repair | finished | failed, repair.dism_restorehealth healthy | repaired | finished | failed, and stopped after operation.stop (always present; a timeout or a tool that could not start is failed); network.flush_dns flushed | failed; explorer.restart restarted | started | not_running | failed (report-only, design v59: restarted, started and not_running end the operation and plan completed, never verified or indeterminate; failed ends failed). repair finished: the tool ended but its result lines could not be read." },
+    "itemList": { "type": "object", "required": ["kind", "items", "leftOut", "done", "of"], "additionalProperties": false,
+      "description": "m9 §20.11: an item-list operation: each item's state as it goes (n of k = done of of; progress reads the same) and every item left out, at preview or at run time. Put back: kind putBack, n is the item on the operation it undoes, whose own items then read restored, nameTaken, binEmptied or folderGone.",
+      "properties": { "kind": { "enum": ["recycle", "putBack"] }, "items": { "type": "array", "maxItems": 20, "items": { "type": "object", "required": ["n", "name", "state"], "additionalProperties": false, "properties": { "n": { "type": "integer", "minimum": 1, "maximum": 20 }, "name": { "type": ["string", "null"] }, "state": { "enum": ["pending", "moved", "inuse", "gone", "leftOut", "deleted", "failed", "notRun", "restored", "nameTaken", "binEmptied", "folderGone"] } } } },
+        "leftOut": { "type": "array", "items": { "$ref": "action-plan.schema.json#/properties/itemList/properties/leftOut/items" } }, "done": { "type": "integer", "minimum": 0 }, "of": { "type": "integer", "minimum": 0 } } },
+    "result": { "type": "string", "description": "Provider operations: updated | already_current | no_threats | threats_found | threats_unknown (scan finished, but Defender's event history was not fully readable); restore points created | reused; repairs (m9 P3b-2) repair.sfc no_violations | repaired | could_not_repair | finished | failed, repair.dism_restorehealth healthy | repaired | finished | failed, and stopped after operation.stop (always present; a timeout or a tool that could not start is failed); network.flush_dns flushed | failed; explorer.restart restarted | started | not_running | failed (report-only, design v59: restarted, started and not_running end the operation and plan completed, never verified or indeterminate; failed ends failed). repair finished: the tool ended but its result lines could not be read. program.uninstall (m9 §20.7): uninstalled (verified: the registration is gone) | still_installed (completed: the uninstaller closed and the program is still there, never fixed) | not_confirmed (indeterminate, error code not_confirmed: Stop waiting, the 30-minute limit or a restart; operation.recheck settles it) | not_started (failed: nothing was started; error code changed_since, uac_cancelled, not_started or cancelled)." },
     "manualUri": { "type": "string" },
     "settingsPath": { "type": "string", "description": "Design v59: the page as Windows names it in English (e.g. Settings › Apps › Startup), sent beside manualUri only when Windows’ display language is English and the page has a known path; absent otherwise." },
-    "receipt": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/receipt" }, { "$ref": "#/$defs/scriptReceipt" }] },
-    "options": { "type": "object", "required": ["restorePoint", "shareOutput"], "additionalProperties": false, "description": "Scripts: the dialog's choices, bound in the approval nonce.",
-      "properties": { "restorePoint": { "type": "boolean" }, "shareOutput": { "type": "boolean" } } },
+    "receipt": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/receipt" }] },
     "startedAt": { "oneOf": [{ "type": "null" }, { "$ref": "scan.schema.json#/$defs/timestamp" }] },
     "endedAt": { "oneOf": [{ "type": "null" }, { "$ref": "scan.schema.json#/$defs/timestamp" }] },
-    "restorePoint": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/restorePoint" }], "description": "Scripts: the restore point made first (null when not asked for)." },
-    "sharedOutput": { "oneOf": [{ "type": "null" }, { "type": "object", "required": ["excerpt", "omittedLines"], "additionalProperties": false,
-      "description": "Scripts: exactly what the AI was sent (the scrubbed last lines), for the card's Sent to <AI>.",
-      "properties": { "excerpt": { "type": "string", "maxLength": 4096 }, "omittedLines": { "type": "integer", "minimum": 0 } } }] },
+    "restorePoint": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/restorePoint" }], "description": "Checklists: the restore point made first (null when not asked for)." },
     "undo": { "oneOf": [{ "type": "null" }, { "type": "object", "required": ["available", "reason"],
       "properties": { "available": { "type": "boolean" }, "reason": { "enum": [null, "changed_since", "not_supported", "not_verified", "undone"] } } }] },
     "error": { "oneOf": [{ "type": "null" }, { "type": "object", "required": ["code", "message"],
-      "properties": { "code": { "type": "string" }, "message": { "type": "string" }, "n": { "type": "integer", "minimum": 1, "description": "Fix operations: the failing step." } } }] },
+      "properties": { "code": { "type": "string" }, "message": { "type": "string" }, "n": { "type": "integer", "minimum": 1, "description": "Fix operations: the failing step." },
+        "reason": { "$ref": "#/$defs/errorReason" }, "win32": { "$ref": "#/$defs/win32" },
+        "adminCase": { "$ref": "#/$defs/adminCase", "description": "m9 §20.12: an administrator write's helper failure. A fix whose helper session never ran: the session's code (no n), its steps skipped." } } }] },
     "reconciled": { "type": "boolean" },
+    "rechecked": { "type": "boolean", "description": "m9 §20.7: true after operation.recheck (Check again) settled a waiting action that had ended not confirmed (indeterminate, error not_confirmed): verified when the change is there, else completed." },
     "leftOut": { "$ref": "action-plan.schema.json#/properties/leftOut", "description": "m9 §17.3: a fix operation keeps its plan's left-out steps (receipt)." },
     "removed": { "$ref": "action-plan.schema.json#/properties/removed", "description": "m9 §17.3: a fix operation keeps the steps the user switched off (receipt)." },
     "note": { "type": "string" },
-    "steps": { "type": ["array", "null"], "items": { "oneOf": [{ "$ref": "#/$defs/journalEntry" }, { "$ref": "#/$defs/fixStep" }] }, "description": "null on a script operation." },
+    "steps": { "type": ["array", "null"], "items": { "anyOf": [{ "$ref": "#/$defs/journalEntry" }, { "$ref": "#/$defs/fixStep" }, { "$ref": "#/$defs/checklistStep" }] }, "description": "The kind rules below pick the one shape." },
+    "ticked": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "m9 §21.3: a checklist's ticked steps, as approved." },
+    "adminSession": { "enum": ["prompt", "window"], "description": "m9 §21 P4 (Design v107 HelperPlanWords 4): a running checklist opening the helper's plan session: prompt while the Windows prompt is open, window once the helper has the plan and shows its own window. Absent otherwise; the plan still waits for the user." },
+    "nothingRan": { "const": true, "description": "m9 §21 P4 (Design v107 HelperPlanWords 7): a stopped checklist that was stopped before any ticked step started and made no restore point (e.g. Stop while the helper's window was open). Absent otherwise." },
+    "approvedAt": { "$ref": "scan.schema.json#/$defs/timestamp", "description": "m9 §21.3: the host's own clock at approval (the downloaded-installer rule compares file times with it)." },
+    "guardVersion": { "type": "string" },
     "history": { "type": "array", "items": { "$ref": "#/$defs/journalEntry" }, "description": "Fix operations: the append-only transition history." }
   },
   "allOf": [
@@ -43,44 +50,32 @@
         "state": { "enum": ["prepared", "attempted", "verified", "failed", "indeterminate", "partial"] } } }
     },
     {
-      "if": { "required": ["kind"], "properties": { "kind": { "const": "script" } } },
+      "if": { "required": ["kind"], "properties": { "kind": { "const": "checklist" } } },
       "then": {
-        "required": ["options", "startedAt", "endedAt", "restorePoint", "sharedOutput"],
-        "properties": {
-          "actionId": { "type": "null" }, "steps": { "type": "null" },
-          "state": { "enum": ["prepared", "running", "completed", "failed", "stopped", "timed_out", "not_run", "indeterminate"] },
-          "receipt": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/scriptReceipt" }] },
-          "undo": { "const": { "available": false, "reason": "not_supported" } },
-          "error": { "oneOf": [{ "type": "null" }, { "type": "object", "required": ["code", "message"], "additionalProperties": false,
-            "properties": { "code": { "enum": ["exit_code", "no_restore_point", "timeout", "interrupted", "not_started"] }, "message": { "type": "string" } } }] } } }
+        "description": "m9 §21.3: one entry per step of the plan (ticked or not); its journal in history. running → done (every ticked step done or verified) | partial | failed | stopped; paused waits for Run it anyway (operation.continue) or Stop the plan (operation.stop). A checklist is never verified.",
+        "required": ["history", "ticked", "approvedAt", "guardVersion", "restorePoint"],
+        "properties": { "actionId": { "type": "null" }, "receipt": { "type": "null" }, "steps": { "type": "array", "items": { "$ref": "#/$defs/checklistStep" } },
+          "state": { "enum": ["running", "paused", "done", "partial", "failed", "stopped"] } } }
     },
     {
-      "if": { "not": { "required": ["kind"] } },
+      "if": { "not": { "oneOf": [{ "required": ["kind"] }, { "required": ["itemList"] }] } },
       "then": { "properties": { "actionId": { "type": "string" }, "steps": { "type": "array", "items": { "$ref": "#/$defs/journalEntry" } },
         "state": { "enum": ["prepared", "attempted", "verified", "completed", "failed", "indeterminate", "rolled_back_failed"],
           "description": "completed (m9 §3.8 as built): a tool finished and reported its result (repair.sfc, repair.dism_restorehealth, network.flush_dns); nothing was verified, result says what it reported, the finding stays open." } } }
+    },
+    {
+      "if": { "required": ["itemList"], "not": { "required": ["kind"] } },
+      "then": { "properties": { "actionId": { "type": "string" }, "steps": { "type": "array", "items": { "$ref": "#/$defs/journalEntry" } },
+        "state": { "enum": ["prepared", "attempted", "verified", "failed", "indeterminate", "partial"],
+          "description": "m9 §20.11: an item-list operation (files.recycle) is the one single operation that can end partial: some items moved (or were put back) and some not; itemList says which." } } }
     }
   ],
   "$defs": {
-    "scriptReceipt": {
-      "type": "object",
-      "description": "m9 §5.4: a script's receipt. exitCode is null for stopped, timed_out, indeterminate and not_run (and when it never started).",
-      "required": ["state", "exitCode", "durationMs", "outputLines", "truncated", "sha256", "restorePoint", "sharedWithAi"],
-      "additionalProperties": false,
-      "properties": {
-        "state": { "enum": ["completed", "failed", "stopped", "timed_out", "not_run", "indeterminate"] },
-        "exitCode": { "type": ["integer", "null"] },
-        "durationMs": { "type": "integer", "minimum": 0 },
-        "outputLines": { "type": "integer", "minimum": 0 },
-        "truncated": { "type": "boolean" },
-        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-        "restorePoint": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/restorePoint" }] },
-        "sharedWithAi": { "type": "boolean" }
-      }
-    },
+    "adminCase": { "enum": ["helperMissing", "windowsBlocked", "promptDeclined", "cancelled", "otherAccount", "noStart", "tooLong", "busy", "internal", "managed", null],
+      "description": "m9 §20.12: an administrator failure's user-facing case (the design's adminFail keys), from the one table code → case (src/Engine/Actions/AdminFailCases.cs). Sent only beside a code that has a case." },
     "restorePoint": {
       "type": "object", "required": ["result", "at"], "additionalProperties": false,
-      "description": "m9 §5.2: created, reused (Windows returned one from the last 24 hours; at is its time), failed or declined (the script did not run).",
+      "description": "m9 §21.3: created, reused (Windows returned one from the last 24 hours; at is its time), failed or declined (nothing ran).",
       "properties": { "result": { "enum": ["created", "reused", "failed", "declined"] }, "at": { "oneOf": [{ "type": "null" }, { "$ref": "scan.schema.json#/$defs/timestamp" }] } }
     },
     "receipt": {
@@ -96,6 +91,30 @@
         "text": { "type": "string" },
         "benefit": { "const": "unmeasured" },
         "brokerReceiptId": { "type": "string", "pattern": "^rcpt-[0-9a-f]{16}$", "description": "m9 §3.5: the elevated broker's protected record of an administrator write; its undo names it." }
+      }
+    },
+    "checklistStep": {
+      "type": "object",
+      "description": "m9 §21.3: one checklist step. output is the one filtered text the user and the AI both see (names as placeholders, secrets masked); signature appears when the step started a program changed after the approval ({status: signed|unsigned|invalid, publisher, file}); receipt only on a verified catalog step.",
+      "required": ["n", "state", "undo"],
+      "additionalProperties": false,
+      "properties": {
+        "n": { "type": "integer", "minimum": 1 },
+        "state": { "enum": ["queued", "running", "done", "verified", "failed", "skipped", "notTicked", "undone", "paused"] },
+        "undo": { "type": "object", "required": ["available", "reason"], "additionalProperties": false,
+          "properties": { "available": { "type": "boolean" }, "reason": { "enum": [null, "not_verified", "not_supported", "nothing_to_undo", "changed_since", "undone"] } } },
+        "output": { "type": "string" },
+        "exitCode": { "type": ["integer", "null"] },
+        "omittedLines": { "type": "integer", "minimum": 0 },
+        "masked": { "type": "integer", "minimum": 0 },
+        "truncated": { "type": "boolean" },
+        "signature": { "type": "object", "required": ["status", "publisher", "file"], "additionalProperties": false,
+          "properties": { "status": { "enum": ["signed", "unsigned", "invalid"] }, "publisher": { "type": ["string", "null"] }, "file": { "type": "string" } } },
+        "signatures": { "type": "array", "description": "m9 §21 P2 integration: every program of the step that was checked, in order (signature is the one shown: the file the plan paused on, else the first).",
+          "items": { "$ref": "#/$defs/checklistStep/properties/signature" } },
+        "receipt": { "type": "object" },
+        "error": { "type": "object", "required": ["code", "message"], "additionalProperties": false,
+          "properties": { "code": { "type": "string" }, "message": { "type": "string" } } }
       }
     },
     "journalEntry": { "type": "object", "required": ["state", "at", "detail"],
@@ -114,8 +133,12 @@
         "undo": { "type": "object", "required": ["available", "reason"], "additionalProperties": false,
           "properties": { "available": { "type": "boolean" }, "reason": { "enum": [null, "not_verified", "not_supported", "changed_since", "undone"] } } },
         "error": { "type": "object", "required": ["code", "message"], "additionalProperties": false,
-          "properties": { "code": { "type": "string" }, "message": { "type": "string" } } }
+          "properties": { "code": { "type": "string" }, "message": { "type": "string" }, "reason": { "$ref": "#/$defs/errorReason" }, "win32": { "$ref": "#/$defs/win32" } } }
       }
-    }
+    },
+    "errorReason": { "type": "string", "pattern": "^[a-z][a-z0-9_]{0,39}$",
+      "description": "m9 §20.7: the host's finer code under error.code. program.uninstall: not_started + not_opened (Optimus couldn't open the pinned uninstaller) | start_failed (Windows didn't start it); not_confirmed + stopped_waiting (Stop waiting) | wait_timed_out (the 30-minute wait ran out)." },
+    "win32": { "type": "integer", "not": { "const": 0 },
+      "description": "m9 §20.7: the Windows error number behind the failure (a Win32 code, or an HRESULT as a signed 32-bit number); the page shows \"Windows error N\". Absent when Windows gave none." }
   }
 }

@@ -15,7 +15,7 @@ function memStore() { const m = {}; return { getItem: (k) => (k in m ? m[k] : nu
 const key = () => crypto.randomUUID();
 const until = (be, pred) => new Promise((r) => { const off = be.onEvent((e) => { if (pred(e)) { off(); r(e); } }); });
 const ended = (be, planId) => until(be, (e) => e.type === 'operation.state' && e.payload.planId === planId && !e.payload.step && FIX.isTerminal(e.payload.state));
-const setup = (storage) => createFixtureAdapter({ fixture, extras, storage: storage || memStore(), timeScale: 0.01 });
+const setup = (storage) => createFixtureAdapter({ fixture, extras, storage: storage || memStore(), timeScale: 0.01, adminReleased: false });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---- the small schema validator of fixture-host-parity.test.mjs (no dependency), with fix.schema.json ---------------
@@ -135,7 +135,7 @@ test('administrator checks: the admin tier is listed only with the flag; refusal
   assert.equal((await check(be, noRights, DEF, 91)).error.code, 'invalid_arguments'); // as the host: arguments are validated first
 });
 
-test('requests: one turn\'s calls form one request (revision, labels), the same check is uncharged, a later turn starts another, two per task', async () => {
+test('requests: one turn\'s calls form one request (revision, labels), the same check is uncharged, a later turn starts another, no limit per task', async () => {
   const { be, evs, t, cards } = await world();
   await be.call('fixture.setFixReply', { mode: 'hold' });
   await be.call('agent.ask', { idempotencyKey: key(), taskId: t.taskId, intent: 'fix', cardId: cards[0] });
@@ -150,8 +150,8 @@ test('requests: one turn\'s calls form one request (revision, labels), the same 
   assert.equal((await requestOf(evs, b.operationId)), rid);
   const v = (await lastChecks(evs, rid));
   valid('checks', v, 'agent.checks payload');
-  assert.deepEqual([v.revision, v.state, v.cardId, v.retryAt, v.checks.map((c) => c.label)],
-    [2, 'awaiting_user', cards[0], null, ['Defender detection history · last 30 days', 'Drive encryption status']]);
+  assert.deepEqual([v.revision, v.state, v.cardId, 'retryAt' in v, v.checks.map((c) => c.label)],
+    [2, 'awaiting_user', cards[0], false, ['Defender detection history · last 30 days', 'Drive encryption status']]);
   const u = (await used(be, t)).diagnosticCalls;
   assert.equal((await check(be, t, DEF)).operationId, a.operationId);
   assert.equal((await used(be, t)).diagnosticCalls, u, 'the same check comes back uncharged');
@@ -162,15 +162,17 @@ test('requests: one turn\'s calls form one request (revision, labels), the same 
   valid('fix', wf, 'card.fix waiting_checks');
   assert.deepEqual([wf.state, wf.requestId], ['waiting_checks', rid]);
   await rejects(be.call('fix.dismiss', { cardId: cards[0] }), -32013, { reason: 'fix_active' });
-  // A later turn: a new request; a third is refused.
+  // A later turn: a new request; a third too (m9 §21.11 item 8: no limit per task).
   await be.call('agent.ask', { idempotencyKey: key(), taskId: t.taskId, text: 'And the disks?' });
   await be.call('fixture.setFixReply', { mode: 'none' });
   const c = await check(be, t, DISK);
   assert.notEqual((await requestOf(evs, c.operationId)), rid);
   await be.call('fixture.finishTurn', { taskId: t.taskId });
   await be.call('agent.ask', { idempotencyKey: key(), taskId: t.taskId, text: 'More?' });
-  await be.call('fixture.expireChecks', { requestId: rid }); // as the host test: the first ends, so Defender with another window needs a third
-  assert.deepEqual((await check(be, t, DEF, 7)).error, { code: 'not_allowed', message: 'This conversation has used its two requests for administrator checks.' });
+  await be.call('fixture.expireChecks', { requestId: rid }); // as the host test: the first ends, so Defender with another window starts a third
+  const third = await check(be, t, DEF, 7);
+  assert.equal(third.status, 'awaiting_user');
+  assert.notEqual(await requestOf(evs, third.operationId), rid);
   validEvents(evs);
 });
 
@@ -203,7 +205,9 @@ test('checks.approve: stale revision -32002, running (checking) frozen, results 
   assert.deepEqual([op.status, op.result.coverage.complete, op.result.coverage.total, op.result.evidence[0].subject], ['complete', true, 1, DEF + '.summary']);
   assert.ok(!JSON.stringify(op).includes('Wacatac'), 'names are aliases');
   const disks = await tool(be, t, 'get_operation', { operationId: b.operationId });
-  assert.equal(disks.result.evidence.length, 2);
+  // m9 §21.11 item 6: disk health is an entry of the admin list: its result is the fixed command's filtered output, not evidence.
+  valid('tool-result', disks, 'get_operation of a command entry');
+  assert.deepEqual([disks.kind, disks.result.state, disks.result.output.includes('PowerOnHours'), disks.result.evidence], ['command', 'done', true, undefined]);
   await until(be, (e) => e.type === 'agent.message');
   await sleep(50);
   assert.equal(evs.filter((e) => e.type === 'agent.question' && e.payload.checks === rid).length, 1, 'exactly one continuation');
@@ -211,11 +215,11 @@ test('checks.approve: stale revision -32002, running (checking) frozen, results 
   validEvents(evs);
 });
 
-test('every AdminChecks state can be driven: done (empty, partial), declined with the cooldown, failed (failed, timeout), cancelled (permissions, ai), expired', async () => {
+test('every AdminChecks state can be driven: done (empty, partial), declined (no cooldown, no declined_before), failed (failed, timeout), cancelled (permissions, ai), expired', async () => {
   // done, nothing found; done, could not read all of it
   for (const mode of ['empty', 'partial']) {
     const { be, evs, t } = await world();
-    const a = await check(be, t, BL);
+    const a = await check(be, t, DEF);
     const rid = (await requestOf(evs, a.operationId));
     await be.call('fixture.setChecksResult', { mode, hold: true });
     await be.call('checks.approve', { idempotencyKey: key(), requestId: rid, revision: 1 });
@@ -224,22 +228,20 @@ test('every AdminChecks state can be driven: done (empty, partial), declined wit
     assert.deepEqual([op.status, op.result.coverage.complete, op.result.coverage.returned], mode === 'empty' ? ['complete', true, 0] : ['complete', false, 1]);
     assert.equal(op.result.status, mode === 'empty' ? 'complete' : 'partial');
   }
-  // declined in the app, then the cooldown (retryAt) for another request, then declined_before; endCooldown clears it
+  // declined in the app; m9 §21.11 item 8: the same check may be asked again, and a new request runs at once (no cooldown)
   {
     const { be, evs, t } = await world();
     const a = await check(be, t, DEF);
     const rid = (await requestOf(evs, a.operationId));
     const d = await be.call('checks.decline', { requestId: rid });
     valid('checks', d, 'checks.decline result');
-    assert.deepEqual([d.state, d.code], ['declined', 'user_declined']);
-    assert.equal((await check(be, t, DEF)).error.code, 'declined_before');
-    const b = await check(be, t, DISK);
-    const rid2 = (await requestOf(evs, b.operationId));
-    const wait = (await lastChecks(evs, rid2));
-    assert.ok(Date.parse(wait.retryAt) > Date.now() + 30000, 'retryAt: the cooldown end');
-    await rejects(be.call('checks.approve', { idempotencyKey: key(), requestId: rid2, revision: 1 }), -32013, { reason: 'cooldown' });
-    await be.call('fixture.endCooldown', {});
-    assert.equal((await lastChecks(evs, rid2)).retryAt, null);
+    assert.deepEqual([d.state, d.code, 'retryAt' in d], ['declined', 'user_declined', false]);
+    const again = await check(be, t, DEF);
+    assert.equal(again.status, 'awaiting_user');
+    const rid2 = (await requestOf(evs, again.operationId));
+    assert.notEqual(rid2, rid);
+    assert.equal('retryAt' in (await lastChecks(evs, rid2)), false);
+    assert.equal((await be.call('checks.approve', { idempotencyKey: key(), requestId: rid2, revision: 1 })).state, 'running');
     validEvents(evs);
   }
   // declined at UAC (the helper's session), failed, timeout
@@ -253,7 +255,7 @@ test('every AdminChecks state can be driven: done (empty, partial), declined wit
     assert.deepEqual([(await lastChecks(evs, rid)).state, (await lastChecks(evs, rid)).code], [state, code], mode);
     const op = await tool(be, t, 'get_operation', { operationId: a.operationId });
     assert.equal(op.status, state);
-    if (mode === 'declined') assert.ok((await lastChecks(evs, rid)).retryAt === null);
+    if (mode === 'declined') assert.ok(!('retryAt' in (await lastChecks(evs, rid))));
     validEvents(evs);
   }
   // cancelled during the session: a narrowing (permissions) or a change of the chosen AI (ai); the results are discarded
@@ -284,7 +286,7 @@ test('every AdminChecks state can be driven: done (empty, partial), declined wit
   // expired after 10 minutes
   {
     const { be, evs, t } = await world();
-    const a = await check(be, t, BL);
+    const a = await check(be, t, DEF);
     const rid = (await requestOf(evs, a.operationId));
     const x = await be.call('fixture.expireChecks', { requestId: rid });
     assert.equal(x.state, 'expired');
@@ -293,7 +295,7 @@ test('every AdminChecks state can be driven: done (empty, partial), declined wit
   }
 });
 
-test('the cooldown (as the host): Stop of running checks starts it, and it survives a reload of the saved state', async () => {
+test('no cooldown (m9 §21.11 item 8): Stop of running checks starts none, and a reload of a saved older state drops its end', async () => {
   const storage = memStore();
   const { be, evs, t, reportId } = await world(null, true, storage);
   const a = await check(be, t, DISK);
@@ -302,17 +304,21 @@ test('the cooldown (as the host): Stop of running checks starts it, and it survi
   await be.call('checks.approve', { idempotencyKey: key(), requestId: rid, revision: 1 });
   await be.call('agent.stop', { taskId: t.taskId });
   assert.deepEqual([(await lastChecks(evs, rid)).state, (await lastChecks(evs, rid)).code], ['cancelled', 'task_ended']);
+  // An older version's saved cooldown end in the state: the reload drops it.
+  const saved = JSON.parse(storage.getItem('ot.fixture.v1'));
+  saved.agent.checks.cooldownUntil = Date.now() + 50000;
+  storage.setItem('ot.fixture.v1', JSON.stringify(saved));
 
-  const be2 = setup(storage); // the app reloads: the saved state, cooldown included
+  const be2 = setup(storage);
   const evs2 = [];
   be2.onEvent((e) => { if (e.type === 'agent.checks') evs2.push(e); });
   await be2.call('fixture.setAdminAvailable', { available: true });
   const t2 = await be2.call('agent.start', { idempotencyKey: key(), goal: 'Again', recipientKind: 'anthropic_api', scope: { reportId },
-    grant: { diagnostics: ADMIN_IDS.slice(), changes: 'fix', admin: true } });
+    grant: { diagnostics: ADMIN_IDS.slice(), change: true, admin: true } });
   const b = await check(be2, t2, DEF);
   const rid2 = await requestOf(evs2, b.operationId);
-  assert.ok(Date.parse((await lastChecks(evs2, rid2)).retryAt) > Date.now() + 30000, 'retryAt: the cooldown end, after the reload');
-  await rejects(be2.call('checks.approve', { idempotencyKey: key(), requestId: rid2, revision: 1 }), -32013, { reason: 'cooldown' });
+  assert.equal('retryAt' in (await lastChecks(evs2, rid2)), false);
+  assert.equal((await be2.call('checks.approve', { idempotencyKey: key(), requestId: rid2, revision: 1 })).state, 'running');
 });
 
 test('a stop or a narrowing while the session\'s results are hashed stores nothing and completes nothing (as the host)', async () => {
@@ -356,7 +362,7 @@ test('a stop or a narrowing while the session\'s results are hashed stores nothi
   }
 });
 
-test('checks.list (as the host): every request that has not ended, with its cooldown wait, as agent.checks carries it', async () => {
+test('checks.list (as the host): every request that has not ended, as agent.checks carries it', async () => {
   const { be, evs, t } = await world();
   const empty = await be.call('checks.list', {});
   valid('checks', empty, 'checks.list result', '/$defs/listResult');
@@ -365,13 +371,12 @@ test('checks.list (as the host): every request that has not ended, with its cool
   const declined = await requestOf(evs, a.operationId);
   const turnless = await check(be, t, DISK); // a turnless call joins the open request
   assert.equal(await requestOf(evs, turnless.operationId), declined);
-  await be.call('checks.decline', { requestId: declined }); // the cooldown starts
+  await be.call('checks.decline', { requestId: declined }); // no cooldown follows
   const b = await check(be, t, BL);
   const waiting = await requestOf(evs, b.operationId);
   const list = await be.call('checks.list', {});
   valid('checks', list, 'checks.list result', '/$defs/listResult');
   assert.deepEqual(list.requests.map((q) => [q.requestId, q.state]), [[waiting, 'awaiting_user']]);
-  assert.ok(Date.parse(list.requests[0].retryAt) > Date.now() + 30000, 'inside its cooldown wait');
   assert.deepEqual(list.requests[0], await lastChecks(evs, waiting), 'the same view as agent.checks');
   await be.call('fixture.expireChecks', { requestId: waiting });
   assert.deepEqual((await be.call('checks.list', {})).requests, []);
@@ -414,92 +419,33 @@ test('a completed request with checks left unread (mixed, unread): each check ke
   }
 });
 
-// ---- the cooldown on the monotonic clock, and the sweep that corrects a countdown already shown (as the host:
-// AdminChecksTests.TheCooldownsEnd_SendsTheWaitingRequestsAgain… and AWallClockMove_SendsTheWaitingRequestsAgain…) ----
-function movableClocks() {
-  const realNow = Date.now, realMono = performance.now;
-  const c = { wall: 0, ahead: 0, restore() { Date.now = realNow; performance.now = realMono; } };
-  Date.now = () => realNow.call(Date) + c.wall;
-  performance.now = () => realMono.call(performance) + c.ahead;
-  return c;
-}
-const views = (evs, rid) => evs.filter((e) => e.type === 'agent.checks' && e.payload.requestId === rid).map((e) => e.payload);
-async function waitingRequest(be, evs, t) {
-  const b = await check(be, t, DISK);
-  const rid = await requestOf(evs, b.operationId);
-  return { rid, shown: (await lastChecks(evs, rid)).retryAt };
-}
-
-test('the cooldown\'s end sends the waiting requests again with retryAt null, and the sweep clears the saved end (as the host)', async () => {
-  const clocks = movableClocks();
-  try {
-    const storage = memStore();
-    const { be, evs, t, reportId } = await world(null, true, storage);
-    await be.call('checks.decline', { requestId: await requestOf(evs, (await check(be, t, DEF)).operationId) });
-    const { rid, shown } = await waitingRequest(be, evs, t);
-    assert.ok(Date.parse(shown) > Date.now() + 30000);
-
-    assert.equal((await be.call('fixture.checksTick', {})).sent, false); // still cooling, the clock unmoved
-    await sleep(30);
-    assert.equal(views(evs, rid).length, 1);
-
-    clocks.ahead = 61000; // the 60 s pass on the monotonic clock
-    assert.equal((await be.call('fixture.checksTick', {})).sent, true);
-    const again = await lastChecks(evs, rid);
-    assert.deepEqual([again.state, again.retryAt], ['awaiting_user', null]);
-    validEvents(evs);
-    assert.equal((await be.call('fixture.checksTick', {})).sent, false); // once only
-    await sleep(30);
-    assert.equal(views(evs, rid).length, 2);
-
-    // The saved end was cleared: a reload with the clock set back shows no cooldown.
-    clocks.ahead = 0; clocks.wall = -10 * 60 * 1000;
-    const be2 = setup(storage);
-    const evs2 = [];
-    be2.onEvent((e) => { if (e.type === 'agent.checks') evs2.push(e); });
-    await be2.call('fixture.setAdminAvailable', { available: true });
-    const t2 = await be2.call('agent.start', { idempotencyKey: key(), goal: 'Again', recipientKind: 'anthropic_api', scope: { reportId },
-      grant: { diagnostics: ADMIN_IDS.slice(), changes: 'fix', admin: true } });
-    assert.equal((await waitingRequest(be2, evs2, t2)).shown, null);
-  } finally { clocks.restore(); }
-});
-
-test('a wall-clock move sends the waiting requests again with the corrected retryAt, saved normalised (as the host)', async () => {
-  const clocks = movableClocks();
-  try {
-    const storage = memStore();
-    const { be, evs, t, reportId } = await world(null, true, storage);
-    await be.call('checks.decline', { requestId: await requestOf(evs, (await check(be, t, DEF)).operationId) });
-    const { rid, shown } = await waitingRequest(be, evs, t);
-
-    clocks.wall = -24 * 3600 * 1000; // set back a day: the countdown shown would say a day and a minute
-    assert.equal((await be.call('fixture.checksTick', {})).sent, true);
-    const corrected = await lastChecks(evs, rid);
-    const at = Date.parse(corrected.retryAt);
-    assert.ok(at > Date.now() + 30000 && at <= Date.now() + 61000, 'retryAt: the wall clock now plus the time left');
-    assert.ok(Math.abs(Date.parse(shown) - at - 24 * 3600 * 1000) < 5000);
-    assert.equal(views(evs, rid).length, 2);
-
-    assert.equal((await be.call('fixture.checksTick', {})).sent, false); // nothing moved since
-    await sleep(30);
-    assert.equal(views(evs, rid).length, 2);
-    // A refused approve shows the same corrected retryAt; the list too.
-    await rejects(be.call('checks.approve', { idempotencyKey: key(), requestId: rid, revision: 1 }), -32013, { reason: 'cooldown', retryAt: corrected.retryAt });
-    assert.equal((await be.call('checks.list', {})).requests.find((q) => q.requestId === rid).retryAt, corrected.retryAt);
-
-    clocks.wall = 5 * 60 * 1000; // moved forward to 5 minutes ahead: still the same 60 s, corrected once more
-    assert.equal((await be.call('fixture.checksTick', {})).sent, true);
-    const ahead = Date.parse((await lastChecks(evs, rid)).retryAt);
-    assert.ok(Math.abs(ahead - Date.parse(shown) - 5 * 60 * 1000) < 5000);
-
-    // The corrected end was saved: after a reload the cooldown goes on (an uncorrected end would be 5 minutes past).
-    const be2 = setup(storage);
-    const evs2 = [];
-    be2.onEvent((e) => { if (e.type === 'agent.checks') evs2.push(e); });
-    await be2.call('fixture.setAdminAvailable', { available: true });
-    const t2 = await be2.call('agent.start', { idempotencyKey: key(), goal: 'Again', recipientKind: 'anthropic_api', scope: { reportId },
-      grant: { diagnostics: ADMIN_IDS.slice(), changes: 'fix', admin: true } });
-    const resumed = (await waitingRequest(be2, evs2, t2)).shown;
-    assert.ok(resumed && Math.abs(Date.parse(resumed) - ahead) < 2000, 'the saved end, normalised');
-  } finally { clocks.restore(); }
+test('m9 §21.11 item 6: run_command {admin} keeps reads that need administrator rights, refuses the rest per item, and runs them through the same request', async () => {
+  const { be, evs, t } = await world();
+  const trail = [];
+  be.onEvent((e) => { if (e.type === 'agent.command') trail.push(e); });
+  const plain = await tool(be, t, 'run_command', { command: 'Get-BitLockerVolume', why: 'Encryption' });
+  assert.deepEqual([plain.state, plain.classification, plain.reason], ['not_run', 'readOnly', 'needs_admin']);
+  const r = await tool(be, t, 'run_command', { admin: [
+    { command: 'Get-WinEvent -LogName Security -MaxEvents 50', why: 'Recent sign-in failures' },
+    { command: 'ipconfig /all', why: 'Adapters' },
+    { command: 'Stop-Service Spooler', why: 'Stop it' }] });
+  valid('tool-result', r, 'run_command admin');
+  valid('checks', r, 'run_command admin', '/$defs/adminReadResult');
+  assert.deepEqual(r.items.map((i) => [i.n, i.state, i.reason || null]), [[1, 'awaiting_user', null], [2, 'not_run', 'not_admin'], [3, 'not_run', 'not_allowed']]);
+  const rid = await requestOf(evs, r.items[0].operationId);
+  const view = await lastChecks(evs, rid);
+  valid('checks', view, 'the request with a command');
+  assert.deepEqual(view.checks.map((c) => [c.id, c.command, c.why]), [['command', 'Get-WinEvent -LogName Security -MaxEvents 50', 'Recent sign-in failures']]);
+  await be.call('fixture.setChecksResult', { mode: 'complete', hold: true });
+  await be.call('checks.approve', { idempotencyKey: key(), requestId: rid, revision: 1 });
+  await be.call('fixture.finishChecks', { requestId: rid });
+  const op = await tool(be, t, 'get_operation', { operationId: r.items[0].operationId });
+  valid('tool-result', op, 'get_operation of a command item');
+  assert.deepEqual([op.kind, op.status, op.result.state], ['command', 'complete', 'done']);
+  await sleep(30);
+  const item = (await be.call('agent.get', { taskId: t.taskId })).commands.find((c) => c.id === r.items[0].commandId);
+  valid('agent-task', item, 'the admin trail item', '/$defs/command');
+  assert.deepEqual([item.state, item.admin, item.command], ['done', true, 'Get-WinEvent -LogName Security -MaxEvents 50']);
+  assert.equal(item.output, op.result.output, 'the same filtered text for the trail and the AI');
+  for (const e of trail) valid('event', e, 'agent.command');
 });

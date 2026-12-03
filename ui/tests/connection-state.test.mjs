@@ -14,27 +14,27 @@ const mcp = (status, detail, code, task) => connectionState({ kind: 'claude_code
 test('every §9 row: pill label · word, tone and action', () => {
   const rows = [
     [connectionState({ kind: null, local: true }), 'Local only', null, null, 'local'],
-    [api('not_configured'), 'Claude (API)', 'Not set up', 'addKey', 'agent?no'],
+    [api('not_configured'), 'Claude (API)', 'Needs a key', 'addKey', 'agent?no'],   // design v91: the pill's words
     [api('checking'), 'Claude (API)', 'Checking…', null],
     [api('connected'), 'Claude (API)', 'Connected', null],
     [api('error', 'auth'), 'Claude (API)', 'Key rejected', 'updateKey'],
     [api('error', 'quota'), 'Claude (API)', 'No credit', 'updateKey'],
-    [api('error', 'network'), 'Claude (API)', 'Offline', 'retry'],
-    [api('error', 'unavailable'), 'Claude (API)', 'Busy', 'retry'],
+    [api('error', 'network'), 'Claude (API)', 'Can’t reach it', 'retry'],
+    [api('error', 'unavailable'), 'Claude (API)', 'Busy right now', 'retry'],
     [api('error', 'not_eligible'), 'Claude (API)', 'Not available', 'updateKey'],
     [api('error', 'storage'), 'Claude (API)', 'Not saved', 'addKey'],
     [api('connected', 'not_saved'), 'Claude (API)', 'Connected', null],
     [mcp('waiting', 'never_seen'), 'Claude', 'Not set up', 'install'],
     [mcp('connected'), 'Claude', 'Connected', null],
     [mcp('error', 'signed_out'), 'Claude', 'Signed out', 'signIn'],
-    [mcp('waiting', 'idle'), 'Claude', 'Waiting', 'showCommand'],
-    [mcp('pending', null, '2760'), 'Claude', 'Approve 2760', 'approve'],
+    [mcp('waiting', 'idle'), 'Claude', 'Not connected yet', 'showCommand'],
+    [mcp('pending', null, '2760'), 'Claude', 'Wants to pair', 'approve'],
     [mcp('paired'), 'Claude', 'Connected', 'start'],
     [mcp('active'), 'Claude', 'Active', 'activity'],
-    [mcp('client_closed'), 'Claude', 'Closed', 'askAgain'],
-    [mcp('error', 'bridge_rejected'), 'Claude', 'Setup issue', 'showCommand'],
-    [mcp('error', 'pairing_expired'), 'Claude', 'Waiting', 'showCommand'],
-    [mcp('error', 'denied'), 'Claude', 'Waiting', 'showCommand'],
+    [mcp('client_closed'), 'Claude', 'Window closed', 'askAgain'],
+    [mcp('error', 'bridge_rejected'), 'Claude', 'Couldn’t connect', 'showCommand'],
+    [mcp('error', 'pairing_expired'), 'Claude', 'Not connected yet', 'showCommand'],
+    [mcp('error', 'denied'), 'Claude', 'Not connected yet', 'showCommand'],
   ];
   for (const [st, label, word, action] of rows) {
     assert.equal(st.label, label);
@@ -162,7 +162,7 @@ test('Claude is shown as "Claude": pill words for every Claude state, and displa
   const pill = (st) => st.label + ' · ' + st.word;
   assert.equal(pill(mcp('connected')), 'Claude · Connected');
   assert.equal(pill(mcp('error', 'signed_out')), 'Claude · Signed out');
-  assert.equal(pill(mcp('pending', null, '2760')), 'Claude · Approve 2760');
+  assert.equal(pill(mcp('pending', null, '2760')), 'Claude · Wants to pair');
   assert.equal(aiName('claude_code_mcp', 'Claude Code'), 'Claude');
   assert.equal(aiName('claude_code_mcp', null), 'Claude');
   assert.equal(aiName(null, 'Claude Code'), 'Claude');               // a research or plan label from an older host
@@ -285,17 +285,18 @@ test('picker: the mono word under each tile (tileStatus, v54): the designer’s 
   assert.equal(tileStatus('chatgpt', null, plan('connected')), 'Connected');
   assert.equal(tileStatus('chatgpt', null, plan('error', 'auth')), 'Signed out');
   assert.equal(tileStatus('chatgpt', null, plan('error', 'quota')), 'Limit reached');
-  assert.equal(tileStatus('chatgpt', null, plan('error', 'not_eligible')), 'Not available for this account');
-  assert.equal(tileStatus('chatgpt', null, plan('error', 'network')), 'Offline');
-  for (const d of ['cancelled', 'callback_timeout', 'storage', 'unavailable']) assert.equal(tileStatus('chatgpt', null, plan('error', d)), null, d);
+  assert.equal(tileStatus('chatgpt', null, plan('error', 'not_eligible')), 'Not available');
+  assert.equal(tileStatus('chatgpt', null, plan('error', 'network')), 'Can’t reach it');
+  // design v91: the tile says the pill's word for these too.
+  for (const [d, w] of [['cancelled', 'Not signed in'], ['callback_timeout', 'Sign-in didn’t finish'], ['storage', 'Not saved'], ['unavailable', 'Busy right now']]) assert.equal(tileStatus('chatgpt', null, plan('error', d)), w, d);
   assert.equal(tileStatus('chatgpt', null, plan('not_configured')), null);
   assert.equal(tileStatus('chatgpt', null, null), null);
   const key = (status, detail) => cst({ kind: 'anthropic_api', entry: { kind: 'anthropic_api', status, detail } });
   assert.equal(tileStatus('api-key', null, key('connected')), 'Connected');
   assert.equal(tileStatus('api-key', null, key('error', 'auth')), 'Key rejected');
   assert.equal(tileStatus('api-key', null, key('error', 'quota')), 'No credit');
-  assert.equal(tileStatus('api-key', null, key('error', 'not_eligible')), 'Not available for this account');
-  assert.equal(tileStatus('api-key', null, key('error', 'network')), 'Offline');
-  for (const d of ['storage', 'unavailable']) assert.equal(tileStatus('api-key', null, key('error', d)), null, d);
+  assert.equal(tileStatus('api-key', null, key('error', 'not_eligible')), 'Not available');
+  assert.equal(tileStatus('api-key', null, key('error', 'network')), 'Can’t reach it');
+  for (const [d, w] of [['storage', 'Not saved'], ['unavailable', 'Busy right now']]) assert.equal(tileStatus('api-key', null, key('error', d)), w, d);
   assert.equal(tileStatus('api-key', null, key('not_configured')), null);
 });

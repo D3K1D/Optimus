@@ -29,8 +29,10 @@ public enum NonceConsume
     Consumed,
     /// <summary>Already used: the request is refused.</summary>
     Replayed,
-    /// <summary>The ledger could not be locked, trusted, read or written: the request is refused (fail closed).</summary>
+    /// <summary>The ledger could not be trusted, read or written: the request is refused (fail closed).</summary>
     Failed,
+    /// <summary>Another helper held the journal lock past the wait (a passing case, m9 §20.12): the request is refused.</summary>
+    Busy,
 }
 
 /// <summary>Single-use nonces across broker launches (and across brokers running at the same time).</summary>
@@ -62,11 +64,11 @@ public sealed record BrokerSessionOptions(
     /// <summary>Called once the steps are known, with how long the rest of the session may need (the process's budget grows to fit a long tool).</summary>
     public Action<TimeSpan>? ExtendBudget { get; init; }
 
-    /// <summary>Elevated scripts (m9 §5.4): the broker's own guard, policy, run folder, window and runner. Null refuses script requests.</summary>
-    public BrokerScriptOptions? Scripts { get; init; }
-
     /// <summary>Administrator checks (m9 §17.2): the helper's read adapters, window and journal. Null refuses read requests.</summary>
     public BrokerReadOptions? Reads { get; init; }
+
+    /// <summary>§21 phase 3 H: plan sessions with administrator steps (BrokerPlan.cs). Null refuses plan requests.</summary>
+    public BrokerPlanOptions? Plans { get; init; }
 }
 
 /// <summary>Result for the caller and tests: the refusal/outcome code, the response sent (if any), and whether a write happened.</summary>
@@ -109,11 +111,14 @@ public sealed class BrokerSession(BrokerSessionOptions o)
             }
             catch (Exception ex) when (ex is InvalidDataException or OperationCanceledException or IOException) { first = null; }
             if (BrokerReadRequest.IsRead(first)) return await BrokerReadSession.RefuseAsync(pipe, o.Nonce, first, "different_admin").ConfigureAwait(false);
-            return await Refuse(pipe, null, "different_admin", "Windows permission came from a different account. Use Windows Security instead.", ct).ConfigureAwait(false);
+            // m9 §20.12: a change request gets its steps, so the host sees the code (nothing ran) instead of an answer it can't place.
+            // §21 phase 3 H: a plan session gets its own end frame (refused, nothing ran).
+            if (BrokerPlanRequest.IsPlan(first)) return await BrokerPlanSession.RefuseAsync(pipe, o.Nonce, "different_admin").ConfigureAwait(false);
+            return await Refuse(pipe, BrokerRequest.Parse(first), "different_admin", "Windows permission came from a different account. Use Windows Security instead.", ct).ConfigureAwait(false);
         }
 
-        // 2. One bounded, well-formed request whose type is fixed by this first frame: a v2 change request, an elevated
-        // script (m9 §5.4) or administrator checks (m9 §17.2, a read connection that accepts nothing else afterwards).
+        // 2. One bounded, well-formed request whose type is fixed by this first frame: a v2 change request, a plan
+        // session or administrator checks (m9 §17.2, a read connection that accepts nothing else afterwards).
         BrokerRequest? request;
         JsonNode? frame = null;
         try { frame = await BrokerProtocol.ReadAsync(pipe, ct).ConfigureAwait(false); }
@@ -122,10 +127,10 @@ public sealed class BrokerSession(BrokerSessionOptions o)
             return o.Reads is { } reads
                 ? await new BrokerReadSession(o, reads, _time).RunAsync(pipe, frame!, ct).ConfigureAwait(false)
                 : await BrokerReadSession.RefuseAsync(pipe, o.Nonce, frame, "check_not_allowed").ConfigureAwait(false);
-        if (BrokerScriptRequest.IsScript(frame))
-            return o.Scripts is { } scripts
-                ? await new BrokerScriptSession(o, scripts, _time).RunAsync(pipe, frame!, ct).ConfigureAwait(false)
-                : await BrokerScriptSession.RefuseAsync(pipe, o.Nonce, "action_not_allowed").ConfigureAwait(false);
+        if (BrokerPlanRequest.IsPlan(frame))
+            return o.Plans is { } plans
+                ? await new BrokerPlanSession(o, plans, _time).RunAsync(pipe, frame!, ct).ConfigureAwait(false)
+                : await BrokerPlanSession.RefuseAsync(pipe, o.Nonce, "action_not_allowed").ConfigureAwait(false);
         request = BrokerRequest.Parse(frame);
         if (request is null) return await Refuse(pipe, null, "bad_request", "The request was not valid.", ct).ConfigureAwait(false);
 
@@ -136,6 +141,7 @@ public sealed class BrokerSession(BrokerSessionOptions o)
         {
             case NonceConsume.Consumed: break;
             case NonceConsume.Replayed: return await Refuse(pipe, request, "replayed", "This approval was already used.", ct).ConfigureAwait(false);
+            case NonceConsume.Busy: return await Refuse(pipe, request, "journal_busy", "Another administrator task is still running. Try again in a moment.", ct).ConfigureAwait(false);
             default: return await Refuse(pipe, request, "journal_failed", "The administrator journal couldn't be written. Nothing changed.", ct).ConfigureAwait(false);
         }
 
@@ -197,6 +203,9 @@ public sealed class BrokerSession(BrokerSessionOptions o)
                 halted = true;
                 continue;
             }
+            // m9 §20.12: from here a write may happen, so the session counts as having written (its exit says so) whatever the
+            // handler then does: returns, throws or hangs.
+            wrote = true;
             // The write runs under a watchdog (m9 §3.5: 45 s per setting step; a long tool its own deadline plus a minute). A
             // write that doesn't come back is journalled indeterminate, nothing further starts, and the broker answers and exits.
             var run = new BrokerRun(request.PlanId, new StepProgress(this, pipe, request.Nonce, n), _stopSignal.Token);
@@ -212,7 +221,6 @@ public sealed class BrokerSession(BrokerSessionOptions o)
                 hung = true;
             }
             catch (Exception ex) { outcome = new ActionOutcome("indeterminate", [], "The result could not be confirmed.", "write_error", ex.GetType().Name); }
-            wrote = true;
             try { o.Journal.Outcome(receiptId, n, outcome, _time.GetUtcNow()); }
             catch (Exception) { /* the prepared record stands; the host reads live state */ }
             outcomes.Add(new BrokerStepOutcome(n, outcome.State, outcome.Observed, outcome.ReceiptText, outcome.Code, outcome.Message));

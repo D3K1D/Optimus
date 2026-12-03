@@ -24,6 +24,7 @@
     spark: 'M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3zM18.5 16l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2z',
     stop: 'M7 7h10v10H7z',
     file: 'M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h6',
+    folder: 'M3.5 6.5a1 1 0 011-1h4.6l2 2h8.4a1 1 0 011 1v9.5a1 1 0 01-1 1h-15a1 1 0 01-1-1z',
     arrow: 'M5 12h14M13 6l6 6-6 6',
     disk: 'M4 6c0-1.1 3.6-2 8-2s8 .9 8 2v12c0 1.1-3.6 2-8 2s-8-.9-8-2zM4 6c0 1.1 3.6 2 8 2s8-.9 8-2M4 12c0 1.1 3.6 2 8 2s8-.9 8-2',
     sliders: 'M4 7h10M18 7h2M4 17h4M12 17h8M14 5v4M8 15v4',
@@ -361,7 +362,8 @@
   }
 
   // Tile status words that need attention (shown with an alert mark).
-  var PROVIDER_WARN = ['Couldn’t check', 'Update needed', 'Signed out', 'Blocked on this PC', 'Needs repair', 'Limit reached', 'No credit', 'Key rejected', 'Offline', 'Not working', 'Not available for this account'];
+  // design v91/v95: the pill's words (Can’t reach it, Busy right now, Not working…); Offline is retired.
+  var PROVIDER_WARN = ['Couldn’t check', 'Update needed', 'Signed out', 'Not signed in', 'Blocked on this PC', 'Needs repair', 'Limit reached', 'No credit', 'Key rejected', 'Can’t reach it', 'Busy right now', 'Not saved', 'Not working', 'Sign-in didn’t finish', 'Not available', 'Not available for this account'];
   function ProviderOption(p) {
     var sel = !!p.selected;
     return h('button', {
@@ -509,19 +511,20 @@
   }
 
   /* ---------- AI permissions (M9; design: PermissionsStep, PermissionsPanel, PermissionsSummary) ---------- */
-  /* Rows from the M9 permission model. `fixed` rows have no toggle; `when` is the grey line per toggle state (at most one). */
+  /* Rows from the permissions model `commands` (m9 §21.11 item 11; design CommandPermissions, PERM_SEE with
+     PERM_SEE_CMD_SECRETS and PERM_DO_CMD, words as the design has them). `fixed` rows have no toggle; `line` is a fixed row's
+     grey line; `when` is the grey line per toggle state (at most one). Phase 4 replaces this page with the design's own. */
   var PERM_SEE = [
     { id: 'findings', icon: 'report', title: 'Report and measurements', fixed: 'Always' },
     { id: 'specs', icon: 'cpu', title: 'PC specs', on: true },
     { id: 'history', icon: 'history', title: 'Past reports and benchmarks', on: true },
     { id: 'names', icon: 'grid', title: 'Share app and device names', on: false },
-    { id: 'secrets', icon: 'lock', title: 'Paths, accounts, addresses', fixed: 'Never' }
+    // Display only, not a setting.
+    { id: 'secrets', icon: 'lock', title: 'Names and secrets', fixed: 'Never', line: 'Your name, the PC’s name, passwords and keys stay hidden.' }
   ];
   var PERM_DO = [
-    { id: 'checks', icon: 'scan', title: 'Run read-only checks', on: true },
-    { id: 'ask', icon: 'check', title: 'Ask to make single changes', on: true, when: ['Gives steps you do', 'You approve each'] },
-    { id: 'fix', icon: 'list', title: 'Make approved multi-step fixes', on: true, when: [null, 'A whole fix, approved once'] },
-    { id: 'scripts', icon: 'terminal', title: 'Run approved scripts', on: false, when: [null, 'You read and approve each one · can’t be undone'] },
+    { id: 'checks', icon: 'terminal', title: 'Look around with read-only commands', on: true, when: ['Uses only Optimus’s own scans', 'Only reads, never changes. You see each one.'] },
+    { id: 'change', icon: 'list', title: 'Make changes you approve', on: true, when: ['Explains only. You make the changes.', 'Shows a checklist first. Nothing runs until you approve.'] },
     // design v75 (AdminRights): off and never pre-selected; disabled with its grey line while not available (adminUnavailable).
     { id: 'admin', icon: 'key', title: 'Use administrator rights', on: false, when: [null, 'Windows asks each time.'] },
     { id: 'web', icon: 'globe', title: 'Look things up online', on: false, web: true, when: [null, 'Sends the names, makers and versions of what’s on this PC · uses your AI plan'] }
@@ -531,7 +534,7 @@
   function permSet(cur, id, val) { return window.OptTool.permSet(cur, id, val); }
 
   function PermRow(p) {
-    var r = p.row, on = !!p.value, line = p.line !== undefined ? p.line : r.when ? r.when[on ? 1 : 0] : null;
+    var r = p.row, on = !!p.value, line = p.line !== undefined ? p.line : r.line ? r.line : r.when ? r.when[on ? 1 : 0] : null;
     return h('div', { className: cx('ot-perm-row', r.fixed && 'is-fixed', p.disabled && 'is-off') },
       h('span', { className: 'ot-perm-icon', 'aria-hidden': true }, h(Icon, { name: r.icon, size: 18 })),
       h('span', { className: 'ot-perm-text' },
@@ -542,7 +545,7 @@
   }
 
   // The permissions content: full page after "Choose your AI" (frosted, on the sea) and compact when an outside window pairs.
-  // App additions: `showScripts` (the scripts row only where the host offers it) and `busy` (while the choice is saved).
+  // App addition: `busy` (while the choice is saved).
   // design v70: Continue first opens the note over the blurred page (its Continue goes on; Esc closes it); `skipNote`
   // goes straight on, `noteOpen` opens it at once (demos).
   function PermissionsPanel(p) {
@@ -553,7 +556,7 @@
     var agent = p.agent || (p.compact ? 'Claude Code' : 'Claude'), explain = !!p.explainOnly;
     function set(id, val) { setV(function (cur) { return permSet(cur, id, val); }); }
     function rows(list, isDo) {
-      return list.filter(function (r) { return r.id !== 'scripts' || p.showScripts; }).map(function (r) {
+      return list.map(function (r) {
         var off = isDo && (explain || (r.web && p.webUnavailable) || (r.id === 'admin' && p.adminUnavailable));
         var line = r.web && p.webUnavailable ? 'Not available with ' + (p.provider || agent) : r.id === 'admin' && p.adminUnavailable ? 'Not available in this version yet' : undefined;
         return h(PermRow, { key: r.id, row: r, value: v[r.id], onChange: set, disabled: off, line: line });
@@ -604,17 +607,17 @@
   // For paired outside windows: the compact panel, pre-filled (`preset`), with Not now / Allow.
   function PermissionGrant(p) {
     return h(PermissionsPanel, { compact: true, agent: p.client || p.recipient || 'Claude Code', initial: p.preset && p.preset !== true ? p.preset : undefined,
-      explainOnly: p.explainOnly, webUnavailable: p.webUnavailable, adminUnavailable: p.adminUnavailable, provider: p.provider, showScripts: p.showScripts, busy: p.busy, updated: p.updated,
+      explainOnly: p.explainOnly, webUnavailable: p.webUnavailable, adminUnavailable: p.adminUnavailable, provider: p.provider, busy: p.busy, updated: p.updated,
       onCancel: p.onCancel, onContinue: p.onContinue, className: p.className });
   }
   // One line under the ask box in chat, in place of a grant panel. `text`: the app's own line (permissionLine).
+  // design CommandPermissions "In chat": the commands model's words.
   function permSummaryText(v, explainOnly) {
     v = v || permDefaults();
     var parts = ['Reads your report'];
-    if (v.checks && !explainOnly) parts.push('runs checks');
-    parts.push(explainOnly || !(v.ask || v.fix) ? 'explains only' : 'asks before changes');
-    if (v.scripts && !explainOnly) parts.push('runs approved scripts');
-    if (v.admin && !explainOnly) parts.push('can ask for administrator rights');
+    if (v.checks && !explainOnly) parts.push('looks around with read-only commands');
+    parts.push(explainOnly || !v.change ? 'explains only' : 'asks before changes');
+    if (v.admin && !explainOnly && v.change) parts.push('can ask for administrator rights');
     if (v.web && !explainOnly) parts.push('looks things up');
     return parts.join(' · ');
   }
@@ -680,7 +683,11 @@
           h('div', { className: 'text-caption ot-muted ot-answer-from' }, h(Icon, { name: 'spark', size: 14 }), who),
           p.onClose && h('button', { type: 'button', className: 'ot-rp-x', 'aria-label': 'Close', onClick: p.onClose }, h(Icon, { name: 'close', size: 18 }))),
         h('h2', { className: 'text-headline' }, p.goal || 'First look at your PC'),
+        // Design v89 (FirstMessage): a kept first question answered with the first look: the question is the title, this under it.
+        p.goal && p.withFirstLook && h('p', { className: 'text-mono-sm ot-muted ot-answer-sub' }, 'With ' + who + '’s first look at your PC'),
         paras ? paras.map(function (t, i) { return h('p', { key: i, className: 'text-body' }, t); }) : p.answer),
+      // design v106: the commands the AI ran, folded, between the answer and the steps.
+      p.commands && p.commands.length > 0 && h(window.OptTool.CommandTrail, { commands: p.commands, ai: who, className: 'ot-activity-trail' }),
       p.count > 0 && h('button', { type: 'button', className: 'ot-steps-toggle text-callout', 'aria-expanded': open, onClick: function () { setOpen(!open); } },
         h(Icon, { name: 'list', size: 16 }), h('span', null, 'Steps ' + who + ' took'), h('span', { className: 'text-mono-sm ot-muted' }, p.count),
         h(Icon, { name: 'chevron', size: 16, className: 'ot-steps-chev' })),
@@ -688,7 +695,7 @@
   }
   function AgentActivity(p) {
     if (!p.finished) return AgentActivityLive(p);
-    return h(FinishedRun, { className: p.className, agent: p.agent, goal: p.goal, answer: p.answer, onClose: p.onClose, count: (p.steps || []).length,
+    return h(FinishedRun, { className: p.className, agent: p.agent, goal: p.goal, withFirstLook: p.withFirstLook, answer: p.answer, onClose: p.onClose, count: (p.steps || []).length,
       list: function () { return AgentActivityLive(Object.assign({}, p, { embedded: true, className: null })); } });
   }
 
@@ -738,17 +745,6 @@
   // A report-only action's failure on its step (the Failed card, design v59 step.failKey; explorerFailed v60).
   var FAIL_NOTES = { sfcFailed: 'Windows couldn’t finish checking its files. Restart your PC and try again.', dnsFailed: 'Windows couldn’t clear the DNS cache.',
     explorerFailed: 'Windows Explorer couldn’t be restarted. If the taskbar is missing, restart your PC.' };
-  // Why a script never started (design notStartedCause, v53); never the app's or the host's own text.
-  var NOT_STARTED = {
-    changed: 'The script changed after you approved it, so it didn’t run.',
-    policy: 'A setting on this PC now blocks scripts.',
-    powershell: 'Windows PowerShell on this PC couldn’t be checked, so it didn’t run.',
-    failed: 'Windows couldn’t start it.',
-    version: 'Scripts can’t run in this version of Optimus.',
-    appstopped: 'Optimus closed before it started.',
-    declined: 'You closed the Windows prompt, so it didn’t run.',
-    helper: 'Windows didn’t allow it to run as administrator.'
-  };
   // `undo` (from the operation) wins; without it, the design's rule from the badges; never a step with nothing to undo
   // (design v62). The rule lives in fix-plan.js (stepCanUndo), shared with the tests.
   function canUndo(s) { return window.OptTool.fixPlan.stepCanUndo(s); }
@@ -921,7 +917,8 @@
       st === 'cantrun' && p.onOpenPlanSettings && h(Button, { variant: 'neu', icon: 'sliders', onClick: p.onOpenPlanSettings }, 'Open settings'),
       closeBtns);
     var banner = null;
-    if (st === 'cantrun' && blockedAt < 0) banner = h('div', { className: 'ot-plan-warn is-neutral', role: 'alert' }, h(Icon, { name: 'lock', size: 18 }),
+    // design v93: a plan-level reason (an administrator-helper failure) is said once for the plan, even with locked steps.
+    if (st === 'cantrun' && (blockedAt < 0 || p.blockedWhy)) banner = h('div', { className: 'ot-plan-warn is-neutral', role: 'alert' }, h(Icon, { name: 'lock', size: 18 }),
       h('span', { className: 'text-callout' }, h('strong', null, 'This fix can’t run. Nothing was changed.'), p.blockedWhy ? ' ' + p.blockedWhy : ''));
     else if (st === 'cantrun' && blockedAt >= 0) banner = h('div', { className: 'ot-plan-warn is-neutral', role: 'alert' }, h(Icon, { name: 'lock', size: 18 }),
       h('span', { className: 'text-callout' }, h('strong', null, stepName(blockedAt + 1) + ' can’t run. Nothing was changed.'), steps[blockedAt].note ? ' ' + steps[blockedAt].note : ''));
@@ -968,125 +965,6 @@
       ended && hasRP && p.restorePointAt && h('div', { className: 'ot-plan-line text-callout' }, h(Icon, { name: 'history', size: 16 }), 'Restore point · ' + p.restorePointAt),
       h('div', { className: 'ot-approval-foot', ref: footRef }, foot));
   }
-  /* ---------- Script approval (M9 §5.2; design ScriptApproval) ---------- */
-  /* A script is always approved on its own. The full text must be scrolled to the end, the user ticks that it can't be
-     undone, and an optional restore point comes first. No Undo anywhere on this card. */
-  var SCRIPT_RP_REASON = { off: 'Restore points are off on this PC', unsupported: 'Not available in this version' };
-  var SCRIPT_ENDED = { finished: 1, failed: 1, stopped: 1, timeout: 1, interrupted: 1 };
-
-  function ScriptCode(p) {
-    var ref = React.useRef(null);
-    // Tabs show as four spaces; CRLF (the approved bytes) and LF both end a line; nothing is folded or cut.
-    var lines = (p.script || '').replace(/\r\n?/g, '\n').replace(/\t/g, '    ').replace(/\n$/, '').split('\n').slice(0, 200);
-    var parts = (p.parts || []).slice(0, 12);
-    React.useEffect(function () {
-      var el = ref.current; if (!el || !p.onReadAll) return;
-      if (el.scrollHeight <= el.clientHeight + 4) p.onReadAll();
-    }, []);
-    function onScroll(e) { var el = e.currentTarget; if (p.onReadAll && el.scrollTop + el.clientHeight >= el.scrollHeight - 4) p.onReadAll(); }
-    var rows = [], w = String(lines.length).length;
-    lines.forEach(function (ln, i) {
-      var n = i + 1, part = parts.filter(function (q) { return n >= q.fromLine && n <= q.toLine; })[0];
-      rows.push(h('div', { key: 'l' + n, className: cx('ot-script-line', part && 'is-part') },
-        h('span', { className: 'ot-script-n', 'aria-hidden': true }, String(n).padStart(w, ' ')),
-        h('span', { className: 'ot-script-src' }, ln || ' ')));
-      parts.forEach(function (q, k) {
-        if (q.toLine === n) rows.push(h('blockquote', { key: 'p' + k, className: 'ot-script-explain text-callout' },
-          h('span', { className: 'text-mono-sm ot-muted' }, (q.fromLine === q.toLine ? 'Line ' + q.fromLine : 'Lines ' + q.fromLine + '–' + q.toLine) + ' · ' + (p.ai || 'Claude') + '’s explanation, not checked by Optimus'),
-          h('span', null, q.explains)));
-      });
-    });
-    return h('div', { ref: ref, className: 'ot-script-code text-mono-sm', role: 'region', tabIndex: 0, 'aria-label': 'Script, ' + lines.length + ' lines', onScroll: onScroll }, rows);
-  }
-
-  // Design ScriptApproval (v51), ported. App additions: `contentKey` (a new plan resets the read and the tick), a
-  // controlled transcript view (`view` / `onView`), focus kept in the foot, one polite live region for the run.
-  function ScriptApproval(p) {
-    var st = p.state || 'awaiting';
-    var r = React.useState(false), readAll = r[0], setReadAll = r[1];
-    var t = React.useState(false), ticked = t[0], setTicked = t[1];
-    var rpAvail = !p.restorePoint || p.restorePoint === 'available';
-    var rp = React.useState(rpAvail), rpOn = rp[0], setRpOn = rp[1];
-    var tr = React.useState(p.transcriptOpen ? 'transcript' : p.sentOpen ? 'sent' : null), ownView = tr[0], setOwnView = tr[1];
-    var view = p.onView ? p.view || null : ownView, setView = p.onView || setOwnView;
-    var so = React.useState(true), shareOn = so[0], setShareOn = so[1];
-    var footRef = useKeepFocus(st);
-    // Any change of plan content resets the read-to-the-end and the tick (a changed byte is a new plan). Done while
-    // rendering, so the new script's own "fits without scrolling" check (a child effect) comes after it.
-    var ck = React.useState(p.contentKey), seenKey = ck[0], setSeenKey = ck[1];
-    if (seenKey !== p.contentKey) { setSeenKey(p.contentKey); setReadAll(false); setTicked(false); setRpOn(rpAvail); setShareOn(true); }
-    var ai = p.from || 'Claude';
-    var warnings = p.warnings || [];
-    var head = st === 'awaiting' ? h(SeverityBadge, { kind: 'exposure', icon: 'alert' }, 'Approve script?')
-      : st === 'running' ? h('span', { className: 'ot-badge ot-badge-run' }, h(Logo, { size: 14, mono: true, spin: true, decorative: true }), 'Running · ' + (p.elapsed || '0:00'))
-        : st === 'finished' ? h(SeverityBadge, { kind: 'verified' }, 'Finished · exit ' + (p.exitCode == null ? 0 : p.exitCode))
-          : st === 'stopped' ? h(SeverityBadge, { kind: 'gap', icon: 'stop' }, 'Stopped')
-            : st === 'timeout' ? h(SeverityBadge, { kind: 'threat', icon: 'clock' }, 'Timed out after 10 min')
-              : st === 'interrupted' ? h(SeverityBadge, { kind: 'exposure', icon: 'alert' }, 'Interrupted')
-              : st === 'notrun' ? h(SeverityBadge, { kind: 'gap', icon: 'gap' }, 'Not run')
-              : st === 'notstarted' ? h(SeverityBadge, { kind: 'gap', icon: 'lock' }, 'Not started')
-                : h(SeverityBadge, { kind: 'threat', icon: 'alert' }, 'Failed · exit ' + (p.exitCode == null ? 1 : p.exitCode));
-    var ended = !!SCRIPT_ENDED[st];
-    // The running clock is not read out; Not started, Not run and Interrupted are alerts of their own.
-    var announce = st === 'awaiting' ? (readAll ? 'Read to the end' : '') : st === 'running' ? 'Running'
-      : st === 'finished' ? 'Finished, exit ' + (p.exitCode == null ? 0 : p.exitCode) : st === 'stopped' ? 'Stopped' : st === 'timeout' ? 'Timed out'
-        : st === 'failed' ? 'Failed' + (p.exitCode == null ? '' : ', exit ' + p.exitCode) : '';
-    return h(NeuCard, { as: 'section', className: cx('ot-approval', 'ot-script', 'is-' + st, p.className), 'aria-busy': st === 'running' || undefined, 'aria-label': p.title || undefined },
-      h('span', { className: 'ot-sr', 'aria-live': 'polite' }, announce),
-      h('div', { className: 'ot-approval-head' }, head, h('span', { className: 'text-mono-sm ot-muted' }, p.requestedBy || 'Claude')),
-      h('h3', { className: 'text-title-2' }, p.title),
-      p.reason && h('blockquote', { className: 'ot-plan-quote text-callout' }, h('span', { className: 'ot-plan-from' }, 'From ' + ai + ': '), p.reason),
-      h('div', { className: 'ot-script-meta' },
-        p.admin && h('span', { className: 'ot-step-badge text-mono-sm' }, h(Icon, { name: 'key', size: 12, strokeWidth: 2.25 }), 'Admin'),
-        p.admin && h('span', { className: 'text-callout' }, 'Runs as administrator.'),
-        h('span', { className: 'text-callout ot-muted ot-script-fixed' }, h(Icon, { name: 'alert', size: 16 }), 'Optimus can’t check what a script does and can’t undo it. No warning here doesn’t mean it is safe.'),
-        p.policyNote && h('span', { className: 'text-callout ot-script-fixed' }, h(Icon, { name: 'lock', size: 16 }), 'Runs even though scripts are normally off on this PC.')),
-      warnings.length > 0 && h('ul', { className: 'ot-script-warn', 'aria-label': 'Found by Optimus' }, warnings.map(function (w, i) {
-        return h('li', { key: i, className: 'text-callout' }, h(Icon, { name: 'alert', size: 16 }), h('span', null, w));
-      })),
-      h(ScriptCode, { key: p.contentKey || 'code', ai: ai, script: p.script, parts: p.parts, onReadAll: function () { setReadAll(true); } }),
-      st === 'interrupted' && h('div', { className: 'ot-plan-warn is-result', role: 'alert' }, h(Icon, { name: 'alert', size: 18 }), h('span', { className: 'text-callout' }, h('strong', null, 'Interrupted.'), ' Optimus doesn’t know how far it got.')),
-      st === 'notstarted' && h('div', { className: 'ot-plan-warn is-neutral', role: 'alert' }, h(Icon, { name: 'lock', size: 18 }), h('span', { className: 'text-callout' }, h('strong', null, 'Not started.'), ' ', p.notStartedWhy || NOT_STARTED[p.notStartedCause] || 'Something changed after you approved it, so it didn’t run.', ' Nothing was changed.')),
-      st === 'notrun' && h('div', { className: 'ot-plan-warn is-result', role: 'alert' }, h(Icon, { name: 'alert', size: 18 }), h('span', { className: 'text-callout' }, h('strong', null, 'Not run: no restore point was made.'))),
-      st === 'awaiting' && h('div', { className: cx('ot-script-rp', !rpAvail && 'is-off') },
-        h('label', { className: 'ot-plan-tick text-callout' },
-          h('input', { type: 'checkbox', checked: rpAvail && rpOn, disabled: !rpAvail, onChange: function (e) { setRpOn(e.target.checked); } }),
-          'Make a restore point first'),
-        h('span', { className: 'text-mono-sm ot-muted' }, rpAvail ? 'Covers Windows files and settings, not your files.' : SCRIPT_RP_REASON[p.restorePoint] || SCRIPT_RP_REASON.off),
-        h('label', { className: 'ot-plan-tick text-callout ot-script-share' },
-          h('input', { type: 'checkbox', checked: shareOn, onChange: function (e) { setShareOn(e.target.checked); } }),
-          'Let ' + ai + ' see the last lines of output'),
-        h('span', { className: 'text-mono-sm ot-muted' }, 'Paths and names are removed where recognised.')),
-      st === 'awaiting' && h('div', { className: 'ot-plan-warn', role: 'note' },
-        h(Icon, { name: 'alert', size: 18 }),
-        h('div', { className: 'ot-plan-warn-body' },
-          h('span', { className: 'text-callout' }, h('strong', null, 'Can’t be undone')),
-          h('label', { className: 'ot-plan-tick text-callout' },
-            h('input', { type: 'checkbox', checked: ticked, onChange: function (e) { setTicked(e.target.checked); } }),
-            'I understand this can’t be undone'))),
-      ended && view === 'transcript' && h('div', { className: 'ot-script-out' },
-        h('pre', { className: 'ot-script-tr text-mono-sm', tabIndex: 0, role: 'region', 'aria-label': 'Transcript' }, p.transcript || ''),
-        p.transcriptCut && h('span', { className: 'text-mono-sm ot-muted' }, 'Output cut at 1 MB')),
-      ended && view === 'sent' && p.sentExcerpt != null && h('div', { className: 'ot-script-out' },
-        h('span', { className: 'text-mono-sm ot-muted' }, 'Exactly what was sent to ' + ai),
-        h('pre', { className: 'ot-script-tr text-mono-sm', tabIndex: 0, role: 'region', 'aria-label': 'Sent to ' + ai }, p.sentExcerpt)),
-      h('div', { className: 'ot-approval-foot', ref: footRef },
-        st === 'awaiting' && h('div', { className: 'ot-approval-actions' },
-          p.waiting ? h('span', { className: 'text-mono-sm ot-muted ot-plan-count', 'aria-live': 'polite' }, 'Approve in the Windows window that opened.')
-            : startError(p) ? h('span', { className: 'text-callout ot-plan-fail ot-plan-count', role: 'alert' }, startError(p))
-              : !readAll && h('span', { className: 'text-mono-sm ot-muted ot-plan-count' }, 'Read to the end to approve'),
-          h(Button, { variant: 'ghost', disabled: p.waiting, onClick: p.onDecline }, 'Decline'),
-          h(Button, { variant: 'primary', icon: p.waiting ? null : startError(p) ? 'repeat' : 'check', disabled: p.waiting || !(readAll && ticked), onClick: function () { if (p.onApprove) p.onApprove({ restorePoint: rpAvail && rpOn, shareOutput: shareOn }); } }, p.waiting ? 'Waiting…' : startError(p) ? 'Retry' : 'Approve')),
-        st === 'running' && h('div', { className: 'ot-approval-actions' },
-          h('span', { className: 'text-mono-sm ot-muted ot-plan-count' }, p.stopping ? 'Stopping…' : 'Stop ends the script. Changes it already made, and anything it started elsewhere, stay.'),
-          h(Button, { variant: 'neu', icon: 'stop', disabled: p.stopping, onClick: p.onStop }, p.stopping ? 'Stopping…' : 'Stop')),
-        (st === 'notstarted' || st === 'notrun') && p.onClose && h('div', { className: 'ot-approval-actions' }, h(Button, { variant: 'ghost', onClick: p.onClose }, 'Close')),
-        ended && h('div', { className: 'ot-approval-actions' },
-          h(Button, { variant: 'neu', icon: 'file', 'aria-expanded': view === 'transcript', onClick: function () { var v = view === 'transcript' ? null : 'transcript'; setView(v); if (v && p.onTranscript) p.onTranscript(); } }, 'Transcript'),
-          p.sentExcerpt != null && h(Button, { variant: 'ghost', icon: 'eye', 'aria-expanded': view === 'sent', onClick: function () { setView(view === 'sent' ? null : 'sent'); } }, 'Sent to ' + ai),
-          p.onClose && h(Button, { variant: 'ghost', onClick: p.onClose }, 'Close'))));
-  }
-
   var PROVIDERS = [
     { value: 'claude', glyph: 'C', title: 'Claude', description: 'Your Claude plan', shares: 'Only what you allow' },
     { value: 'chatgpt', glyph: 'GPT', title: 'ChatGPT', description: 'Your ChatGPT plan', shares: 'Only what you allow', needsKind: 'chatgpt_plan' },
@@ -1182,7 +1060,7 @@
     signingin: { title: 'Sign in with ChatGPT', action: 'Signing in…', busy: true, note: 'Finish signing in in your browser.' },
     failed: { title: 'Sign-in didn’t finish', action: 'Try again', warn: true, note: 'Opens your browser.' },
     // designer (v87): an error Optimus doesn't recognise says Not working; the rest is failed's.
-    unknown: { title: 'Not working', action: 'Try again', warn: true, note: 'Opens your browser.' },
+    unknown: { title: 'Not working', action: 'Try again', warn: true, note: 'Something went wrong, and Optimus doesn’t know why.' },
     signedout: { title: 'Signed out of ChatGPT', action: 'Sign in', warn: true, note: 'Sign in again to keep using it.' },
     limit: { title: 'ChatGPT plan limit reached', action: null, warn: true, note: 'Try again later, or choose another AI.' },
     notavailable: { title: 'Not available for this account', action: null, warn: true, note: 'Choose another AI.' }
@@ -1405,17 +1283,27 @@
         h(Button, { variant: 'primary', icon: 'scan', onClick: function () { if (p.onStart) p.onStart(); } }, 'Check this PC')));
   }
 
+  // Design v89 (FirstMessage): while there is no report yet (before or during the first scan), `waiting`: Enter keeps the
+  // text (`onQueue`); it stays in the box and editable, the send button is a tick while the box holds the kept text
+  // (`queued`), × removes it (`onQueue('')`), and a grey line under the box says what happens with it (per AI / Local only).
   function PromptBox(p) {
-    var s = React.useState(''), v = s[0], set = s[1];
+    var s = React.useState(p.queued || ''), v = s[0], set = s[1];
     // `restore` ({text, token}) puts a draft back, e.g. when the backend answered with a newer revision.
     React.useEffect(function () { if (p.restore && p.restore.text) { set(p.restore.text); if (p.onDraft) p.onDraft(true); } }, [p.restore && p.restore.token]);
-    function send() { var t = v.trim(); if (!t || p.busy) return; if (p.onSubmit) p.onSubmit(t); set(''); if (p.onDraft) p.onDraft(false); }
+    var ai = p.ai || 'Claude', saved = !!(p.waiting && p.queued && v.trim() === p.queued);
+    function send() { var t = v.trim(); if (!t || p.busy) return; if (p.waiting) { if (p.onQueue) p.onQueue(t); return; } if (p.onSubmit) p.onSubmit(t); set(''); if (p.onDraft) p.onDraft(false); }
+    var ph = p.waiting ? (p.local ? 'What matters most to you?' : 'Ask anything') : (p.placeholder || 'Ask anything, or “begin scan”');
     return h('form', { className: cx('ot-promptbox', p.className), onSubmit: function (e) { e.preventDefault(); send(); } },
       h('div', { className: 'ot-promptbox-inner' },
         h(Logo, { size: 22, mono: true, decorative: true, className: 'ot-promptbox-mark' }),
         h('input', { className: 'ot-promptbox-input', value: v, 'aria-label': 'Ask', autoFocus: p.autoFocus,
-          placeholder: p.placeholder || 'Ask anything, or “begin scan”', onChange: function (e) { set(e.target.value); if (p.onDraft) p.onDraft(!!e.target.value.trim()); } }),
-        h('button', { type: 'submit', className: 'ot-promptbox-send', 'aria-label': 'Send', disabled: !v.trim() || p.busy }, h(Icon, { name: 'arrow', size: 16 }))));
+          placeholder: ph, onChange: function (e) { set(e.target.value); if (p.onDraft) p.onDraft(!!e.target.value.trim()); } }),
+        p.waiting && p.queued && h('button', { type: 'button', className: 'ot-promptbox-clear', 'aria-label': 'Remove', onClick: function () { set(''); if (p.onDraft) p.onDraft(false); if (p.onQueue) p.onQueue(''); } }, h(Icon, { name: 'close', size: 14 })),
+        h('button', { type: 'submit', className: 'ot-promptbox-send', 'aria-label': saved ? 'Saved' : p.waiting ? 'Save' : 'Send', disabled: !v.trim() || p.busy || saved }, h(Icon, { name: saved ? 'check' : 'arrow', size: 16 }))),
+      // design v94 rescan: a later scan (the first look done): an ordinary question after the scan.
+      saved ? h('p', { className: 'ot-promptbox-saved text-mono-sm', role: 'status' }, h(Icon, { name: 'check', size: 12, strokeWidth: 2.5 }),
+        p.local ? 'Saved. Optimus puts what matches it first.' : p.rescan ? 'Saved. ' + ai + ' answers it after the scan.' : 'Saved. ' + ai + ' answers it with the first look.')
+        : p.waiting && h('p', { className: 'ot-promptbox-saved text-mono-sm is-hint' }, p.local ? 'Optimus puts what matches it first.' : ai + ' answers after the scan.'));
   }
 
   /* ---------- Starters: three at a time below the box, all of them a tap away ---------- */
@@ -1518,8 +1406,9 @@
   /* design v84 (FixMoreStates, script pointer states): ported as it is; the turning gears are Logo spin. App addition (review 5): working's Stop is
      off until the fix's task is known (no onStop). */
   /* The AI asks to read things that need administrator rights. Used in a card and beside the chat. */
-  /* States: ask | wait (a no was given under 60 s ago; secondsLeft) | running | done | declined | expired (no answer in 10 minutes)
-     | unavailable (not in this version) | failed (cause: failed | timeout) | cancelled (cause: permissions | ai | stopped | ended | limit). */
+  /* States: ask | running | done | declined | expired (no answer in 10 minutes)
+     | unavailable (not in this version) | failed (cause: failed | timeout) | cancelled (cause: permissions | ai | stopped | ended | limit).
+     design v106: `commands` ({command, why}) lists the exact commands in place of the labels. */
   var CHECKS_CANCELLED = {
     permissions: 'Checks cancelled because permissions changed.',
     ai: 'Checks cancelled because you changed the AI.',
@@ -1535,35 +1424,40 @@
     if (st === 'declined') return 'Checks skipped. ' + ai + ' goes on without them.';
     if (st === 'expired') return 'Nobody answered, so the checks were skipped. ' + ai + ' goes on without them.';
     if (st === 'unavailable') return 'Administrator checks aren’t available in this version yet. ' + ai + ' goes on without them.';
+    // design v93: an administrator-helper failure has one sentence everywhere (adminFail, kind 'check').
+    if ((st === 'failed' || st === 'cancelled') && ADMIN_FAIL[cause]) return adminFail(cause, 'check', ai);
     if (st === 'failed' || st === 'timeout') return (st === 'timeout' || cause === 'timeout' ? 'The checks took too long and were stopped. ' : 'The checks couldn’t run. ') + ai + ' goes on without them.';
     if (st === 'cancelled') return (CHECKS_CANCELLED[cause] || CHECKS_CANCELLED.permissions).replace('{ai}', ai);
     return null;
   }
   function AdminChecks(p) {
     var st = p.state || 'ask', ai = p.ai || 'Claude', checks = (p.checks || []).slice(0, 4);
-    var asking = st === 'ask' || st === 'wait';
+    var cmds = (p.commands || []).slice(0, 12);
+    if (cmds.length) checks = cmds.map(function (c) { return typeof c === 'string' ? c : c.command; });
+    var asking = st === 'ask';
     // done with unread (indexes into checks): each check is marked read or couldn't be read.
     var unread = st === 'done' ? (p.unread || []).filter(function (i) { return i >= 0 && i < checks.length; }) : [];
     var noneRead = unread.length > 0 && unread.length >= checks.length, someUnread = unread.length > 0 && !noneRead;
-    var head = asking ? ai + ' wants to read these. They need administrator rights.'
+    var head = asking ? (cmds.length ? ai + ' wants to run these. They need administrator rights.' : ai + ' wants to read these. They need administrator rights.')
       : st === 'running' ? 'Running checks…'
         : noneRead ? checksEndLine('noneRead', null, ai)
           : someUnread ? checksEndLine('partial', null, ai)
             : st === 'done' ? 'Checks done. ' + ai + ' can use the results.'
               : checksEndLine(st, p.cause, ai);
     var icon = noneRead ? 'alert' : someUnread ? 'report' : st === 'done' ? 'check' : st === 'failed' ? 'alert' : st === 'expired' ? 'clock' : st === 'unavailable' ? 'lock' : st === 'cancelled' || st === 'declined' ? 'close' : 'key';
-    var secs = Math.max(1, Math.ceil(p.secondsLeft || 60));
     return h('div', { className: cx('ot-adminchecks', 'is-' + st, p.className), role: asking ? 'group' : 'status', 'aria-label': 'Administrator checks' },
       h('div', { className: 'ot-adminchecks-head text-callout' }, h(Icon, { name: icon, size: 16 }), head),
       (asking || st === 'running' || st === 'done') && h('ul', { className: 'ot-adminchecks-list' }, checks.map(function (c, i) {
         var miss = unread.indexOf(i) >= 0;
         return h('li', { key: i, className: cx('text-callout', miss && 'is-unread') }, st === 'running' ? h(Logo, { size: 14, mono: true, spin: true, decorative: true }) : h(Icon, { name: miss ? 'minus' : st === 'done' ? 'check' : 'eye', size: 14 }),
-          h('span', null, c, miss && h('span', { className: 'ot-muted' }, ' · couldn’t be read')));
+          h('span', { className: cmds.length ? 'ot-adminchecks-cmd' : null }, h('span', { className: cmds.length ? 'text-mono-sm ot-adminchecks-src' : null }, c), miss && h('span', { className: 'ot-muted' }, ' · couldn’t be read'),
+            cmds.length > 0 && cmds[i].why && h('span', { className: 'text-mono-sm ot-muted ot-adminchecks-why' }, cmds[i].why)));
       })),
-      asking && h('p', { className: 'text-mono-sm ot-muted' }, st === 'wait' ? 'You said no a moment ago. You can run these in ' + secs + (secs === 1 ? ' second.' : ' seconds.') : 'Nothing is changed. Windows asks first.'),
+      asking && h('p', { className: 'text-mono-sm ot-muted' }, cmds.length ? 'They only read. Windows asks first.' : 'Nothing is changed. Windows asks first.'),
+      !asking && ADMIN_FAIL[p.cause] && ADMIN_FAIL[p.cause].report && p.onReport && h('div', { className: 'ot-approval-actions' }, h(Button, { variant: 'ghost', size: 'sm', icon: 'alert', onClick: p.onReport }, 'Report a problem')),
       asking && h('div', { className: 'ot-approval-actions' },
         h(Button, { variant: 'ghost', size: 'sm', onClick: p.onDecline }, 'Not now'),
-        h(Button, { variant: 'primary', size: 'sm', icon: 'key', disabled: st === 'wait', onClick: p.onRun }, 'Run checks')));
+        h(Button, { variant: 'primary', size: 'sm', icon: 'key', onClick: p.onRun }, cmds.length ? 'Run' : 'Run checks')));
   }
 
   // The AI's own opinion ranks below what Optimus knows: shown with the card's buttons, never instead of them.
@@ -1578,8 +1472,87 @@
     conflict: 'Two of its steps change the same thing.',
     tooLarge: 'It has too many steps.',
     unsupported: 'This PC doesn’t support it.',
+    // Removing files and programs (design v106; js/removal.js refusal()).
+    protectedPlace: 'Optimus only removes things inside your own folders and temporary files, never a whole folder like Downloads, Windows or other programs’ folders.',
+    notPlainUninstaller: 'Its uninstaller isn’t a plain program, so use Windows Settings for this one.',
+    cloud: 'It’s kept in OneDrive or another cloud folder, so removing it here would remove it everywhere.',
+    noRecycleBin: 'This drive has no Recycle Bin, and Optimus never deletes things for good.',
+    unsafe: 'Optimus can’t move these safely: they’re links, system files, or changed since {ai} looked.',
+    unknownTarget: 'Optimus couldn’t tell which installed program this is.',
+    protectedProgram: 'Optimus doesn’t uninstall security software, drivers, parts of Windows or programs other programs need.',
     other: 'Optimus can’t run it.'
   };
+  /* ---------- design v91 (FailureWords) and v93: one word per problem everywhere. A connection state reads its
+     PILL_STATES word; the rest are below. Ported word for word. ---------- */
+  var FAIL_WORDS = {
+    noAnswer: '{ai} didn’t answer. Ask again.',
+    toolBlocked: 'Stopped: {ai} tried something it isn’t allowed to do.',
+    keyDialogOpen: 'Already open',
+    saveFailed: 'Couldn’t save',
+    disconnectFailed: 'Couldn’t disconnect',
+    connectFailed: 'Couldn’t connect',
+    added: 'Added',
+    addFailed: 'Couldn’t add',
+    pairDenied: 'Denied',
+    pairFailed: 'Didn’t go through',
+    pairExpired: 'Code expired',
+    pairChanged: 'Already answered',
+    startFailed: 'Couldn’t start',
+    wait: 'One moment',
+    stopFailed: 'Couldn’t stop',
+    stopUnsupported: 'Can’t stop this one',
+    adminCancelled: 'Cancelled · nothing changed',
+    // design v95: the last flashes.
+    copyFailed: 'Couldn’t copy',
+    busyOther: 'Another task is running',
+    planExpired: 'Out of date',
+    unavailableNow: 'Can’t do that now',
+    saved: 'Saved',
+    // design v96: a newer version of the follow-ups replaced what the user had just chosen.
+    refreshed: 'Refreshed',
+    // design v99: runaway protection, the one limit left (per ask). m9 §21.11 item 8: a turn failed with code too_many_commands.
+    tooManyCommands: 'Stopped: too many commands in one go.'
+  };
+  // When administrator rights can't be used (design v93). report: Report a problem is offered.
+  var ADMIN_FAIL = {
+    helperMissing: { text: 'Optimus can’t use administrator rights on this PC. Reinstalling Optimus may fix it.', report: true },
+    windowsBlocked: { text: 'Windows didn’t allow administrator rights here.' },
+    promptDeclined: { text: 'You said no at Windows’ prompt.' },
+    cancelled: { text: 'You cancelled it in Optimus’s administrator window.', check: 'You cancelled the checks in Optimus’s administrator window.' },
+    otherAccount: { text: 'A different Windows account answered the prompt, so Optimus stopped.' },
+    noStart: { text: 'Windows took too long to start it.', check: 'Windows took too long to start the checks.' },
+    tooLong: { text: 'It took too long and was stopped.', check: 'The checks took too long and were stopped.' },
+    busy: { text: 'Another administrator task is still running. Try again in a moment.' },
+    internal: { text: 'Something went wrong inside Optimus before it started.', report: true },
+    managed: { text: 'Your organisation’s settings don’t allow this.' }
+  };
+  function adminFail(key, kind, ai) {
+    var f = ADMIN_FAIL[key] || ADMIN_FAIL.internal;
+    if (kind === 'check') return (f.check || f.text) + ' ' + (ai || 'Claude') + ' goes on without them.';
+    if (kind === 'plain') return f.text;
+    return f.text + ' Nothing was changed.';
+  }
+  // Activity title endings (design v91).
+  var TASK_END = { stopped: 'Stopped', expired: 'Ended', exhausted: 'Step limit reached', budget: 'Step limit reached', failed: 'Failed' };
+  // A key-dialog failure flashes the state word for the same problem.
+  var KEY_FAIL_STATE = { auth: 'badkey', quota: 'nocredit', network: 'offline', offline: 'offline', backend_unavailable: 'offline', unavailable: 'busy', not_eligible: 'noteligible', storage: 'notsaved' };
+  function failWord(key, ai) {
+    if (PILL_STATES[key]) return PILL_STATES[key].word;
+    if (KEY_FAIL_STATE[key]) return PILL_STATES[KEY_FAIL_STATE[key]].word;
+    var w = FAIL_WORDS[key] || PILL_STATES.unknown.word;
+    return w.replace('{ai}', ai || 'Claude');
+  }
+  /* The grey line under a failed answer (design FailedAnswer): the state's word (or one of the two answer lines) and,
+     for a connection state, its main action as a small button (never Activity or Connect an AI). */
+  function FailedAnswer(p) {
+    var st = PILL_STATES[p.state], word = st ? st.word : failWord(p.reason || 'noAnswer', p.ai);
+    var act = st && pillPick(st.primary, p.kind);
+    if (act === 'Connect an AI' || act === 'Activity') act = null;
+    return h('div', { className: cx('ot-answer-fail text-callout', p.className), role: 'status' },
+      h(Icon, { name: st ? 'alert' : p.reason === 'toolBlocked' ? 'stop' : 'gap', size: 14 }),
+      h('span', null, word),
+      act && p.onAction && h(Button, { variant: 'ghost', size: 'sm', onClick: function () { p.onAction(st.primaryKey || act); } }, act));
+  }
 
   /* Inside the card, after Fix for me. The host decides the state; the claim and observation stay above. */
   function FixPanel(p) {
@@ -1589,24 +1562,32 @@
         h('span', { className: 'text-callout' }, h('strong', null, strong), rest ? ' ' + rest : ''));
     }
     var body;
+    var cmds = p.commands && p.commands.length ? p.commands : null;
     if (st === 'working') body = [
-      h('div', { key: 'l', className: 'ot-fix-line', role: 'status' }, h(Logo, { size: 16, mono: true, spin: true, decorative: true }), h('span', { className: 'text-callout' }, ai + ' is looking into it…')),
+      // design v106: once the AI has run a command, the trail (with Stop) takes the place of the line.
+      cmds ? h(window.OptTool.CommandTrail, { key: 't', commands: cmds, running: true, compact: true, ai: ai, onStop: p.onStop })
+        : h('div', { key: 'l', className: 'ot-fix-line', role: 'status' }, h(Logo, { size: 16, mono: true, spin: true, decorative: true }), h('span', { className: 'text-callout' }, ai + ' is looking into it…')),
       (p.checksResult || p.declined) && h('p', { key: 'd', className: 'text-mono-sm ot-muted', role: 'status' }, checksEndLine(p.checksResult || 'declined', p.checksCause, ai)),
-      h('div', { key: 'a', className: 'ot-approval-actions' }, h(Button, { variant: 'neu', size: 'sm', icon: 'stop', disabled: !p.onStop, onClick: p.onStop }, 'Stop'))];
-    else if (st === 'script') body = [
-      // The script itself waits beside the chat (it needs the room); the card only points to it. Design v84: scriptState.
-      p.scriptState === 'running' ? h('div', { key: 'l', className: 'ot-fix-line', role: 'status' }, h(Logo, { size: 16, mono: true, spin: true, decorative: true }), h('span', { className: 'text-callout' }, h('strong', null, ai + '’s script is running.'), ' Follow it beside the chat.'))
-        : p.scriptState === 'ended' ? line('terminal', ai + '’s script has ended.', 'See what happened beside the chat.')
-          : line('terminal', ai + ' wrote a script for this.', 'Read it beside the chat.'),
-      p.onShowScript && h('div', { key: 'a', className: 'ot-approval-actions' }, h(Button, { variant: 'neu', size: 'sm', icon: 'terminal', onClick: p.onShowScript }, 'Show script'))];
-    else if (st === 'checks' || st === 'checksRunning') body = h(AdminChecks, { state: st === 'checksRunning' ? 'running' : p.checksState || 'ask', cause: p.checksCause, secondsLeft: p.secondsLeft, unread: p.unread, ai: ai, checks: p.checks, onRun: p.onRunChecks, onDecline: p.onDeclineChecks });
+      !cmds && h('div', { key: 'a', className: 'ot-approval-actions' }, h(Button, { variant: 'neu', size: 'sm', icon: 'stop', disabled: !p.onStop, onClick: p.onStop }, 'Stop'))];
+    // m9 §21 phase 6 (design v100 ExplainGuide): the AI's guide (steps the user does) or its explanation in the card.
+    else if (st === 'guide') body = h(window.OptTool.GuideSteps, Object.assign({ ai: ai }, p.guide, { onClose: p.onClose, onCheckAgain: p.onCheckAgain, checking: p.checking, recheck: p.recheck }));
+    else if (st === 'explain') body = h(window.OptTool.ExplainPanel, { ai: ai, text: p.text, onClose: p.onClose, onGuide: p.onGuide, onFix: p.onFix });
+    else if (st === 'checks' || st === 'checksRunning') body = h(AdminChecks, { state: st === 'checksRunning' ? 'running' : p.checksState || 'ask', cause: p.checksCause, unread: p.unread, onReport: p.onReport, ai: ai, checks: p.checks, commands: p.checkCommands, onRun: p.onRunChecks, onDecline: p.onDeclineChecks });
+    // design v106: the plan as a checklist (commands and ready-made changes).
+    else if (st === 'checklist') body = h(window.OptTool.PlanChecklist, Object.assign({ inCard: true, ai: ai, requestedBy: null }, p.plan));
+    else if (st === 'recycle') body = h(window.OptTool.RecycleApproval, Object.assign({ inCard: true, from: ai, requestedBy: null }, p.plan));
+    else if (st === 'uninstall') body = h(window.OptTool.UninstallApproval, Object.assign({ inCard: true, from: ai, requestedBy: null }, p.plan));
     else if (st === 'finished') body = h(ApprovalCard, Object.assign({ inCard: true, from: ai, requestedBy: null, className: 'is-incard' }, p.plan, { state: 'reported' }));
     else if (st === 'plan') body = h(ApprovalCard, Object.assign({ inCard: true, stepToggles: true, from: ai, requestedBy: null, className: 'is-incard' }, p.plan));
     else if (st === 'blocked') body = [
-      line('lock', ai + '’s plan can’t be done.', p.reason || (BLOCKED_WHY[p.cause] || BLOCKED_WHY.other).replace('{ai}', ai)),
+      // design v93: an administrator-helper failure's sentence replaces the plan line (key icon).
+      p.adminFail ? line('key', adminFail(p.adminFail, 'change', ai), null) : line('lock', ai + '’s plan can’t be done.', p.reason || (BLOCKED_WHY[p.cause] || BLOCKED_WHY.other).replace('{ai}', ai)),
       h('div', { key: 'a', className: 'ot-approval-actions' },
         p.onPermissions && (!p.cause || p.cause === 'adminOff') && h(Button, { variant: 'ghost', size: 'sm', icon: 'sliders', onClick: p.onPermissions }, 'Permissions'),
-        h(Button, { variant: 'neu', size: 'sm', icon: 'spark', onClick: p.onRetry }, 'Fix for me'))];
+        p.adminFail && ADMIN_FAIL[p.adminFail] && ADMIN_FAIL[p.adminFail].report && p.onReport && h(Button, { variant: 'ghost', size: 'sm', icon: 'alert', onClick: p.onReport }, 'Report a problem'),
+        // m9 §20.7, design v107: a program Optimus won't uninstall goes to Windows Settings, in place of Fix for me.
+        p.onOpenSettings ? h(Button, { variant: 'neu', size: 'sm', icon: 'sliders', onClick: p.onOpenSettings }, 'Open Windows Settings')
+          : h(Button, { variant: 'neu', size: 'sm', icon: 'spark', onClick: p.onRetry }, 'Fix for me'))];
     else if (st === 'needsYou') body = [
       line('sliders', 'You need to do this one yourself.', null),
       p.note && h('p', { key: 'n', className: 'text-callout ot-fix-note-ai' }, p.note),
@@ -1618,8 +1599,11 @@
     else if (st === 'nothing') body = [
       line('check', ai + ' thinks this doesn’t need fixing.', null, 'ok'),
       p.note && h('p', { key: 'n', className: 'text-callout ot-fix-note-ai' }, p.note),
-      h('p', { key: 's', className: 'text-mono-sm ot-muted' }, 'Optimus keeps this card open until a scan shows it’s fine.'),
-      h('div', { key: 'a', className: 'ot-approval-actions' }, h(Button, { variant: 'ghost', size: 'sm', onClick: p.onClose }, 'Close'))];
+      // design v89/v90 Resolved: not offered on real threats (no onResolve), so those keep "Optimus keeps this card open…".
+      p.onResolve ? h('p', { key: 's', className: 'text-mono-sm ot-muted ot-resolve-line' }, p.notFromScan ? 'Resolved removes this card.' : 'Resolved hides this card now and in future scans. It stays in the full report.')
+        : h('p', { key: 's', className: 'text-mono-sm ot-muted' }, 'Optimus keeps this card open until a scan shows it’s fine.'),
+      h('div', { key: 'a', className: 'ot-approval-actions' }, h(Button, { variant: 'ghost', size: 'sm', onClick: p.onClose }, 'Close'),
+        p.onResolve && h(Button, { variant: 'primary', size: 'sm', icon: 'check', className: 'ot-btn-resolved', disabled: !!p.resolving, onClick: p.onResolve }, 'Resolved'))];
     else if (st === 'noFix') body = [
       line('gap', ai + ' didn’t find a fix.', null),
       h('div', { key: 'a', className: 'ot-approval-actions' }, h(Button, { variant: 'neu', size: 'sm', icon: 'spark', onClick: p.onRetry }, 'Try again'))];
@@ -1629,6 +1613,7 @@
 
 
   var DISPOSE = { Intended: 1, Ignore: 1, Hide: 1 };
+  var AI_LEAD = { Explain: 1, 'Show me how': 1 };   // design v108: the AI's options that lead a card together
   var FIX_MODES = { preview: 1, running: 1, verified: 1, failed: 1, ineligible: 1 };
   // A click on the card itself (not on one of its controls) makes it the main card.
   var CONTROLS = 'button, a, input, textarea, select, label, [role="button"], [role="group"]';
@@ -1645,8 +1630,32 @@
     var fixShown = !!(p.fix && p.fix.state), rowsShown = mode === 'idle' && (!fixShown || !!FIX_OPINION[p.fix.state]);
     // A guided finding's steps are the guided approval card (design v59); the card has no steps mode of its own.
     var opts = p.options || [];
+    // design v89/v90 Resolved: while it is offered, the card's own Ignore and Intended (and No) are left out.
+    var resolving = !!(p.fix && p.fix.state === 'nothing' && p.fix.onResolve);
+    if (resolving) opts = opts.filter(function (o) { return o !== 'Ignore' && o !== 'Hide' && o !== 'Intended'; });
+    // design v89 QuestionCards: Yes (the card's own change, else Fix for me) and No (= Ignore); Intended left out.
+    var asks = !!p.question;
+    var own = asks ? opts.filter(function (o) { return o === 'Preview change' || o === 'View steps'; })[0] : null;
+    var nw = React.useState(false), noWhy = nw[0], setNoWhy = nw[1];
+    if (asks) opts = opts.filter(function (o) { return o !== own && o !== 'Intended'; });
+    // No is the card's Ignore (Hide on an AI card).
+    var noOpt = asks ? (opts.indexOf('Ignore') >= 0 ? 'Ignore' : opts.indexOf('Hide') >= 0 ? 'Hide' : null) : null;
     // Fix for me is first and primary unless the card's first option is its own action (Preview change, View steps, …).
-    var hasFix = !!p.fixAvailable && rowsShown, fixFirst = hasFix && (!opts.length || opts[0] === 'Ask about this' || !!DISPOSE[opts[0]]);
+    var hasFix = !asks && !!p.fixAvailable && rowsShown, fixFirst = hasFix && (!opts.length || opts[0] === 'Ask about this' || !!DISPOSE[opts[0]]);
+    function questionRow() {
+      var canFix = !own && !!p.fixAvailable, ai = p.ai || 'Claude';
+      var btns = [
+        (own || canFix) && h(Button, { key: 'yes', variant: 'primary', size: 'sm', icon: 'check', disabled: canFix && p.fixAvailable === 'busy',
+          onClick: function () { if (own) option(own); else if (p.fixAvailable === 'nochanges') setNoWhy(!noWhy); else if (p.onFix) p.onFix(); } }, 'Yes'),
+        noOpt && h(Button, { key: 'no', variant: 'neu', size: 'sm', icon: 'close', 'aria-expanded': noOpt === 'Ignore' && p.ignoreChoices ? ignoring : undefined, onClick: function () { option(noOpt); } }, 'No')
+      ].concat(opts.filter(function (o) { return !DISPOSE[o] && o !== 'Ask about this'; }).map(function (o) {
+        return h(Button, { key: o, variant: 'neu', size: 'sm', icon: o === 'Open settings' ? 'link' : undefined, onClick: function () { option(o); } }, o);
+      }), [p.onLater && h(Button, { key: 'later', variant: 'neu', size: 'sm', onClick: p.onLater }, 'Later')]);   // design v89 order: Yes · No · … · Later, one row
+      if (canFix && p.fixAvailable === 'busy') btns.push(h('span', { key: 'n', className: 'text-mono-sm ot-muted ot-fix-note' }, ai + ' is working on another fix.'));
+      if (canFix && p.fixAvailable === 'nochanges' && noWhy) btns.push(h('span', { key: 'w', className: 'ot-fix-note ot-fix-why text-callout', role: 'status' }, ai + ' can’t suggest changes yet.',
+        h('button', { type: 'button', className: 'ot-perm-change', onClick: p.onPermissions }, 'Permissions')));
+      return btns;
+    }
     // Ignore stays one button; with ignoreChoices it opens a compact choice of scope.
     function option(o) {
       if (o === 'Ignore' && p.ignoreChoices) { setIgnoring(!ignoring); return; }
@@ -1658,24 +1667,29 @@
       p.onFocus();
     }
     if (p.checkup) return h(CheckupCard, p);
+    // m9 §21 phase 6 (design v100 AIFoundCards): an AI-made card shows its own sources; Why am I seeing this? only when it
+    // also cites report evidence.
+    var noWhyBtn = !!p.found && !(p.evidence || []).length;
     return h('section', { className: cx('ot-insight', 'cat-' + key, p.leaving && 'is-leaving', p.onFocus && 'is-focusable', p.className), 'aria-label': c.label,
       'data-card': p.cardKey || undefined, onClick: onCard },
       h('div', { className: 'ot-insight-head' },
         h('span', { className: 'ot-insight-tags' },
-          h('span', { className: 'ot-insight-cat text-caption' }, h(Icon, { name: c.icon, size: 14, strokeWidth: 2 }), c.label, p.aiTag && h('span', { className: 'ot-tag is-ai' }, 'AI')),
+          h('span', { className: 'ot-insight-cat text-caption' }, h(Icon, { name: c.icon, size: 14, strokeWidth: 2 }), c.label, p.aiTag && !p.found && h('span', { className: 'ot-tag is-ai' }, 'AI')),
           // M9 §6.2: the research label beside the category; it opens the explanation under the claim.
           p.research && h(ResearchTag, { verdict: p.research.verdict, open: rOpen, controls: rid, onClick: p.research.verdict === 'running' ? null : function () { setROpen(!rOpen); } }),
-          p.isNew && h('span', { className: 'ot-new-tag text-mono-sm' }, 'New')),
+          p.isNew && h('span', { className: 'ot-new-tag text-mono-sm' }, 'New'),
+          p.found && h('span', { className: 'ot-found-tag text-mono-sm' }, h(Icon, { name: 'spark', size: 12 }), 'Found by ' + (p.found.by || p.ai || 'Claude'))),
         h('span', { className: 'ot-insight-meta' },
           p.total ? h('span', { className: 'text-mono-sm ot-muted' }, p.index + ' / ' + p.total) : null,
           // The open card folds only by this, Escape, or opening another card (a click elsewhere leaves it open).
           p.onCollapse && h(Button, { variant: 'ghost', size: 'sm', icon: 'collapse', className: 'ot-insight-fold', 'aria-label': 'Collapse', title: 'Collapse', onClick: p.onCollapse }))),
       h('p', { className: 'text-headline ot-insight-claim' }, p.text),
+      p.found && h(window.OptTool.FoundBlock, { found: p.found, ai: p.ai, onCite: p.onCite }),
       p.research && p.research.verdict !== 'running' && h(Expand, { contentKey: rOpen ? 'research' : 'none' }, rOpen ? h(ResearchNote, Object.assign({ id: rid }, p.research)) : null),
       p.observation && h('p', { className: 'text-callout ot-insight-obs' }, p.observation),
       p.note && h('div', { className: 'ot-note text-callout' }, h(Icon, { name: 'spark', size: 14 }),
         h('span', null, p.noteBy && h('span', { className: 'ot-note-by text-mono-sm' }, p.noteBy), p.note)),
-      h('button', { type: 'button', className: 'ot-why text-callout', 'aria-expanded': why, onClick: function () { if (!why && p.onWhy) p.onWhy(); if (p.onWhyToggle) p.onWhyToggle(!why); setWhy(!why); } },
+      !noWhyBtn && h('button', { type: 'button', className: 'ot-why text-callout', 'aria-expanded': why, onClick: function () { if (!why && p.onWhy) p.onWhy(); if (p.onWhyToggle) p.onWhyToggle(!why); setWhy(!why); } },
         h(Icon, { name: 'report', size: 14 }), 'Why am I seeing this?'),
       h(Expand, { contentKey: why ? 'why' : 'none' }, why ? h('div', { className: 'ot-why-body' }, (p.evidence || []).map(function (ev) {
         return h('div', { key: ev.id, className: 'ot-why-row' },
@@ -1686,6 +1700,8 @@
       }).concat((p.coverage || []).length ? [h('div', { key: 'cov', className: 'ot-why-cov' }, p.coverage.map(function (c) {
         return h('span', { key: c.collectorId, className: 'text-mono-sm ot-muted' }, c.label + ' · ' + c.state);
       }))] : [])) : null),
+      // design v106: a storage card's "What's inside" (js/removal.js; StorageContents reads storage.tree level by level).
+      p.contents && h(p.contents.load ? window.OptTool.StorageContents : window.OptTool.CardContents, Object.assign({ ai: p.ai }, p.contents)),
       mode === 'loading' && h('div', { className: 'text-callout ot-muted' }, 'Preparing…'),
       // M9 §3.6: the finding cites several entries or processes; the user picks the one to preview.
       // Design PickChoice: the choices' labels are unique (targetChoices numbers repeats), so a label names its evidence.
@@ -1695,16 +1711,21 @@
       fixShown && h(FixPanel, Object.assign({ ai: p.ai }, p.fix)),
       // Things to do on one row; deciding about the card (Intended, Ignore, Later) on a quieter row of its own.
       // "Ask about this" is the field below, so it isn't repeated as a button.
-      rowsShown && h('div', { className: 'ot-insight-actions' }, (function () {
-        var btns = opts.filter(function (o) { return !DISPOSE[o] && o !== 'Ask about this'; }).map(function (o, i) {
+      rowsShown && h('div', { className: 'ot-insight-actions' }, asks ? questionRow() : (function () {
+        var shown = opts.filter(function (o) { return !DISPOSE[o] && o !== 'Ask about this'; });
+        var btns = shown.map(function (o, i) {
           return h(Button, { key: o, variant: i === 0 && !fixFirst ? 'primary' : 'neu', size: 'sm', icon: o === 'Open settings' ? 'link' : undefined, onClick: function () { option(o); } }, o);
         });
-        if (hasFix) btns.splice(fixFirst ? 0 : 1, 0, h(FixButton, { key: 'fix', availability: p.fixAvailable, ai: p.ai, primary: fixFirst, onFix: p.onFix, onPermissions: p.onPermissions }));
+        // design v108: Explain and Show me how stay together when they lead, so Fix for me follows both.
+        var lead = 0; while (lead < shown.length && AI_LEAD[shown[lead]]) lead++;
+        if (hasFix) btns.splice(fixFirst ? 0 : Math.max(lead, 1), 0, h(FixButton, { key: 'fix', availability: p.fixAvailable, ai: p.ai, primary: fixFirst, onFix: p.onFix, onPermissions: p.onPermissions }));
         return btns;
       })()),
-      rowsShown && h('div', { className: 'ot-insight-quiet' }, opts.filter(function (o) { return DISPOSE[o]; }).map(function (o) {
+      // A question card has no quieter row (design v89): Later sits with Yes and No; anything left to decide stays here.
+      // An empty row isn't drawn (Resolved leaves Ignore and Intended out): the design has no gap there.
+      rowsShown && (opts.some(function (o) { return DISPOSE[o] && o !== noOpt; }) || (!asks && !!p.onLater)) && h('div', { className: 'ot-insight-quiet' }, opts.filter(function (o) { return DISPOSE[o] && o !== noOpt; }).map(function (o) {
         return h(Button, { key: o, variant: 'ghost', size: 'sm', 'aria-expanded': o === 'Ignore' && p.ignoreChoices ? ignoring : undefined, onClick: function () { option(o); } }, o);
-      }), p.onLater && h(Button, { key: 'later', variant: 'ghost', size: 'sm', onClick: p.onLater }, 'Later')),
+      }), !asks && p.onLater && h(Button, { key: 'later', variant: 'ghost', size: 'sm', onClick: p.onLater }, 'Later')),
       rowsShown && p.ignoreChoices && h(Expand, { contentKey: ignoring ? 'ignore' : 'none' }, ignoring ? h('div', { className: 'ot-ignore-choice', role: 'group', 'aria-label': 'Ignore' },
         p.ignoreChoices.map(function (c) {
           return h('button', { key: c.id, type: 'button', className: 'ot-suggest-chip is-small', title: c.title || undefined, onClick: function () { setIgnoring(false); if (p.onIgnore) p.onIgnore(c.id); } }, c.label);
@@ -1765,43 +1786,161 @@
       h(AskField, { placeholder: 'Ask about this…', onSend: p.onAsk, focusToken: p.askToken, restore: p.askRestore, onFocusIn: p.onAskFocus, onFocusOut: p.onAskBlur }));
   }
 
-  // The deck: when the main card changes (or a card leaves), cards glide from where they were to their new place
-  // (FLIP: measure, re-layout, play the offset back to zero). Positions are taken relative to the grid, so scrolling
-  // between renders does not count as movement. Reduced motion: they simply jump.
-  function CardGrid(p) {
-    var ref = React.useRef(null), last = React.useRef({}), sig = React.useRef(null);
-    var reduce = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    function measure() {
-      var el = ref.current, now = {}, keys = []; if (!el) return { now: now, keys: keys };
-      var box = el.getBoundingClientRect();
-      Array.prototype.forEach.call(el.children, function (c) {
-        var k = c.getAttribute('data-card'); if (!k) return;
-        var r = c.getBoundingClientRect(); now[k] = { x: r.left - box.left, y: r.top - box.top }; keys.push(k);
-      });
-      return { now: now, keys: keys };
-    }
-    // Panels inside a card open and close without a render here: take a fresh "before" just ahead of any click.
-    React.useEffect(function () {
-      function before() { last.current = measure().now; }
-      window.addEventListener('pointerdown', before, true);
-      return function () { window.removeEventListener('pointerdown', before, true); };
-    }, []);
-    React.useLayoutEffect(function () {
-      var el = ref.current; if (!el) return;
-      var m = measure(), now = m.now, keys = m.keys;
-      var s = (p.openKey || '') + '|' + keys.join(',');
-      if (sig.current !== null && s !== sig.current && !reduce && typeof el.animate === 'function') {
-        Array.prototype.forEach.call(el.children, function (c) {
-          var k = c.getAttribute('data-card'), a = last.current[k], b = now[k];
-          if (!a || !b || c.classList.contains('is-leaving')) return;
-          var dx = a.x - b.x, dy = a.y - b.y;
-          if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
-          if (c.animate) c.animate([{ transform: 'translate(' + dx + 'px,' + dy + 'px)' }, { transform: 'none' }], { duration: 420, easing: 'cubic-bezier(.2,.75,.2,1)' });
-        });
-      }
-      last.current = now; sig.current = s;
+  /* ---------- Card motion (design v96–v103 CardStage): the open card takes the card area; the others slide aside and fade.
+     Open 280ms: the card moves and grows into the area (first place, full width) while the others fade (180ms) sliding
+     24px away from it (16px up or down in its column), then leave the layout. Close 240ms: it shrinks back; the others
+     fade back in (220ms) from the side they left to, 30ms apart. Reduced motion: a plain switch. Only transform, opacity
+     and the open card's width animate. The app adds: positions are taken relative to the stage (scrolling between
+     renders is not movement) and fresh just ahead of a click or key; the others stay inert until each is fully back in;
+     focus is left alone when the user is elsewhere on the page. ---------- */
+  var STAGE_T = { open: 280, away: 180, back: 240, in: 220, stagger: 30 };
+  var STAGE_EASE = 'cubic-bezier(.2,.8,.2,1)';
+  function stageRects(box) {
+    var out = {}; if (!box) return out;
+    var host = box.getBoundingClientRect();
+    Array.prototype.forEach.call(box.children, function (el) {
+      var r = el.getBoundingClientRect(); out[el.dataset.key] = { left: r.left - host.left, top: r.top - host.top, width: r.width };
     });
-    return h('div', { ref: ref, className: p.className }, p.children);
+    return out;
+  }
+  function stageFocus(el) {
+    if (!el || typeof el.focus !== 'function') return;
+    if (!el.hasAttribute('tabindex')) el.setAttribute('tabindex', '-1');
+    el.focus({ preventScroll: true });
+  }
+  function stageKey(c) { return String(c.key).replace(/^\.\$/, ''); }
+  var STAGE_FOCUSABLE = 'button,[href],[tabindex]:not([tabindex="-1"])';
+  // v103: while a card is open, the card area keeps the height it had before the card opened (min-height), until the
+  // card closes: the others leaving never shorten the page under the reader, and nothing moves once the card has settled.
+  function stageHeight(box) { return (box && box.getBoundingClientRect().height) || 0; }
+  function CardStage(p) {
+    var ref = React.useRef(null), rects = React.useRef({}), prevOpen = React.useRef(p.openKey);
+    var opener = React.useRef(null), lastFocus = React.useRef(null), hold = React.useRef(null), boxH = React.useRef(0);
+    var g = React.useState({}), gone = g[0], setGone = g[1];
+    var kids = React.Children.toArray(p.children);
+    var reduce = typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    // Panels inside a card open and close without a render here: take fresh positions just ahead of any click or key.
+    React.useEffect(function () {
+      function before() { if (ref.current) { rects.current = stageRects(ref.current); boxH.current = stageHeight(ref.current); } }
+      window.addEventListener('pointerdown', before, true); window.addEventListener('keydown', before, true);
+      return function () { window.removeEventListener('pointerdown', before, true); window.removeEventListener('keydown', before, true); unhold(); };
+    }, []);
+    // The height hold (v103): one at a time; cleared when the card closes (before the others are shown and measured),
+    // under reduced motion, or when the stage goes away. Another card opening keeps it (or holds again from it).
+    function unhold() {
+      var box = ref.current; if (!hold.current) return;
+      hold.current = null;
+      if (box) box.style.minHeight = '';
+    }
+    function holdHeight(box, height) { hold.current = true; box.style.minHeight = height + 'px'; }
+    React.useLayoutEffect(function () {
+      var box = ref.current; if (!box) return;
+      var els = Array.prototype.slice.call(box.children), before = rects.current, opened = p.openKey, was = prevOpen.current;
+      var animate = was !== opened && !reduce && el0(before) && typeof box.animate === 'function';
+      var heldFrom = boxH.current;   // the card area's height before this change
+      // Closing: the hold is let go first, so the hidden cards are shown and measured (and the page scrolls) in the
+      // real layout; they fill the held space again.
+      if (was !== opened && opened == null) unhold();
+      if (was !== opened && opened == null) els.forEach(function (el) {
+        if (el.getAnimations) el.getAnimations().forEach(function (a) { a.cancel(); });
+        // v97: shown again before measuring, so the shrink and the scroll use the card's real final place.
+        Object.assign(el.style, { position: '', left: '', top: '', width: '', pointerEvents: '', display: '' });
+      });
+      // Opening: lift the other cards out of the layout first (where they were), so the chosen card can take the area.
+      if (animate && opened != null && before[opened]) els.forEach(function (el) {
+        var k = el.dataset.key, b = before[k]; if (!b || k === String(opened)) return;
+        Object.assign(el.style, { position: 'absolute', left: b.left + 'px', top: b.top + 'px', width: b.width + 'px', pointerEvents: 'none' });
+      });
+      var now = stageRects(box), moved = false, backIn = {};
+      var closing = was !== opened && opened == null && was != null ? els.filter(function (el) { return el.dataset.key === String(was); })[0] || null : null;
+      var end = closing ? closing.getBoundingClientRect() : null;   // where the closing card ends up, before it animates
+      var doc = box.ownerDocument, ae = doc.activeElement, lost = !ae || ae === doc.body, inStage = !lost && box.contains(ae);
+      var beh = reduce ? 'auto' : 'smooth';
+      // Closing (v97): focus back to the button that opened the card (remembered by card and label, as it can be
+      // re-rendered), else the card's first button, without scrolling; then the page scrolls back to the card when its
+      // final place is not fully on screen, in the same frame as the shrink. Both before the shrink starts: scrollIntoView
+      // reads the card's box with its transform, which would aim at the card area instead of the card's place.
+      if (closing) {
+        var o = opener.current; opener.current = null;
+        if (lost || inStage) {
+          var fb = o && o.el && o.el.isConnected && closing.contains(o.el) && !o.el.disabled ? o.el : null;
+          if (!fb && o && o.key === String(was)) fb = Array.prototype.filter.call(closing.querySelectorAll('button'), function (x) { return !x.disabled && x.textContent.trim() === o.label; })[0] || null;
+          if (!fb) fb = closing.querySelector(STAGE_FOCUSABLE);
+          if (fb) fb.focus({ preventScroll: true });
+        }
+        var vh = (doc.defaultView && doc.defaultView.innerHeight) || (typeof window !== 'undefined' && window.innerHeight) || 0;
+        if (end && (end.top < 0 || end.bottom > vh) && closing.scrollIntoView) closing.scrollIntoView({ block: 'nearest', behavior: beh });
+      }
+      if (animate) {
+        if (opened != null && before[opened] && now[opened]) {
+          // The chosen card moves and grows into the area (FLIP); the others fade and slide away from it.
+          var sel = before[opened], selNow = now[opened]; moved = true;
+          if (heldFrom > 0) holdHeight(box, heldFrom);
+          els.forEach(function (el) {
+            var k = el.dataset.key, b = before[k]; if (!b) return;
+            if (k === String(opened)) {
+              el.animate([{ transform: 'translate(' + (b.left - selNow.left) + 'px,' + (b.top - selNow.top) + 'px)', width: b.width + 'px' }, { transform: 'none', width: selNow.width + 'px' }], { duration: STAGE_T.open, easing: STAGE_EASE });
+            } else {
+              var dx = b.left + b.width / 2 - (sel.left + sel.width / 2), dy = b.top - sel.top;
+              var off = Math.abs(dx) > 8 ? 'translateX(' + (dx > 0 ? 24 : -24) + 'px)' : 'translateY(' + (dy > 0 ? 16 : -16) + 'px)';
+              var a = el.animate([{ opacity: 1, transform: 'none' }, { opacity: 0, transform: off }], { duration: STAGE_T.away, easing: 'ease-in', fill: 'forwards' });
+              a.onfinish = function () { setGone(function (c) { var n = Object.assign({}, c); n[k] = true; return n; }); };
+            }
+          });
+        } else if (opened == null && was != null && before[was] && now[String(was)]) {
+          // Closing: the card shrinks back to its place; the others fade back in from the side they left to.
+          var selB = before[was], back = now[String(was)], i = 0;
+          els.forEach(function (el) {
+            var k = el.dataset.key, r = now[k];
+            if (k === String(was)) {
+              el.animate([{ transform: 'translate(' + (selB.left - r.left) + 'px,' + (selB.top - r.top) + 'px)', width: selB.width + 'px' }, { transform: 'none', width: r.width + 'px' }], { duration: STAGE_T.back, easing: STAGE_EASE });
+            } else {
+              var dx2 = r.left + r.width / 2 - (back.left + back.width / 2), dy2 = r.top - back.top;
+              var off2 = Math.abs(dx2) > 8 ? 'translateX(' + (dx2 > 0 ? 24 : -24) + 'px)' : 'translateY(' + (dy2 > 0 ? 16 : -16) + 'px)';
+              var b2 = el.animate([{ opacity: 0, transform: off2 }, { opacity: 1, transform: 'none' }], { duration: STAGE_T.in, easing: 'ease-out', delay: Math.min(i++, 4) * STAGE_T.stagger, fill: 'backwards' });
+              backIn[k] = true;
+              b2.onfinish = function () { if (prevOpen.current == null) el.removeAttribute('inert'); };
+            }
+          });
+        }
+      }
+      // Another card opened with nothing to move from keeps the hold it finds; reduced motion never holds.
+      if (was !== opened && reduce) unhold();
+      if (was !== opened && opened == null) setGone({});
+      // The cards out of play are inert from the moment they start fading away until they are fully back in, so nothing
+      // inside them can take focus (the app's accessibility rule beside the design's aria-hidden).
+      if (opened != null) els.forEach(function (el) { if (el.dataset.key === String(opened)) el.removeAttribute('inert'); else el.setAttribute('inert', ''); });
+      else if (was !== opened) els.forEach(function (el) { if (!backIn[el.dataset.key]) el.removeAttribute('inert'); });
+      // Reduced motion (or a card with nothing to move from: just added, nothing measured yet): the others simply leave.
+      if (was !== opened && opened != null && (reduce || !moved)) { var all = {}; kids.forEach(function (c) { if (stageKey(c) !== String(opened)) all[stageKey(c)] = true; }); setGone(all); }
+      // A card added while one is open stays out of the layout until it closes.
+      if (was === opened && opened != null && !reduce) {
+        var late = els.filter(function (el) { var k = el.dataset.key; return k !== String(opened) && !gone[k] && !(el.getAnimations && el.getAnimations().length); });
+        if (late.length) setGone(function (c) { var n = Object.assign({}, c); late.forEach(function (el) { n[el.dataset.key] = true; }); return n; });
+      }
+      // Opening (v97): focus to the opened card's title (tabindex -1, without scrolling), unless the user is typing in
+      // it or is elsewhere on the page; the page scrolls to the card area when its top is above the screen.
+      var slot = was !== opened && opened != null ? els.filter(function (el) { return el.dataset.key === String(opened); })[0] || null : null;
+      if (slot) {
+        opener.current = lastFocus.current;
+        var t = slot.querySelector('.ot-insight-claim') || slot.querySelector('h2,h3') || slot.firstElementChild;
+        // A field the user is typing in (the card's Ask field opens it) keeps focus.
+        var typing = inStage && slot.contains(ae) && /^(INPUT|TEXTAREA)$/.test(ae.tagName || '');
+        if ((lost || inStage) && !typing) stageFocus(t);
+        if (box.getBoundingClientRect().top < 0 && box.scrollIntoView) box.scrollIntoView({ block: 'start', behavior: beh });
+      }
+      prevOpen.current = opened; rects.current = now; boxH.current = stageHeight(box);
+    });
+    function el0(o) { return o && Object.keys(o).length > 0; }
+    // The control that opens a card, remembered by card and label (clicked or focused inside the stage).
+    function remember(el) { var slot = el && el.closest && el.closest('.ot-stage-slot'); if (slot) lastFocus.current = { el: el, key: slot.dataset.key, label: (el.textContent || '').trim() }; }
+    function note(e) { remember(e.target && e.target.closest ? e.target.closest(STAGE_FOCUSABLE) : null); }
+    function noteFocus(e) { if (e.target && e.target.matches && e.target.matches(STAGE_FOCUSABLE)) remember(e.target); }
+    return h('div', { ref: ref, onClickCapture: note, onFocus: noteFocus, className: cx('ot-stage', p.openKey != null && 'is-open', p.className) }, kids.map(function (c) {
+      var k = stageKey(c), isOpen = String(p.openKey) === k;
+      var hidden = p.openKey != null && !isOpen && (gone[k] || reduce);
+      return h('div', { key: k, 'data-key': k, className: cx('ot-stage-slot', isOpen && 'is-open'), style: hidden ? { display: 'none' } : p.openKey == null ? {} : undefined, 'aria-hidden': p.openKey != null && !isOpen ? true : undefined }, c);
+    }));
   }
 
   // End of the review: an accurate completion state, what was done, and reversible decisions.
@@ -1875,9 +2014,11 @@
     // design v72: a finished run: the answer first (none for a typed question, whose answer panel carries it: the question
     // is the headline), the × at the right of the AI's name, the steps folded into “Steps <AI> took · N”.
     if (p.finished) {
-      return h(FinishedRun, { className: cx('is-compact', p.className), role: 'region', ariaLabel: 'Activity', agent: p.agent, goal: p.goal,
-        answer: p.answer, count: items.length, onClose: p.onClose, list: function () { return h('div', { className: 'ot-activity is-embedded' }, list()); } });
+      return h(FinishedRun, { className: cx('is-compact', p.className), role: 'region', ariaLabel: 'Activity', agent: p.agent, goal: p.goal, withFirstLook: p.withFirstLook,
+        answer: p.answer, commands: p.commands, count: items.length, onClose: p.onClose, list: function () { return h('div', { className: 'ot-activity is-embedded' }, list()); } });
     }
+    // design v106: the live trail under the steps. App addition: its Stop stops the running command (onStopCommand, given
+    // only while one runs).
     return h(GlassPanel, { className: cx('ot-activity is-compact', p.className), role: 'region', 'aria-label': 'Activity' },
       h('div', { className: 'ot-activity-head' },
         h('div', { className: cx('text-caption', p.active ? 'ot-live' : 'ot-muted') }, p.active && h('span', { className: 'ot-live-dot', 'aria-hidden': true }), p.title),
@@ -1885,6 +2026,8 @@
           p.active && p.onStop && h(Button, { variant: 'neu', size: 'sm', icon: 'stop', onClick: p.onStop }, 'Stop'),
           close)),
       list(),
+      p.commands && p.commands.length > 0 && h(window.OptTool.CommandTrail, { commands: p.commands, running: !!p.active, ai: p.agent, className: 'ot-activity-trail is-live',
+        onStop: p.active ? p.onStopCommand : null }),
       h('div', { className: 'ot-meters' },
         meter('Checks', used.diagnosticCalls || 0, lim.diagnosticCalls),
         meter('Shared', used.bytesShared || 0, lim.totalBytes, function (b) { return Math.round(b / 1024) + ' KiB'; }),
@@ -1904,7 +2047,6 @@
               it.size && h('span', { className: 'text-mono-sm ot-muted' }, it.size)),
             h('div', { className: 'text-callout ot-step-title' }, live ? live.title : it.title),
             it.detail && h('div', { className: 'text-mono-sm ot-muted' }, it.detail),
-            // M9 §5.4: a script run's row opens its transcript.
             it.action && h(Button, { variant: 'ghost', size: 'sm', icon: it.action.icon || 'file', className: 'ot-step-action', onClick: it.action.onClick }, it.action.label)),
           h('span', { className: 'ot-step-state text-mono-sm' }, live ? live.state : ACT_WORD[it.status] || it.status));
       })) : h('div', { className: 'text-callout ot-muted' }, 'No checks yet');
@@ -1971,6 +2113,8 @@
   // Assistant answers to report-wide questions: plain text, citation chips, one progress line.
   // The newest finished answer offers the AI's follow-up questions as buttons (m5 §7); Close clears the panel.
   // While one is on its way, the gear logo turns; onStop adds Stop to that row (cancels the run, the task stays).
+  // design v91 FailedAnswer under a failed turn: failed {state, kind} | {reason}; p.ai, p.onFailAction (the state's main action).
+  function failedLine(f, p) { return h(FailedAnswer, typeof f === 'string' ? { reason: 'noAnswer', ai: p.ai } : { state: f.state, reason: f.reason, kind: f.kind, ai: f.ai || p.ai, onAction: p.onFailAction }); }
   function AgentAnswers(p) {
     var items = p.items || [], last = items[items.length - 1];
     var follow = p.onFollow && last && last.text && !last.busy && (last.followUps || []).length ? last.followUps : null;
@@ -1979,8 +2123,7 @@
       h('ul', null, items.map(function (a) {
         return h('li', { key: a.id, className: 'ot-answer' },
           a.q && h('div', { className: 'text-callout ot-muted' }, a.q),
-          a.failed ? h('div', { className: 'ot-answer-fail' }, h('span', { className: 'text-callout ot-muted' }, a.failed),
-            a.action && h(Button, { variant: 'neu', size: 'sm', onClick: a.action.onClick }, a.action.label))
+          a.failed ? failedLine(a.failed, p)
           : a.text ? h('div', { className: 'text-callout' }, h(RichText, { text: a.text }), ' ', h(CiteChips, { cites: a.cites, onCite: p.onCite }))
           : h('div', { className: 'ot-answer-busy' },
               h('div', { className: 'text-mono-sm ot-muted ot-turn' }, h(Logo, { size: 16, spin: true, decorative: true, className: 'ot-busy-logo' }), a.busy || 'Thinking…'),
@@ -2013,10 +2156,11 @@
       h('div', { className: 'ot-answer-head' },
         h('h3', { className: 'text-headline ot-answer-title' }, a.q || 'Answer'),
         p.onClose && h(Button, { variant: 'ghost', size: 'sm', icon: 'close', className: 'ot-answer-x', 'aria-label': 'Close', title: 'Close', onClick: p.onClose })),
+      // design v94: the first look's answer to a kept question keeps its grey line wherever it is shown (also after a reload).
+      a.firstLook && a.q && h('p', { className: 'text-mono-sm ot-muted ot-answer-sub' }, 'With ' + (p.ai || 'Claude') + '’s first look at your PC'),
       risk && h(RiskNote, null),
       h('div', { className: 'ot-answer', 'aria-live': 'polite' },
-        a.failed ? h('div', { className: 'ot-answer-fail' }, h('span', { className: 'text-callout ot-muted' }, a.failed),
-          a.action && h(Button, { variant: 'neu', size: 'sm', onClick: a.action.onClick }, a.action.label))
+        a.failed ? failedLine(a.failed, p)
         : a.text ? h('div', { className: 'text-callout' }, h(RichText, { text: a.text }), ' ', h(CiteChips, { cites: a.cites, onCite: p.onCite }))
         : h('div', { className: 'ot-answer-busy' },
             h('div', { className: 'text-mono-sm ot-muted ot-turn' }, h(Logo, { size: 16, spin: true, decorative: true, className: 'ot-busy-logo' }), a.busy || 'Thinking…'),
@@ -2092,8 +2236,8 @@
     var a = p.answer, answered = !!(a && a.text && !a.failed);
     return h('div', { className: cx('ot-aiscan', p.className) },
       h(ActivityPanel, { title: p.title || 'AI', active: p.active && !p.done, items: p.items, nativeClient: true,
-        finished: answered, agent: p.title || 'AI', answer: answered ? runAnswer(a.text, a.cites, p.onCite) : null }),
-      a && !answered && a.failed && h(AgentAnswers, { items: [Object.assign({}, a, { q: null })], onCite: p.onCite }),
+        finished: answered, agent: p.title || 'AI', goal: p.goal || null, withFirstLook: !!p.goal, answer: answered ? runAnswer(a.text, a.cites, p.onCite) : null }),
+      a && !answered && a.failed && h(AgentAnswers, { items: [Object.assign({}, a, { q: null })], onCite: p.onCite, ai: p.title, onFailAction: p.onFailAction }),
       h('div', { className: 'ot-choice-foot' },
         !p.done && h(Button, { variant: 'ghost', onClick: p.onSkip }, 'Skip'),
         h(Button, { variant: 'primary', iconRight: 'chevron', disabled: !p.done, onClick: p.onContinue }, 'Continue')));
@@ -2242,12 +2386,16 @@
     }).filter(function (g) { return g.main.length || g.info.length || g.cov; });
     var hitCat = null; rows.forEach(function (r) { if (r.id === p.highlight && r.info) hitCat = r.cat; });
     function row(r) {
-      return h('div', { key: r.id, 'data-row': r.id, className: cx('ot-rrow', r.gap && 'is-gap', r.info && 'is-info', p.highlight === r.id && 'is-hit') },
+      // design v89/v91 (ResolvedCard): a decided row keeps its place, its title muted, with a tag and Bring back.
+      var dec = r.decision, decText = dec && (dec.kind === 'resolved' ? 'Resolved by ' + (dec.by || 'Claude') : dec.kind === 'intended' ? 'Intended' : 'Ignored');
+      return h('div', { key: r.id, 'data-row': r.id, className: cx('ot-rrow', r.gap && 'is-gap', r.info && 'is-info', dec && 'is-decided', p.highlight === r.id && 'is-hit') },
         h('span', { className: 'text-mono-sm ot-muted', title: r.id }, r.label || r.id),
         h('span', { className: 'ot-rrow-main' },
           h('span', { className: 'text-callout ot-rrow-title' }, r.title, r.isNew && h('span', { className: 'ot-tag is-new' }, 'New'),
-            r.research && h(ResearchTag, { verdict: r.research, className: 'ot-rrow-research' })),
-          r.value && h('span', { className: 'text-callout ot-muted' }, r.value)),
+            r.research && h(ResearchTag, { verdict: r.research, className: 'ot-rrow-research' }),
+            dec && h('span', { className: cx('ot-rrow-decision text-mono-sm', 'is-' + dec.kind) }, dec.kind === 'resolved' && h(Icon, { name: 'check', size: 12, strokeWidth: 2.5 }), decText)),
+          r.value && h('span', { className: 'text-callout ot-muted' }, r.value),
+          dec && p.onBringBack && h(Button, { variant: 'ghost', size: 'sm', icon: 'undo', className: 'ot-rrow-back', onClick: function () { p.onBringBack(r.id); } }, 'Bring back')),
         h('span', { className: 'text-mono-sm ot-muted ot-rrow-src' }, r.src, r.time && h('br'), r.time));
     }
     return h('div', { className: cx('ot-sheet-wrap', p.className) },
@@ -2363,14 +2511,17 @@
     Logo: Logo, GridBackground: GridBackground, WaveBackground: WaveBackground, GlassPanel: GlassPanel, NeuCard: NeuCard, Expand: Expand,
     Button: Button, Icon: Icon, ProviderOption: ProviderOption, SegmentedControl: SegmentedControl,
     Toggle: Toggle, KeyInput: KeyInput, SeverityBadge: SeverityBadge, FindingCard: FindingCard, ScanProgress: ScanProgress,
-    ConnectionPill: ConnectionPill, PermissionGrant: PermissionGrant, AgentActivity: AgentActivity, AgentActivityLive: AgentActivityLive, runAnswer: runAnswer, ApprovalCard: ApprovalCard, ScriptApproval: ScriptApproval,
+    ConnectionPill: ConnectionPill, PermissionGrant: PermissionGrant, AgentActivity: AgentActivity, AgentActivityLive: AgentActivityLive, runAnswer: runAnswer, ApprovalCard: ApprovalCard,
     CheckRow: CheckRow, AskField: AskField, ChoicePanel: ChoicePanel, SpecScanPanel: SpecScanPanel, PromptBox: PromptBox,
     StarterPrompt: StarterPrompt, ScanStatus: ScanStatus, CopyField: CopyField, PairingCard: PairingCard, ToolbarStatus: ToolbarStatus, checkupPartial: checkupPartial, GuideAnswer: GuideAnswer, PickChoice: PickChoice,
-    CardGrid: CardGrid, ActivityPanel: ActivityPanel, AgentAnswers: AgentAnswers, AnswerPanel: AnswerPanel, RiskNote: RiskNote, Popover: Popover, SuggestionList: SuggestionList, HistoryList: HistoryList, AiScanPanel: AiScanPanel, EvidencePeek: EvidencePeek, ContinuePanel: ContinuePanel, ConnectionDetail: ConnectionDetail, AIPillPanel: AIPillPanel, pillStatus: pillStatus, InsightCard: InsightCard, CheckupCard: CheckupCard, FixButton: FixButton, FixPanel: FixPanel, AdminChecks: AdminChecks, ReviewComplete: ReviewComplete, SharePreview: SharePreview, ReportSheet: ReportSheet,
+    CardStage: CardStage, ActivityPanel: ActivityPanel, AgentAnswers: AgentAnswers, AnswerPanel: AnswerPanel, RiskNote: RiskNote, Popover: Popover, SuggestionList: SuggestionList, HistoryList: HistoryList, AiScanPanel: AiScanPanel, EvidencePeek: EvidencePeek, ContinuePanel: ContinuePanel, ConnectionDetail: ConnectionDetail, AIPillPanel: AIPillPanel, pillStatus: pillStatus, InsightCard: InsightCard, CheckupCard: CheckupCard, FixButton: FixButton, FixPanel: FixPanel, AdminChecks: AdminChecks, ReviewComplete: ReviewComplete, SharePreview: SharePreview, ReportSheet: ReportSheet,
     LoginPanel: LoginPanel, LoginScreen: LoginScreen, ProviderDetails: ProviderDetails,
     PermissionsStep: PermissionsStep, PermissionsPanel: PermissionsPanel, PermissionsSummary: PermissionsSummary,
     ResearchTag: ResearchTag, ResearchNote: ResearchNote, SourceList: SourceList,
+    FailedAnswer: FailedAnswer, failWord: failWord, adminFail: adminFail, ADMIN_FAIL_KEYS: Object.keys(ADMIN_FAIL), TASK_END: TASK_END,
+    // m9 §20.7: ApprovalCard's "why it couldn't start" line, reused by the removal cards (js/removal.js).
+    approvalStartError: startError,
     // Shared, data-free helpers for app-flow.js.
-    ui: { cx: cx, CATS: CATS, SCAN_CATS: SCAN_CATS, PROVIDERS: PROVIDERS, LOGO_SVG: LOGO_SVG }
+    ui: { cx: cx, CATS: CATS, SCAN_CATS: SCAN_CATS, PROVIDERS: PROVIDERS, LOGO_SVG: LOGO_SVG, startError: startError }
   });
 })();

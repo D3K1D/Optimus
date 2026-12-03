@@ -17,18 +17,19 @@ test('ChatGPT: every sign-in outcome has a word, a plain reason and a way on (ne
   const st = (status, detail) => connectionState({ kind: 'chatgpt_plan', entry: { status, detail, label: 'ChatGPT' } });
   const rows = [
     ['not_eligible', 'Not available', null],
-    ['callback_timeout', 'Not finished', 'signIn'],
+    ['callback_timeout', 'Sign-in didn’t finish', 'signIn'],   // design v91: the pill's words
     ['cancelled', 'Not signed in', 'signIn'],
     ['storage', 'Not saved', 'signIn'],
-    ['network', 'Offline', 'retry'],
-    ['unavailable', 'Busy', 'retry'],
+    ['network', 'Can’t reach it', 'retry'],
+    ['unavailable', 'Busy right now', 'retry'],
     ['auth', 'Signed out', 'signIn'],
     ['quota', 'Limit reached', 'retry'],
   ];
   for (const [detail, word, action] of rows) {
     const s = st('error', detail);
     assert.deepEqual([s.word, s.action], [word, action], detail);
-    if (detail !== 'cancelled') assert.ok(s.hint && s.hint.length < 110, detail + ' has a short reason');
+    // design v91: the hint is the pill panel's for that state (Not signed in and Signed out have none).
+    if (detail !== 'cancelled' && detail !== 'auth') assert.ok(s.hint && s.hint.length < 110, detail + ' has a short reason');
   }
   assert.match(st('error', 'callback_timeout').hint, /browser/);
   assert.match(st('error', 'not_eligible').hint, /another AI/);

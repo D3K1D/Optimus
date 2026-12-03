@@ -129,7 +129,9 @@ internal sealed class FakeLedger : INonceLedger
     public HashSet<string> Used { get; } = [];
     /// <summary>Models a ledger that can't be locked, trusted or written.</summary>
     public bool Fail { get; set; }
-    public NonceConsume TryConsume(string nonce) => Fail ? NonceConsume.Failed : Used.Add(nonce) ? NonceConsume.Consumed : NonceConsume.Replayed;
+    /// <summary>Models a ledger whose lock another helper holds past the wait (journal_busy).</summary>
+    public bool Busy { get; set; }
+    public NonceConsume TryConsume(string nonce) => Busy ? NonceConsume.Busy : Fail ? NonceConsume.Failed : Used.Add(nonce) ? NonceConsume.Consumed : NonceConsume.Replayed;
 }
 
 /// <summary>The broker's window: records what it was shown; answers Apply unless told to cancel.</summary>

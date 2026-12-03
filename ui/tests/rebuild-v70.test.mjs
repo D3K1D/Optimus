@@ -177,7 +177,8 @@ test('permissions note: Continue opens it; its Continue saves and goes on; skipN
   const go = nodes(layer).find((n) => n.type === 'button');
   go.props.onClick();
   assert.equal(saved.length, 1);
-  assert.deepEqual(Object.keys(saved[0]).sort(), ['checks', 'fix', 'ask', 'history', 'names', 'scripts', 'specs', 'web', 'admin'].sort());
+  // m9 §21.11 item 11: the design's row ids of the model commands.
+  assert.deepEqual(Object.keys(saved[0]).sort(), ['checks', 'change', 'history', 'names', 'specs', 'web', 'admin'].sort());
   // The page's Continue opens the note and saves nothing (Esc leaves the page unsaved).
   const calls = [];
   const page = OT.PermissionsPanel({ agent: 'Claude', onBack: noop, onContinue: (v) => calls.push(v) });
@@ -233,7 +234,7 @@ test('the app’s Activity panel and first look: finished with an answer → the
   assert.equal(nodes(scan).filter((n) => has(n, 'ot-answers')).length, 0);
   assert.equal(text(scan).split('Three things.').length, 2);
   // A failed first look keeps the live list and the failure line.
-  const failed = OT.AiScanPanel({ title: 'Claude', items, done: true, answer: { id: 's', failed: 'No answer' }, onContinue: noop, onSkip: noop });
+  const failed = OT.AiScanPanel({ title: 'Claude', items, done: true, answer: { id: 's', failed: { reason: 'noAnswer' } }, onContinue: noop, onSkip: noop });
   assert.equal(nodes(failed).filter((n) => has(n, 'is-finished')).length, 0);
-  assert.ok(text(failed).includes('No answer'));
+  assert.ok(nodes(failed).some((n) => has(n, 'ot-answer-fail') && text(n).includes('Claude didn’t answer. Ask again.')), 'design v91 FailedAnswer under the failed first look');
 });

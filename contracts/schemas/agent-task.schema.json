@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.optimizationtool.invalid/v1/agent-task.schema.json",
   "title": "Task",
-  "description": "Result of agent.start, agent.get (adds activity and evidence), agent.stop, and agent.active tasks[] (m3-agent §2, §4).",
+  "description": "Result of agent.start, agent.get (adds activity, evidence and commands), agent.stop, and agent.active tasks[] (m3-agent §2, §4).",
   "type": "object",
   "required": ["taskId", "goal", "recipient", "scope", "grant", "status", "used", "createdAt", "lastActivityAt", "pairing"],
   "properties": {
@@ -28,9 +28,9 @@
     },
     "grant": { "$ref": "#/$defs/grant" },
     "everSharedNames": { "type": "boolean", "description": "m9 §1.2 sticky exposure mark: true once the task has shared names (at start or after widening); never cleared. Used wherever a writer's exposure matters (AI notes and cards)." },
-    "webTainted": { "type": "boolean", "description": "m9 §5.5 web-taint mark: true once web-derived text (a web_lookup result, a research summary through get_findings, or an AI card, note or title whose writer was tainted or unmarked) was released to this task; set in that same transaction, never cleared. Absent on tasks stored before m9 P4c (false)." },
+    "webTainted": { "type": "boolean", "description": "m9 §5.5 web-taint mark: true once web-derived text (a web_lookup result, a research summary through get_findings, or an AI card, note or title whose writer was tainted or unmarked) was released to this task; set in that same transaction, never cleared. m9 §21.11 item 8: it no longer changes how a script is screened (the web-reading rule is gone). Absent on tasks stored before m9 P4c (false)." },
     "webLookups": { "type": "integer", "minimum": 0, "description": "m9 §7: web_lookup calls this task made (counted when not refused), against grant.limits.webLookups." },
-    "scriptProposals": { "type": "integer", "minimum": 0, "description": "m9 §5.1 rule 8: propose_script calls charged to this task (refused proposals included; a call that returned the pending plan is not charged), against grant.limits.scripts. Absent until the first one." },
+    "scriptProposals": { "type": "integer", "minimum": 0, "description": "Legacy (m9 §5.1 rule 8): a task stored before §21.11 item 8 removed the script limit may still carry its count; nothing reads or writes it now." },
     "clientSession": { "type": ["string", "null"], "description": "m5-chat §3, headless tasks only: the Claude Code session ID the next ask resumes (a Codex thread ID on a legacy task, read only)." },
     "status": { "enum": ["active", "stopped", "expired", "exhausted", "failed"] },
     "used": {
@@ -60,23 +60,48 @@
     "activity": { "type": "array", "description": "agent.get only: the last 100 task events.",
       "items": { "type": "object", "required": ["seq", "type", "at", "payload"] } },
     "evidence": { "type": "array", "description": "agent.get only: this task's own diagnostic evidence as the model received it.",
-      "items": { "$ref": "tool-result.schema.json#/$defs/projectedEvidence" } }
+      "items": { "$ref": "tool-result.schema.json#/$defs/projectedEvidence" } },
+    "commands": { "type": "array", "maxItems": 200, "description": "m9 §21 phase 1, agent.get (and agent.start, agent.stop) only: the free commands the task ran (its command trail), oldest first, the newest 200. An item still running when the host stopped reads stopped.",
+      "items": { "$ref": "#/$defs/command" } },
+    "commandBytes": { "type": "integer", "minimum": 0, "description": "m9 §21.12: bytes of run_command output returned to the AI in this task, against its own 256 KB budget (separate from used/limits totalBytes). Absent until the first one." },
+    "freeCommands": { "type": "object", "required": ["turnId", "count"], "additionalProperties": false,
+      "description": "m9 §21.11 item 8: run_command calls charged to the current ask (40 per ask; a paired window has no ask: turnId \"\" counts per task). Absent until the first one.",
+      "properties": { "turnId": { "type": "string" }, "count": { "type": "integer", "minimum": 0, "maximum": 40 } } }
   },
   "$defs": {
+    "command": {
+      "type": "object",
+      "description": "m9 §21 phase 1: one item of the command trail (design v99 CommandTrail), also the payload of agent.command on the task stream each time its state changes. command is exactly what ran (placeholders expanded to real values); output is the filtered text, the same the AI got.",
+      "required": ["id", "turnId", "command", "why", "state", "output", "admin", "exitCode", "at"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "pattern": "^cmd-[0-9a-f]{16}$", "description": "The run_command result's commandId." },
+        "turnId": { "type": ["string", "null"], "description": "The ask it belongs to; null from a paired window." },
+        "command": { "type": "string", "minLength": 1, "maxLength": 4096 },
+        "why": { "type": "string", "maxLength": 200 },
+        "state": { "enum": ["running", "done", "failed", "stopped"], "description": "done: it ended with exit code 0 (or none); failed: an error, a non-zero exit code or the time limit; stopped: Stop (agent.stopCommand), a cancel or the task's end." },
+        "output": { "type": "string", "maxLength": 16384, "description": "Empty while running." },
+        "admin": { "type": "boolean", "description": "true for a command item of an administrator read request (m9 §21.11 item 6): it ran in the elevated helper after the user approved it; it goes live (running) once the helper reports it started." },
+        "exitCode": { "type": ["integer", "null"] },
+        "at": { "$ref": "scan.schema.json#/$defs/timestamp" }
+      }
+    },
     "grant": {
       "type": "object",
-      "description": "m3 §2, changed by m9 §1.3. agent.start without a grant builds it from ai.permissions; fields m9 added are optional on a given grant (see on, changes from canRequestChanges, scripts and web off). The host always writes every field.",
+      "description": "m3 §2, changed by m9 §1.3 and the permissions model commands (§21.11 item 11). agent.start without a grant builds it from ai.permissions; fields m9 added are optional on a given grant (see on, checks on when diagnostics are listed, change from the legacy changes or canRequestChanges, web and admin off). The legacy changes (off|ask|fix) and scripts are accepted on a given grant and on a stored one and read as change (ask or fix → on; scripts dropped). The host writes diagnostics, share, see, checks, change, web, admin, permissionsRevision, limits, idleExpirySeconds and canRequestChanges.",
       "required": ["diagnostics", "share", "limits", "idleExpirySeconds"],
       "properties": {
         "diagnostics": { "type": "array", "items": { "enum": ["power.inventory", "process.sample", "startup.list", "events.recent", "storage.volumes",
-                                                              "network.listeners", "display.modes", "devices.problems", "security.status", "sensors.snapshot",
+                                                              "network.listeners", "display.modes", "devices.problems", "security.status", "sensors.snapshot", "storage.folders",
                                                               "security.defender_history", "storage.health", "security.encryption"] },
-          "description": "m9 §17.2: the last three are administrator checks (tier admin): usable only with admin." },
+          "description": "m9 §17.2: the last three are administrator checks (tier admin): usable only with admin. m9 §21.11 item 6: storage.health and security.encryption run as fixed commands of the admin list." },
         "share": { "type": "object", "required": ["names"], "properties": { "names": { "type": "boolean" } } },
         "see": { "type": "object", "required": ["specs", "history"],
                  "properties": { "specs": { "type": "boolean", "description": "get_pc_specs" }, "history": { "type": "boolean", "description": "get_report_history, get_benchmarks" } } },
-        "changes": { "enum": ["off", "ask", "fix"], "description": "Wins over canRequestChanges; without it canRequestChanges:true means ask." },
-        "scripts": { "type": "boolean", "description": "Requires changes = fix." },
+        "checks": { "type": "boolean", "description": "\"Look around with read-only commands\": run_command and run_diagnostic. false with diagnostics listed is refused on a given grant; a stored one reads with no diagnostics. Absent: true when diagnostics are listed." },
+        "change": { "type": "boolean", "description": "\"Make changes you approve\": request_action and propose_fix. Wins over the legacy changes and canRequestChanges." },
+        "changes": { "enum": ["off", "ask", "fix"], "description": "Legacy (version 1), read only when change is absent: ask or fix → change on. The host no longer writes it." },
+        "scripts": { "type": "boolean", "description": "Legacy (version 1), accepted and dropped (scripts are part of change). The host no longer writes it." },
         "web": { "type": "boolean" },
         "admin": { "type": "boolean", "description": "m9 §17.1: administrator rights (do.admin). Absent = false, on a stored grant and on a given one (the pairing panel)." },
         "permissionsRevision": { "type": "integer", "minimum": 0, "description": "The ai.permissions revision the grant was built (or last widened) from; 0 for a given grant." },
@@ -92,14 +117,12 @@
             "maxSampleSeconds": { "type": "integer", "minimum": 5, "maximum": 120 },
             "webLookups": { "type": "integer", "minimum": 0, "maximum": 20 },
             "fixSteps": { "type": "integer", "minimum": 1, "maximum": 20 },
-            "scripts": { "type": "integer", "minimum": 0, "maximum": 10 }
+            "scripts": { "description": "Legacy: the script limit is gone (m9 §21.11 item 8); a given or stored value is ignored and the host no longer writes it." }
           }
         },
         "idleExpirySeconds": { "type": "integer", "minimum": 60, "maximum": 86400 },
-        "canRequestChanges": { "type": "boolean", "description": "Derived and read-only (changes != off), for old readers. Accepted on a given grant without changes (legacy)." }
-      },
-      "if": { "properties": { "scripts": { "const": true } }, "required": ["scripts"] },
-      "then": { "properties": { "changes": { "const": "fix" } }, "required": ["changes"] }
+        "canRequestChanges": { "type": "boolean", "description": "Derived and read-only (= change), for old readers. Accepted on a given grant without change or changes (legacy)." }
+      }
     }
   }
 }

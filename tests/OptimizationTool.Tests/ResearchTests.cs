@@ -147,17 +147,20 @@ public sealed partial class ResearchTests
     private static readonly IReadOnlyList<LocalIdentity> TestNames = IdentityFilter.Local("testuser", "TESTPC-0001", "TESTDOMAIN");
 
     internal static async Task<Rig> Start(bool web = true, World? world = null, bool selectApi = true, ResearchProbe? probe = null,
-        IReadOnlyList<LocalIdentity>? names = null, Action<string>? log = null)
+        IReadOnlyList<LocalIdentity>? names = null, Action<string>? log = null, OptimizationTool.Engine.Actions.Scripts.ScriptOptions? scripts = null)
     {
         world ??= new World();
         probe ??= new ResearchProbe();
         var identity = new FakeIdentity();
         var o = AgentSetup.Options(null, probe);
-        var host = TestHost.StartAgent(new AgentOptions
+        var agentOptions = new AgentOptions
         {
             Providers = o.Providers, Credentials = o.Credentials, Project = o.Project, RetryDelay = o.RetryDelay, FileIdentity = identity,
             LocalIdentities = () => names ?? TestNames,
-        }, [new Module(world)], log: log);
+        };
+        // m9 §20.1: a rig with the script path (fakes only) for the web-reading rule.
+        var host = scripts is null ? TestHost.StartAgent(agentOptions, [new Module(world)], log: log)
+            : TestHost.StartActions([], [new Module(world)], agent: agentOptions, scripts: scripts, log: log);
         var c = await host.ConnectAsync(minor: 6);
         await AgentSetup.SetKey(c);
         if (selectApi)
@@ -181,7 +184,7 @@ public sealed partial class ResearchTests
             ["permissions"] = new JsonObject
             {
                 ["see"] = new JsonObject { ["specs"] = true, ["history"] = true, ["names"] = names },
-                ["do"] = new JsonObject { ["checks"] = true, ["changes"] = "fix", ["scripts"] = false, ["web"] = web, ["admin"] = false },
+                ["do"] = new JsonObject { ["checks"] = true, ["change"] = true, ["web"] = web, ["admin"] = false },
             },
         });
     }

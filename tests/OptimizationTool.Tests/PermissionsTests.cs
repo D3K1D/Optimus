@@ -56,11 +56,12 @@ public sealed class PermissionsTests : IDisposable
         return (host, pc, c, reportId);
     }
 
+    /// <summary>A version 2 record (model `commands`, m9 §21.11 item 11); <paramref name="changes"/> other than off is change on.</summary>
     private static JsonObject Perms(bool specs = true, bool history = true, bool names = false, bool checks = true, string changes = "off",
-        bool scripts = false, bool web = false) => new()
+        bool web = false) => new()
     {
         ["see"] = new JsonObject { ["specs"] = specs, ["history"] = history, ["names"] = names },
-        ["do"] = new JsonObject { ["checks"] = checks, ["changes"] = changes, ["scripts"] = scripts, ["web"] = web, ["admin"] = false },
+        ["do"] = new JsonObject { ["checks"] = checks, ["change"] = changes != "off", ["admin"] = false, ["web"] = web },
     };
 
     private static async Task<JsonObject> Save(Client c, JsonObject permissions, string? key = null)
@@ -156,10 +157,12 @@ public sealed class PermissionsTests : IDisposable
         SchemaTests.AssertValid("permissions", got);
         Assert.False((bool)got["permissions"]!["set"]!);
         Assert.Equal(0, (long)got["permissions"]!["revision"]!);
-        Assert.Equal("off", got["permissions"]!["do"].Str("changes"));
+        Assert.Equal(2, (int)got["permissions"]!["version"]!);
+        Assert.False((bool)got["permissions"]!["do"]!["change"]!);
+        Assert.True((bool)got["permissions"]!["do"]!["checks"]!);
         Assert.True((bool)got["available"]!["tools"]!);
         Assert.Equal("unknown", got["available"].Str("web"));
-        Assert.False((bool)got["available"]!["scripts"]!);
+        Assert.False(got["available"]!.AsObject().ContainsKey("scripts"));
 
         var available = (await c.Call("provider.list"))["diagnostics"]!.AsArray().Select(d => d.Str("id")).ToList();
         Assert.NotEmpty(available);
@@ -170,18 +173,19 @@ public sealed class PermissionsTests : IDisposable
         Assert.False((bool)grant["share"]!["names"]!);
         Assert.True((bool)grant["see"]!["specs"]!);
         Assert.True((bool)grant["see"]!["history"]!);
-        Assert.Equal("off", grant.Str("changes"));
+        Assert.True((bool)grant["checks"]!);
+        Assert.False((bool)grant["change"]!);
         Assert.False((bool)grant["canRequestChanges"]!);
-        Assert.False((bool)grant["scripts"]!);
+        Assert.False(grant.AsObject().ContainsKey("scripts"));
         Assert.False((bool)grant["web"]!);
         Assert.Equal(0, (long)grant["permissionsRevision"]!);
         Assert.Equal(4, (int)grant["limits"]!["webLookups"]!);
         Assert.Equal(6, (int)grant["limits"]!["fixSteps"]!);
-        Assert.Equal(3, (int)grant["limits"]!["scripts"]!);
+        Assert.False(grant["limits"]!.AsObject().ContainsKey("scripts"));
         Assert.False((bool)task["everSharedNames"]!);
 
-        // The saved record shapes the next task: no checks, names on, multi-step fixes and scripts.
-        var saved = await Save(c, Perms(names: true, checks: false, changes: "fix", scripts: true, specs: false));
+        // The saved record shapes the next task: no checks, names on, changes.
+        var saved = await Save(c, Perms(names: true, checks: false, changes: "fix", specs: false));
         SchemaTests.AssertValid("permissions", saved);
         Assert.True((bool)saved["permissions"]!["set"]!);
         Assert.Equal(1, (long)saved["permissions"]!["revision"]!);
@@ -190,9 +194,9 @@ public sealed class PermissionsTests : IDisposable
         Assert.Empty(g2["diagnostics"]!.AsArray());
         Assert.True((bool)g2["share"]!["names"]!);
         Assert.False((bool)g2["see"]!["specs"]!);
-        Assert.Equal("fix", g2.Str("changes"));
+        Assert.False((bool)g2["checks"]!);
+        Assert.True((bool)g2["change"]!);
         Assert.True((bool)g2["canRequestChanges"]!);
-        Assert.True((bool)g2["scripts"]!);
         Assert.Equal(1, (long)g2["permissionsRevision"]!);
         Assert.True((bool)next["everSharedNames"]!);
         SchemaTests.AssertValid("agent-task", next);
@@ -208,18 +212,21 @@ public sealed class PermissionsTests : IDisposable
             ["idempotencyKey"] = key ?? Guid.NewGuid().ToString(), ["revision"] = revision, ["permissions"] = permissions,
         };
 
-        // Scripts need multi-step fixes; enums and booleans only; unknown and missing fields are refused.
-        Assert.Equal(ErrorCodes.InvalidParams, (await c.Fails("ai.setPermissions", Set(Perms(changes: "ask", scripts: true)))).Code);
-        Assert.Equal(ErrorCodes.InvalidParams, (await c.Fails("ai.setPermissions", Set(Perms(changes: "always")))).Code);
+        // Version 2 only: the version 1 fields (changes, scripts) are refused on a save; booleans only; unknown and missing fields are refused.
+        var v1 = Perms().Also(p => { p["do"]!.AsObject().Remove("change"); p["do"]!["changes"] = "ask"; p["do"]!["scripts"] = false; });
+        Assert.Equal("permissions.do.changes", (await c.Fails("ai.setPermissions", Set(v1))).ErrorData.Str("field"));
+        Assert.Equal(ErrorCodes.InvalidParams, (await c.Fails("ai.setPermissions", Set(Perms().Also(p => p["do"]!["scripts"] = false)))).Code);
+        Assert.Equal(ErrorCodes.InvalidParams, (await c.Fails("ai.setPermissions", Set(Perms().Also(p => p["do"]!["change"] = "always")))).Code);
         Assert.Equal(ErrorCodes.InvalidParams, (await c.Fails("ai.setPermissions", Set(Perms().Also(p => p["do"]!["checks"] = "yes")))).Code);
         Assert.Equal(ErrorCodes.InvalidParams, (await c.Fails("ai.setPermissions", Set(Perms().Also(p => p["see"]!["paths"] = true)))).Code);
         Assert.Equal(ErrorCodes.InvalidParams, (await c.Fails("ai.setPermissions", Set(Perms().Also(p => p["extra"] = 1)))).Code);
         Assert.Equal(ErrorCodes.InvalidParams, (await c.Fails("ai.setPermissions", Set(Perms().Also(p => p["do"]!.AsObject().Remove("web"))))).Code);
-        Assert.Equal(ErrorCodes.InvalidParams, (await c.Fails("ai.setPermissions", Set(Perms().Also(p => p["version"] = 2)))).Code);
+        Assert.Equal(ErrorCodes.InvalidParams, (await c.Fails("ai.setPermissions", Set(Perms().Also(p => p["version"] = 1)))).Code);
+        Assert.Equal(ErrorCodes.InvalidParams, (await c.Fails("ai.setPermissions", Set(Perms().Also(p => p["see"]!["secrets"] = false)))).Code); // a display row, not a setting
         Assert.Equal(0, (long)(await c.Call("ai.getPermissions"))["permissions"]!["revision"]!); // nothing stored
 
         // Online lookups do not need names (§1.1); the full record may be echoed back.
-        var echoed = Perms(web: true, changes: "fix").Also(p => { p["version"] = 1; p["revision"] = 0; p["set"] = false; });
+        var echoed = Perms(web: true, changes: "fix").Also(p => { p["version"] = 2; p["revision"] = 0; p["set"] = false; });
         var saved = await c.Call("ai.setPermissions", Set(echoed.DeepClone(), key: "k1"));
         Assert.True((bool)saved["permissions"]!["do"]!["web"]!);
         Assert.False((bool)saved["permissions"]!["see"]!["names"]!);
@@ -411,7 +418,7 @@ public sealed class PermissionsTests : IDisposable
             var g = task["grant"]!;
             Assert.True((bool)g["see"]!["specs"]!);
             Assert.True((bool)g["share"]!["names"]!);
-            Assert.Equal("ask", g.Str("changes"));
+            Assert.True((bool)g["change"]!);
             Assert.NotEmpty(g["diagnostics"]!.AsArray());
             Assert.Equal(revision, (long)g["permissionsRevision"]!);
             Assert.True((bool)task["everSharedNames"]!);
@@ -442,7 +449,7 @@ public sealed class PermissionsTests : IDisposable
         Assert.Equal("active", pairedTask.Str("status"));
         Assert.False((bool)pairedTask["grant"]!["see"]!["specs"]!);
         Assert.False((bool)pairedTask["grant"]!["share"]!["names"]!);
-        Assert.Equal("off", pairedTask["grant"].Str("changes"));
+        Assert.False((bool)pairedTask["grant"]!["change"]!);
         Assert.False((bool)pairedTask["everSharedNames"]!);
         Assert.DoesNotContain(c.Events, e => e.Str("stream") == "task:" + paired && e.Str("type") == "agent.task" && e["payload"]!["grant"] is not null);
         Assert.Equal(0, pc.Writes);
@@ -488,16 +495,20 @@ public sealed class PermissionsTests : IDisposable
     // ---------------------------------------------------------------- legacy grants
 
     [Fact]
-    public async Task LegacyGrantShapes_MapToChanges()
+    public async Task LegacyGrantShapes_MapToChange()
     {
+        // m9 §21.11 item 11: change wins; else the version 1 changes (ask or fix → on); else canRequestChanges. scripts is dropped.
         var legacy = Grant.Parse(AgentSetup.Grant().Also(g => g["canRequestChanges"] = true));
-        Assert.Equal("ask", legacy.Changes);
-        Assert.True(legacy.SeeSpecs && legacy.SeeHistory && !legacy.Scripts && !legacy.Web);
-        Assert.Equal("off", Grant.Parse(AgentSetup.Grant().Also(g => { g["canRequestChanges"] = true; g["changes"] = "off"; })).Changes); // changes wins
-        Assert.Equal("fix", Grant.Parse(AgentSetup.Grant().Also(g => { g["canRequestChanges"] = false; g["changes"] = "fix"; })).Changes);
-        Assert.Equal("off", Grant.Parse(AgentSetup.Grant()).Changes);
-        Assert.Throws<RpcError>(() => Grant.Parse(AgentSetup.Grant().Also(g => { g["changes"] = "ask"; g["scripts"] = true; })));
+        Assert.True(legacy.Change);
+        Assert.True(legacy.SeeSpecs && legacy.SeeHistory && !legacy.Web);
+        Assert.False(Grant.Parse(AgentSetup.Grant().Also(g => { g["canRequestChanges"] = true; g["changes"] = "off"; })).Change); // changes wins over it
+        Assert.True(Grant.Parse(AgentSetup.Grant().Also(g => { g["canRequestChanges"] = false; g["changes"] = "fix"; })).Change);
+        Assert.True(Grant.Parse(AgentSetup.Grant().Also(g => { g["changes"] = "ask"; g["scripts"] = true; })).Change); // scripts dropped, no longer refused
+        Assert.False(Grant.Parse(AgentSetup.Grant().Also(g => { g["changes"] = "fix"; g["change"] = false; })).Change); // change wins
+        Assert.False(Grant.Parse(AgentSetup.Grant()).Change);
         Assert.Throws<RpcError>(() => Grant.Parse(AgentSetup.Grant().Also(g => g["changes"] = "sometimes")));
+        Assert.Throws<RpcError>(() => Grant.Parse(AgentSetup.Grant().Also(g => g["change"] = "yes")));
+        Assert.Throws<RpcError>(() => Grant.Parse(AgentSetup.Grant().Also(g => g["scripts"] = "yes")));
         Assert.Throws<RpcError>(() => Grant.Parse(AgentSetup.Grant().Also(g => g["see"] = new JsonObject { ["specs"] = "no" })));
 
         // A grant stored before m9 (no see, changes, scripts, web or new limits) reads as it behaved.
@@ -505,18 +516,18 @@ public sealed class PermissionsTests : IDisposable
             {"diagnostics":["power.inventory"],"share":{"names":true},"limits":{"diagnosticCalls":10,"resultBytes":32768,"totalBytes":131072,"turns":8,"turnSeconds":90,"maxSampleSeconds":60},
              "idleExpirySeconds":900,"canRequestChanges":true}
             """)!);
-        Assert.Equal("ask", stored.Changes);
+        Assert.True(stored.Change && stored.Checks);
         Assert.True(stored.SeeSpecs && stored.SeeHistory && stored.ShareNames);
         Assert.Equal(4, stored.Limits.WebLookups);
         var written = stored.ToJson();
-        Assert.True((bool)written["canRequestChanges"]!);
-        Assert.Equal("ask", written.Str("changes"));
+        Assert.True((bool)written["canRequestChanges"]! && (bool)written["change"]! && (bool)written["checks"]!);
+        Assert.False(written.ContainsKey("changes") || written.ContainsKey("scripts"));
 
         // Over the wire: an explicit old-shape grant still works.
         var (host, _, c, reportId) = await StartActions();
         await using var _h = host;
         var task = await AgentSetup.StartTask(c, reportId, grant: AgentSetup.Grant([]).Also(g => g["canRequestChanges"] = true));
-        Assert.Equal("ask", task["grant"].Str("changes"));
+        Assert.True((bool)task["grant"]!["change"]!);
         Assert.True((bool)task["grant"]!["canRequestChanges"]!);
         SchemaTests.AssertValid("agent-task", task);
     }
@@ -574,7 +585,7 @@ public sealed class PermissionsTests : IDisposable
         var task2 = (await StartDefault(c2, reportId2)).Str("taskId");
         var call = host2.Server.Engine.Agent.CallToolAsync(task2, "request_action", Request("power.select_scheme", "balanced"), "in_app", null, default);
         await second.Entered.WaitAsync(TimeSpan.FromSeconds(10));
-        EditGrant(host2, task2, g => { g["changes"] = "off"; g["canRequestChanges"] = false; });
+        EditGrant(host2, task2, g => { g["change"] = false; g["canRequestChanges"] = false; });
         second.Release.SetResult();
         Assert.Equal("not_allowed", (await call.WaitAsync(TimeSpan.FromSeconds(10)))["error"].Str("code"));
         Assert.Empty(Plans(host2, task2));
@@ -603,7 +614,7 @@ public sealed class PermissionsTests : IDisposable
         var task2 = (await StartDefault(c, reportId)).Str("taskId");
         var plan2Id = (await agent.CallToolAsync(task2, "request_action", Request("power.select_scheme", "balanced"), "in_app", null, default)).Str("planId");
         var plan2 = await c.Call("action.get", new JsonObject { ["planId"] = plan2Id });
-        EditGrant(host, task2, g => { g["changes"] = "off"; g["canRequestChanges"] = false; });
+        EditGrant(host, task2, g => { g["change"] = false; g["canRequestChanges"] = false; });
         var refused2 = await c.Fails("action.approve", Act.ApproveParams(plan2, await Act.Nonce(c, plan2Id)));
         Assert.Equal("cancelled", refused2.ErrorData.Str("reason"));
         Assert.Equal("cancelled", (await c.Call("action.get", new JsonObject { ["planId"] = plan2Id })).Str("status"));

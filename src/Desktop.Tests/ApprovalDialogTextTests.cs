@@ -59,7 +59,6 @@ public sealed class ApprovalDialogTextTests
     public void Title_bars_are_the_designed_ones()
     {
         Assert.Equal("Optimus · Approve a change", ApprovalDialogText.PlanTitleBar);
-        Assert.Equal("Optimus · Approve a script", ApprovalDialogText.ScriptTitleBar);
     }
 
     [Fact]
@@ -237,92 +236,7 @@ public sealed class ApprovalDialogTextTests
         Assert.Same(plan.DeclineButton, plan.AcceptButton);
         Assert.Same(plan.DeclineButton, plan.CancelButton);
         Assert.Equal(("Decline", "Approve"), (plan.DeclineButton.Text, plan.ApproveButton.Text));
-
-        using var script = new ScriptApprovalDialog(PlanView.From(ScriptApprovalTests.Plan(expires: T0.AddMinutes(5)))!, () => T0, () => DateTime.UtcNow);
-        Assert.Equal(ApprovalDialogText.ScriptTitleBar, script.Text);
-        Assert.Same(script.DeclineButton, script.AcceptButton);
-        Assert.Same(script.DeclineButton, script.CancelButton);
-        Assert.Equal(("Decline", "Approve"), (script.DeclineButton.Text, script.ApproveButton.Text));
-        Assert.Equal("This request ends in 5:00. If it ends, nothing changes.", script.CountdownText);
     });
-
-    // ---------------------------------------------------------------- Approve a script
-
-    [Fact]
-    public void The_script_header_follows_the_designed_order_with_its_conditional_lines()
-    {
-        var view = PlanView.From(ScriptApprovalTests.Plan(elevated: true, bypass: true))!;
-        Assert.Equal(
-        [
-            "Clear the DNS cache",
-            "Asked by Claude",
-            "From Claude: Some sites still open at their old address.",
-            "Optimus can’t check what a script does and can’t undo it. No warning here doesn’t mean it is safe.",
-            "Runs as administrator.",
-            "Runs even though scripts are normally off on this PC.",
-            "Found by Optimus:",
-            "Line 2: deletes files or folders",
-        ], Texts(ApprovalDialogText.ScriptHeader(view)));
-
-        var plain = ScriptApprovalTests.Plan(elevated: false, bypass: false);
-        plain["script"]!["guard"]!["warnings"] = new JsonArray();
-        var lines = Texts(ApprovalDialogText.ScriptHeader(PlanView.From(plain)!)).ToList();
-        Assert.DoesNotContain("Runs as administrator.", lines);
-        Assert.DoesNotContain("Runs even though scripts are normally off on this PC.", lines);
-        Assert.DoesNotContain("Found by Optimus:", lines);
-        Assert.Equal("Optimus can’t check what a script does and can’t undo it. No warning here doesn’t mean it is safe.", lines[^1]);
-    }
-
-    [Fact]
-    public void Each_part_has_the_designed_header_and_the_options_their_sub_lines()
-    {
-        var parts = new JsonArray(new JsonObject { ["fromLine"] = 1, ["toLine"] = 3, ["explains"] = "Clears and says so." });
-        var s = PlanView.From(ScriptApprovalTests.Plan(parts: parts))!.Script!;
-        Assert.Equal("Lines 4–6 · Claude’s explanation, not checked by Optimus", s.PartHeader(4, 6));
-        Assert.Equal("Line 4 · Claude’s explanation, not checked by Optimus", s.PartHeader(4, 4));
-        Assert.Contains("Lines 1–3 · Claude’s explanation, not checked by Optimus\r\n", s.BoxText());
-        Assert.Equal("Read to the end to approve", ApprovalDialogText.ReadToEnd);
-        Assert.Equal("Can’t be undone", ApprovalDialogText.ScriptRed);
-
-        Assert.Equal("Make a restore point first", PlanView.RestorePointText);
-        Assert.Equal("Covers Windows files and settings, not your files.", ApprovalDialogText.RestorePointSubLine(s));
-        Assert.Equal("Restore points are off on this PC", ApprovalDialogText.RestorePointSubLine(PlanView.From(ScriptApprovalTests.Plan(rp: false, reason: "protection_off"))!.Script!));
-        Assert.Equal("Not available in this version", ApprovalDialogText.RestorePointSubLine(PlanView.From(ScriptApprovalTests.Plan(rp: false, reason: "flag_off"))!.Script!));
-        Assert.Equal("Let Claude see the last lines of output", PlanView.ShareText(s.AiName));
-        Assert.Equal("Paths and names are removed where recognised.", PlanView.ShareNote);
-    }
-
-    [Fact]
-    public void The_script_dialog_draws_the_lines_and_options_in_order() => RunSta(() =>
-    {
-        using var d = new ScriptApprovalDialog(PlanView.From(ScriptApprovalTests.Plan(expires: T0.AddMinutes(5)))!, () => T0, () => DateTime.UtcNow);
-        var labels = d.LabelTexts.ToList();
-        int At(string s) => labels.IndexOf(s);
-        Assert.True(At("Clear the DNS cache") < At("Asked by Claude"));
-        Assert.True(At("Asked by Claude") < At(PlanView.ScriptNotice));
-        Assert.True(At(PlanView.ScriptNotice) < At("Found by Optimus:"));
-        Assert.True(At("Found by Optimus:") < At("Line 2: deletes files or folders"));
-        Assert.True(At("Line 2: deletes files or folders") < At("Read to the end to approve"));
-        Assert.True(At("Read to the end to approve") < At(PlanView.RestorePointNote));
-        Assert.True(At(PlanView.RestorePointNote) < At(PlanView.ShareNote));
-        Assert.True(At(PlanView.ShareNote) < At("Can’t be undone"));
-        Assert.Equal(("Make a restore point first", "Let Claude see the last lines of output", "I understand this can’t be undone"),
-            (d.RestorePointBox.Text, d.ShareBox.Text, d.TickBox.Text));
-        Assert.DoesNotContain(labels, l => l.StartsWith("Stop ends", StringComparison.Ordinal));
-    });
-
-    [Fact]
-    public void The_script_dialog_ends_with_close_at_the_expiry() => RunSta(() =>
-    {
-        var utc = T0;
-        using var d = new ScriptApprovalDialog(PlanView.From(ScriptApprovalTests.Plan(expires: T0.AddSeconds(2)))!, () => utc);
-        utc = T0.AddSeconds(3);
-        d.Tick();
-        Assert.Equal(("This request ended. Nothing was changed.", "Close", PlanDecision.Expired), (d.CountdownText, d.DeclineButton.Text, d.Decision));
-        Assert.False(d.ApproveButton.Enabled);
-    });
-
-    // ---------------------------------------------------------------- who asked
 
     [Theory]
     [InlineData("user", "Claude", null)]                       // design v62: started from a card, the line is left out
@@ -389,13 +303,6 @@ public sealed class ApprovalDialogTextTests
         Assert.DoesNotContain(user, l => l.Kind == DialogLineKind.AskedBy);
         Assert.Equal(["Switch power plan", "Switches Windows to another installed power plan, such as Balanced."], Texts(user).Take(2));
         Assert.Null(Single(kind: "user", by: null).RequestedBy);
-
-        var script = ScriptApprovalTests.Plan();
-        script["requestedBy"] = new JsonObject { ["kind"] = "in_app" };
-        script["why"] = null;
-        var view = PlanView.From(script)!;
-        Assert.Equal("Asked by the assistant", ApprovalDialogText.ScriptHeader(view)[1].Text);
-        Assert.Equal("Let the assistant see the last lines of output", PlanView.ShareText(view.Script!.AiName));
     }
 
     [Fact]

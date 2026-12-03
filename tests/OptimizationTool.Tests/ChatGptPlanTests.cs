@@ -315,11 +315,11 @@ public class ChatGptPlanTests
             ["permissions"] = new JsonObject
             {
                 ["see"] = new JsonObject { ["specs"] = true, ["history"] = true, ["names"] = false },
-                ["do"] = new JsonObject { ["checks"] = true, ["changes"] = "fix", ["scripts"] = false, ["web"] = true, ["admin"] = false },
+                ["do"] = new JsonObject { ["checks"] = true, ["change"] = true, ["web"] = true, ["admin"] = false },
             },
         });
         Assert.False((bool)saved["available"]!["tools"]!);
-        Assert.Equal("fix", saved["permissions"]!["do"].Str("changes")); // the record keeps the user's answer
+        Assert.True((bool)saved["permissions"]!["do"]!["change"]!); // the record keeps the user's answer
 
         // A task built from the record never exceeds the provider: no checks, changes or web, instead of tools_unavailable.
         var task = await c.Call("agent.start", new JsonObject
@@ -327,8 +327,8 @@ public class ChatGptPlanTests
             ["idempotencyKey"] = "t", ["goal"] = "Explain", ["recipientKind"] = "chatgpt_plan", ["scope"] = new JsonObject { ["reportId"] = reportId },
         });
         Assert.Empty(task["grant"]!["diagnostics"]!.AsArray());
-        Assert.Equal("off", task["grant"].Str("changes"));
+        Assert.False((bool)task["grant"]!["change"]!);
+        Assert.False((bool)task["grant"]!["checks"]!);
         Assert.False((bool)task["grant"]!["web"]!);
-        Assert.False((bool)task["grant"]!["scripts"]!);
     }
 }

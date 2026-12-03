@@ -35,7 +35,7 @@ public class BridgeRouterTests
     [InlineData("action.undo")] [InlineData("operation.get")] [InlineData("operation.list")] [InlineData("manual.recheck")]
     [InlineData("bench.capabilities")] [InlineData("bench.start")] [InlineData("bench.get")] [InlineData("bench.cancel")]
     [InlineData("bench.list")] [InlineData("bench.evidence")]
-    [InlineData("ai.getPermissions")] [InlineData("ai.setPermissions")] [InlineData("guide.get")] [InlineData("operation.stop")] [InlineData("operation.transcript")]
+    [InlineData("ai.getPermissions")] [InlineData("ai.setPermissions")] [InlineData("guide.get")] [InlineData("operation.stop")] [InlineData("operation.recheck")]
     public void Every_desktop_method_is_allowed(string method) =>
         Assert.IsType<BridgeDecision.Forward>(_router.Evaluate($$"""{"type":"rpc","id":1,"method":"{{method}}"}""", Doc, true));
 

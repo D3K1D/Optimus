@@ -17,10 +17,12 @@ async function planInCard(app) {
   await app.until(() => app.panel(cid) && button(app.panel(cid), 'Approve…'), 'the plan in the card');
   return cid;
 }
+// m9 §21.11 item 6: the fixture's checks are admin-list entries: the request lists their exact commands and its button is Run.
+const DISK = 'Get-PhysicalDisk | Get-StorageReliabilityCounter';
 async function sideRequest(app) {
   const tid = app.taskId() || (await app.inner.call('agent.active')).tasks[0].taskId;
   await app.inner.call('fixture.agentTool', { taskId: tid, tool: 'run_diagnostic', args: { diagnosticId: 'security.encryption' } });
-  await app.until(() => app.side() && button(app.side(), 'Run checks'), 'the request beside the chat');
+  await app.until(() => app.side() && button(app.side(), 'Run'), 'the request beside the chat');
 }
 // A task exists once Fix for me (or a question) started one.
 async function withTask(app) {
@@ -37,19 +39,19 @@ test('review 2: a terminal agent.checks event before the older checks.approve re
   await withTask(app);
   await sideRequest(app);
   app.gate = (m, p, run) => (m === 'checks.approve' ? later(250)(run) : undefined);
-  await app.click(button(app.side(), 'Run checks'));
+  await app.click(button(app.side(), 'Run'));
   await app.until(() => text(app.side()).includes('Checks done'), 'done from the events');
   await app.settle(400);                                   // the reply (running) arrives now
   assert.ok(text(app.side()).includes('Checks done'), 'still done: ' + text(app.side()));
 });
-test('review 2: Run checks and Not now do nothing while a call for the request is in flight', async () => {
+test('review 2: Run and Not now do nothing while a call for the request is in flight', async () => {
   const app = await startFullApp({ flag: true, admin: true });
   await withTask(app);
   await sideRequest(app);
   app.holdEvents((ev) => ev.type === 'agent.checks');
   app.gate = (m, p, run) => (m === 'checks.approve' ? later(150)(run) : undefined);
   const mark = app.calls.length;
-  const run = button(app.side(), 'Run checks');
+  const run = button(app.side(), 'Run');
   run.props.onClick(); run.props.onClick();
   button(app.side(), 'Not now').props.onClick();
   await app.settle(300);
@@ -150,29 +152,26 @@ test('(e) the AI’s fix-turn reply is not shown under a card that shows a fix p
 });
 
 /* ---------- 1: open requests come back after a reload or a reconnect (checks.list) ---------- */
-test('review 1: requests missed while away come back from checks.list (one waiting out the cooldown keeps its wait); a card never shows an empty request', async () => {
+test('review 1: requests missed while away come back from checks.list (no cooldown after a decline, §21.11 item 8); a card never shows an empty request', async () => {
   const app = await startFullApp({ flag: true, admin: true });
   await withTask(app);
   await sideRequest(app);
-  await app.click(button(app.side(), 'Not now'));            // the cooldown starts
+  await app.click(button(app.side(), 'Not now'));            // no cooldown follows
   await app.until(() => text(app.side()).includes('Checks skipped'), 'declined');
   // A new request while the app hears nothing (as when the connection is lost).
   app.holdEvents((ev) => ev.type === 'agent.checks');
   await app.inner.call('fixture.agentTool', { taskId: app.taskId(), tool: 'run_diagnostic', args: { diagnosticId: 'storage.health' } });
   await app.settle(100);
-  assert.ok(!all(app.tree).some((n) => text(n) === 'Disk health'), 'not shown yet');
+  assert.ok(!all(app.tree).some((n) => /ot-checks-side/.test((n.props && n.props.className) || '') && text(n).includes(DISK)), 'not shown yet');
   const mark = app.calls.length;
   app.resume();
   const sideOf = (label) => all(app.tree).find((n) => /ot-checks-side/.test((n.props && n.props.className) || '') && text(n).includes(label)) || null;
-  await app.until(() => !!sideOf('Disk health'), 'the request back');
+  await app.until(() => !!sideOf(DISK), 'the request back');
   assert.equal(app.after(mark, 'checks.list').length, 1);
-  const s = sideOf('Disk health');
-  assert.ok(/You can run these in \d+ seconds?\./.test(text(s)), 'its wait: ' + text(s));
-  assert.equal(button(s, 'Run checks').props.disabled, true);
+  const s = sideOf(DISK);
+  assert.ok(!/You can run these in/.test(text(s)), 'no wait: ' + text(s));
+  assert.ok(!button(s, 'Run').props.disabled, 'Run at once');
   app.releaseEvents();
-  // The wait ends (its one-second tick stops with it).
-  await app.inner.call('fixture.endCooldown', {});
-  await app.until(() => !button(sideOf('Disk health'), 'Run checks').props.disabled, 'back to ask');
 });
 test('review 1: a card waiting for checks whose request isn’t read yet shows no request to click', async () => {
   const app = await startFullApp({ flag: true, admin: true });
@@ -182,6 +181,7 @@ test('review 1: a card waiting for checks whose request isn’t read yet shows n
   await app.settle();
   assert.equal(app.panel(cid), null);
   assert.equal(button(app.card(cid), 'Run checks'), null);
+  assert.equal(button(app.card(cid), 'Run'), null);
 });
 
 /* ---------- 5: a card's Stop stops the run of the task that owns the fix ---------- */
@@ -217,7 +217,7 @@ test('re-check 1: a request that ended while away (no longer listed by checks.li
   const list = await app.inner.call('checks.list', {});
   await app.inner.call('checks.decline', { requestId: list.requests[0].requestId });   // ends while the app hears nothing
   await app.settle(50);
-  assert.ok(button(app.side(), 'Run checks'), 'still open here');
+  assert.ok(button(app.side(), 'Run'), 'still open here');
   const mark = app.calls.length;
   app.resume();
   await app.until(() => app.side() === null, 'the ended request goes');
@@ -225,38 +225,7 @@ test('re-check 1: a request that ended while away (no longer listed by checks.li
   app.releaseEvents();   // the held decline event now: shown as declined (the event wins)
   await app.settle(100);
   assert.ok(text(app.side()).includes('Checks skipped'));
-  await app.inner.call('fixture.endCooldown', {});
 });
-
-test('re-check 3 / design v84: a card-bound script points beside the chat in every state (waiting, running, ended) and never says “Nothing changed”; closing it ends the card’s fix', async () => {
-  const app = await startFullApp({ scripts: true });
-  await app.inner.call('fixture.setFixReply', { mode: 'hold' });
-  const cid = app.reportCardId();
-  await app.click(button(app.card(cid), 'Fix for me'));
-  await app.settle(200);
-  const args = { title: 'Clear the DNS cache', why: 'Some websites still open at their old address.', parts: [{ fromLine: 1, toLine: 2, explains: 'Empties the list of web addresses Windows remembers.' }],
-    script: ['# Clear the DNS cache', 'Clear-DnsClientCache'].join('\n') };
-  const r = await app.inner.call('fixture.agentTool', { taskId: app.taskId(), tool: 'propose_script', args });
-  assert.ok(r.planId, JSON.stringify(r));
-  await app.inner.call('fixture.finishTurn', { taskId: app.taskId() });
-  await app.until(() => text(app.panel(cid)).includes('Claude wrote a script for this. Read it beside the chat.'), 'waiting');
-  // It writes, then fails (the fixture's script run: failed after its first lines).
-  await app.inner.call('fixture.setScriptRun', { outcome: 'failed', seconds: 2 });
-  await app.inner.call('shell.approvePlan', { planId: r.planId, options: { restorePoint: false, shareOutput: false }, ticked: true, readToEnd: true });
-  await app.until(() => /Claude’s script (is running|has ended)\./.test(text(app.panel(cid))), 'running or ended');
-  await app.until(() => text(app.panel(cid)).includes('Claude’s script has ended. See what happened beside the chat.'), 'ended');
-  const p = app.panel(cid);
-  assert.ok(button(p, 'Show script'));
-  assert.ok(!text(app.card(cid)).includes('Nothing changed'), 'the card never says nothing changed');
-  assert.ok(!byClass(app.card(cid), 'ot-approval').length, 'no plan card in the card');
-  const side = all(app.tree).find((n) => hasClassName(n, 'ot-plan-' + r.planId));
-  assert.ok(side, 'the script approval beside the chat');
-  const mark = app.calls.length;
-  await app.click(button(side, 'Close'));
-  assert.deepEqual(app.after(mark, 'fix.dismiss').map((c) => c.params.cardId), [cid]);
-  await app.until(() => app.panel(cid) === null, 'the card back to normal');
-});
-const hasClassName = (n, c) => String((n.props && n.props.className) || '').split(/\s+/).includes(c);
 
 test('re-check 4: a reconnect’s snapshot retires an older card event; a later unfenced-looking deck reply doesn’t bring it back', async () => {
   const app = await startFullApp();
@@ -289,3 +258,25 @@ test('re-check 5: a late fix.dismiss reply never hides a newer attempt', async (
   await app.settle(150);
   assert.ok(app.panel(cid) && text(app.panel(cid)).includes('Claude is looking into it…'), 'still working');
 });
+
+/* ---------- §21 batch B item 4: each way the checks end has its own line (design AdminRights / FixMoreStates / v93) ---------- */
+const CHECK_END = {
+  declined: 'Checks skipped. Claude goes on without them.',
+  failed: 'Optimus can’t use administrator rights on this PC. Reinstalling Optimus may fix it. Claude goes on without them.',
+  timeout: 'The checks took too long and were stopped. Claude goes on without them.'
+};
+for (const [mode, line] of Object.entries(CHECK_END)) {
+  test('batch B 4: checks in a card that end ' + mode + ' show their own line under the working line', async () => {
+    const app = await startFullApp({ flag: true, admin: true });
+    const cid = await fix(app, 'hold');
+    await app.until(() => app.panel(cid) && button(app.panel(cid), 'Stop'), 'working');
+    const tid = app.taskId() || (await app.inner.call('agent.active')).tasks[0].taskId;
+    await app.inner.call('fixture.agentTool', { taskId: tid, tool: 'run_diagnostic', args: { diagnosticId: 'storage.health' } });
+    await app.inner.call('fixture.finishTurn', { taskId: tid });
+    await app.until(() => app.panel(cid) && button(app.panel(cid), 'Run'), 'the request in the card');
+    if (mode === 'declined') await app.click(button(app.panel(cid), 'Not now'));
+    else { await app.inner.call('fixture.setChecksResult', { mode }); await app.click(button(app.panel(cid), 'Run')); }
+    await app.until(() => app.panel(cid) && text(app.panel(cid)).includes(line), mode + ': ' + (app.panel(cid) ? text(app.panel(cid)) : ''));
+    for (const other of Object.values(CHECK_END)) if (other !== line) assert.ok(!text(app.panel(cid)).includes(other), mode);
+  });
+}

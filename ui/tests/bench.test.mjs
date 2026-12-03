@@ -109,7 +109,7 @@ test('power and start errors', () => {
   assert.equal(B.powerBlocked({ ac: 'unknown', battery: 'absent' }), false);
   assert.equal(B.powerBlocked({ ac: 'online', battery: 'present' }), false);
   assert.equal(B.startErrorWord({ code: -32013, data: { reason: 'on_battery' } }), 'Plug in to run');
-  assert.equal(B.startErrorWord({ code: -32013, data: { reason: 'action_active' } }), 'Busy · try again');
+  assert.equal(B.startErrorWord({ code: -32013, data: { reason: 'action_active' } }), 'Another task is running');
   assert.equal(B.startErrorWord({ code: -32004, data: {} }), 'After the scan');
 });
 

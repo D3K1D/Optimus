@@ -7,7 +7,7 @@
     ChoicePanel = OT.ChoicePanel, SpecScanPanel = OT.SpecScanPanel, PromptBox = OT.PromptBox, StarterPrompt = OT.StarterPrompt,
     ScanStatus = OT.ScanStatus, InsightCard = OT.InsightCard, ReviewComplete = OT.ReviewComplete, SharePreview = OT.SharePreview,
     ReportSheet = OT.ReportSheet, ConnectionPill = OT.ConnectionPill, PairingCard = OT.PairingCard,
-    ApprovalCard = OT.ApprovalCard, ScriptApproval = OT.ScriptApproval, ActivityPanel = OT.ActivityPanel, AgentAnswers = OT.AgentAnswers, ContinuePanel = OT.ContinuePanel, ConnectionDetail = OT.ConnectionDetail,
+    ApprovalCard = OT.ApprovalCard,ActivityPanel = OT.ActivityPanel, AgentAnswers = OT.AgentAnswers, ContinuePanel = OT.ContinuePanel, ConnectionDetail = OT.ConnectionDetail,
     PermissionsPanel = OT.PermissionsPanel, PermissionGrant = OT.PermissionGrant, PermissionsSummary = OT.PermissionsSummary;
   var connectionState = OT.connectionState, routeAsk = OT.routeAsk, taskEnded = OT.taskEnded, reconcileAnswers = OT.reconcileAnswers, runningTurn = OT.runningTurn,
     answerKey = OT.answerKey, answerPanels = OT.answerPanels;
@@ -29,6 +29,36 @@
   var KIND_ROW = { computer: 'Specs', gpu: 'Graphics', display: 'Displays', input: 'Devices', audio: 'Audio', network: 'Network', driver: 'Drivers' };
   var FULL_AUDIT = /^\s*(begin|start|run)( a)?( new)? scan/i;
   var DO_THAT = /\b(do (that|it)( for me)?|go ahead|fix (it|that))\b/i;
+  // m9 §20.5 (§19.1): a pure scan command ("scan", "begin scan", "run a full scan now") starts the scan and is not kept;
+  // anything with more words in it ("start a scan and tell me why it lags") is.
+  var PURE_SCAN = /^(please )?((begin|start|run|do)( a| the)?( new| full| quick)? )?(full )?scan( (my|the|this) (pc|computer|laptop|system))?( (now|again|please))*$/;
+  function pureScanCommand(text) {
+    return PURE_SCAN.test(String(text || '').toLowerCase().replace(/[.!…]+\s*$/, '').replace(/\s+/g, ' ').trim());
+  }
+  // m9 §20.2: a typed yes on a card is a fix request. Conservative: the whole text must be short affirmative phrases
+  // (with "please", "thanks", "now" allowed around them); a question mark or any other word ("yes but…", "no",
+  // "do it later?") makes it an ordinary question.
+  var YES_PHRASES = ['yes please', 'yes do it', 'yes', 'yeah', 'yep', 'yup', 'ya', 'yea', 'sure', 'ok', 'okay', 'k', 'alright', 'all right',
+    'go ahead', 'go for it', 'go on', 'do it', 'do that', 'do it for me', 'do that for me', 'please do it', 'please do that', 'please do', 'fix it', 'fix that',
+    'fix it for me', 'fix that for me', "let's do it", 'lets do it', "let's go", 'lets go', 'sounds good', 'proceed', 'make it so', 'apply it', 'go']
+    .sort(function (a, b) { return b.length - a.length; });
+  var YES_FILLERS = ['thank you', 'thanks', 'please', 'now', 'then', 'right away'];
+  function typedYes(text) {
+    var s = String(text || '').toLowerCase().replace(/[’‘]/g, "'").replace(/\s+/g, ' ').trim();
+    if (!s || s.length > 48 || /\?/.test(s)) return false;
+    s = s.replace(/[.!]+$/, '').trim();
+    var yes = false;
+    while (s) {
+      var hit = null, filler = false;
+      for (var i = 0; i < YES_PHRASES.length && !hit; i++) if (startsWord(s, YES_PHRASES[i])) hit = YES_PHRASES[i];
+      for (var j = 0; j < YES_FILLERS.length && !hit; j++) if (startsWord(s, YES_FILLERS[j])) { hit = YES_FILLERS[j]; filler = true; }
+      if (!hit) return false;
+      if (!filler) yes = true;
+      s = s.slice(hit.length).replace(/^[\s,.!-]+/, '');
+    }
+    return yes;
+  }
+  function startsWord(s, w) { return s.indexOf(w) === 0 && (s.length === w.length || /[\s,.!-]/.test(s.charAt(w.length))); }
   var STEP_STAGE = { provider: 'login', use: 'use', goal: 'goal', specs: 'specs', complete: 'main' };
   var STEP_ORDER = ['provider', 'use', 'goal', 'specs', 'complete'];
   var OPTION_IDS = { Ignore: 'ignore', Hide: 'ignore', Done: 'done', Later: 'later', Decline: 'decline' };
@@ -75,8 +105,7 @@
   var WAIT_HELP_MS = 60000;
   var ACTION_WORD = { addKey: 'Add key', updateKey: 'Update key', retry: 'Retry', signIn: 'Sign in', install: 'Set up', start: 'Start', approve: 'Approve', activity: 'Activity', showCommand: 'Show command' };
   /* ---------- M5: chat with every AI in the app (contracts/m5-chat.md) ---------- */
-  var SCAN_PROMPT = 'Look over my latest report, PC specs and past reports. Tell me the 3 things that matter most, and improve the suggestion cards where you can.';
-  var SUMMARY_PROMPT = 'Summarize my latest report in a few lines: what matters most.';
+  var SUMMARY_PROMPT ='Summarize my latest report in a few lines: what matters most.';
   var SCANNED_KEY = 'ot.aiscan';   // kinds that have had their first-connect scan
   var SIGNIN_POLL_MS = 4000, SIGNIN_POLL_FOR_MS = 5 * 60 * 1000;
   function scannedKinds() { try { return JSON.parse(storeGet(SCANNED_KEY) || '[]') || []; } catch (e) { return []; } }
@@ -85,6 +114,9 @@
   // Card options that start a Defender operation, offered only when action.catalog enables them.
   var DEFENDER_OPTIONS = { 'Update definitions': 'defender.update_signatures', 'Quick scan': 'defender.quick_scan' };
   var FIX = window.OptTool.fixPlan;
+  // m9 §21 phase 4: checklists (plans with commands) and the command trail (checklist.js, commands-ui.js).
+  var CL = window.OptTool.checklist;
+  var CL_END = { done: 1, partial: 1, failed: 1, stopped: 1 };
   // Operation states that ended without the change (the approval card shows which step and why).
   var FAILED_OP = { failed: 1, indeterminate: 1, rolled_back_failed: 1 };
   function opPhase(op) {
@@ -99,8 +131,9 @@
   var INSTALL_CMD = { claude_code: 'irm https://claude.ai/install.ps1 | iex' };
   var INSTALL_POLL_MS = 4000, INSTALL_POLL_FOR_MS = 5 * 60 * 1000;
   // shell.requestApiKey errors (m3 §9 codes, or the shell's own): a short word for the flash.
-  var KEY_FAIL = { auth: 'Key not accepted', quota: 'No credit left', network: 'Offline', offline: 'Offline', backend_unavailable: 'Offline',
-    unavailable: 'Busy · try again', not_eligible: 'Not available', storage: 'Key not saved', busy: 'Already open' };
+  // design v91 (FailureWords): after the key dialog the state word for the same problem (components.js failWord);
+  // the dialog already open is Already open; anything else Not working.
+  function keyFailWord(code) { return code === 'busy' ? OT.failWord('keyDialogOpen') : OT.failWord(code); }
   // What a CLI's sign-in pays with (shell.clientStatus auth).
   var BILLING = { claude_code: { subscription: 'Uses your Claude plan', api_key: 'Billed to your Anthropic API key' } };
   // card.reply is {question, text, evidenceIds} (followup.schema.json); older fixture state saved a bare string.
@@ -229,6 +262,16 @@
     var bd = React.useState(backend.detail ? backend.detail() : null), bdetail = bd[0], setBdetail = bd[1];   // the shell's detail code
     var re = React.useState(null), restore = re[0], setRestore = re[1];       // draft put back in the main box
     var ar = React.useState(null), askRestore = ar[0], setAskRestore = ar[1]; // draft put back in the card box
+    // m9 §20.5 (§19.1): the first message is never wasted. kept: the one kept message (null: none); keptScan: the text
+    // the running scan was started with (Local only: already ranked, so not sent again); boxGen remounts the box empty.
+    var kpt = React.useState(null), kept = kpt[0], setKeptState = kpt[1];
+    var keptRef = React.useRef(null);
+    function setKept(t) { keptRef.current = t || null; setKeptState(t || null); }
+    var keptScan = React.useRef(null);
+    var bxg = React.useState(0), boxGen = bxg[0], setBoxGen = bxg[1];
+    function clearBox() { setRestore(null); setBoxGen(function (n) { return n + 1; }); }
+    var autoScan = React.useRef(null);   // 'pending' once first setup finished, 'done' once that scan was started (once)
+    var arrival = React.useRef(null);    // the report a finished scan just brought: the first look and the kept words wait for it
     var fl = React.useState(false), failed = fl[0], setFailed = fl[1];
     var scu = React.useState(null), scanCurrent = scu[0], setScanCurrent = scu[1];   // Scan.progress.current (sampler)
     var fx = React.useState(null), fixed = fx[0], setFixed = fx[1];                   // resolved findings vs the base report
@@ -242,6 +285,11 @@
     var pms = React.useState(null), perm = pms[0], setPermState = pms[1];            // ai.getPermissions: { permissions, available } (null: not offered)
     var permRef = React.useRef(null);
     function setPerm(r) { permRef.current = r; setPermState(r); return r; }
+    // m9 §20.10: administrator rights are released (available.admin), so a helper failure reads its design v93 case.
+    function adminReleased() { var p = permRef.current; return !!(p && p.available && p.available.admin); }
+    // A helper failure's Report a problem opens the menu's own preview (useProblemReport.openReport), naming the operation's
+    // kind (protocol-v1 shell.problemReport: fix, action, ai_task).
+    function openProblemReport(kind) { return function () { problems.openReport(kind); }; }
     var pmb = React.useState(false), permBusy = pmb[0], setPermBusy = pmb[1];       // the page's choice is being saved
     var permLater = React.useRef(false);       // Back on the page: not asked again in this window until the AI changes
     var permAfter = React.useRef(null);        // a newly connected kind whose first look waits for the page
@@ -262,6 +310,7 @@
     var tk = React.useState(null), task = tk[0], setTask = tk[1];
     var liveTask = React.useRef(null); liveTask.current = task;   // the current task for callbacks (attachTask sets it at once)
     var acs = React.useState([]), activity = acs[0], setActivity = acs[1];            // agent.tool events (optimizer calls only)
+    var cms = React.useState([]), cmds = cms[0], setCmds = cms[1];                    // m9 §21: the task's command trail (agent.command, agent.get commands)
     var ans = React.useState([]), answers = ans[0], setAnswers = ans[1];              // { id, q, cardId, turnId, text, citations, followUps, busy }
     var answersRef = React.useRef(answers); answersRef.current = answers;
     var sa = React.useState(false), showActivity = sa[0], setShowActivity = sa[1];
@@ -319,9 +368,9 @@
     var fixGen = React.useRef({});   // re-check 5: per card, the count of its latest card.fix event (never retired)
     var ptk = React.useState(0), planTick = ptk[0], setPlanTick = ptk[1];   // review 7: retry card plans not read yet
     var rck = React.useState({}), rechecks = rck[0], setRechecks = rck[1];  // design v82: needs you's Check again (cardId → {checking, recheck})
+    var aip = React.useState({}), aiPanel = aip[0], setAiPanel = aip[1];  // m9 §21 P6: cardId → 'explain' | 'guide' (the AI's panel shown in the card)
     var switchedTasks = React.useRef({});      // tasks the app stopped because the user chose another AI
     var planLoads = React.useRef({});          // planId → action.get on its way (a card's fix plan not seen yet)
-    var nt = React.useState(0), setTick = nt[1];   // re-renders once a second while a checks request counts down
     // The plans as last set, at once (plansRef): several operation.state events, or an approval's reply, before the next render
     // build on each other instead of on the last render's copy (a fix's step states were lost that way).
     function putPlan(planId, patch) {
@@ -329,9 +378,6 @@
       n[planId] = Object.assign({}, m[planId] || {}, patch);
       plansRef.current = n; setPlans(n);
     }
-    // Show script on a script that was closed: it opens again, and is found once it is rendered.
-    var pendingShow = React.useRef(null);
-    React.useEffect(function () { var pid = pendingShow.current; if (pid) { pendingShow.current = null; showScript(pid); } });
     var startedAt = React.useRef({});          // invocation id → when it started (event time, else first seen)
     var wk = React.useState(0), workedAt = wk[0], setWorkedAt = wk[1];
     function workPulse() { setWorkedAt(Date.now()); }
@@ -422,8 +468,8 @@
     // A source opens through the shell by its id; the page never holds the URL.
     // A second click within 1 s is refused by the shell (rate_limited): the first one is already opening, so say nothing.
     function openSource(sourceId) {
-      backend.call('shell.openSource', { sourceId: sourceId }).then(function (r) { if (!r || r.status !== 'opened') flash('Not available'); },
-        function (e) { if (!(e && e.code === -32013 && e.data && e.data.reason === 'rate_limited')) flash('Not available'); });
+      backend.call('shell.openSource', { sourceId: sourceId }).then(function (r) { if (!r || r.status !== 'opened') flash(OT.failWord('unavailableNow')); },
+        function (e) { if (!(e && e.code === -32013 && e.data && e.data.reason === 'rate_limited')) flash(OT.failWord('unavailableNow')); });
     }
     // Where to land instead of `next`: the page first when an AI is selected and its permissions were never set.
     function gateTo(kind, next) {
@@ -461,7 +507,7 @@
         var c = err && err.code === -32002 && err.data && err.data.current;
         if (c) { setPerm(c.permissions ? c : { permissions: c, available: cur.available }); return; }   // the page shows "Updated"
         if (notSupported(err)) { setPerm(null); leavePermissions(false); return; }
-        flash('Not saved');
+        flash(OT.failWord('saveFailed'));
       });
     }
 
@@ -524,6 +570,8 @@
       taskRef.current = { taskId: t.taskId, stream: 'task:' + t.taskId, seq: prev && prev.taskId === t.taskId ? prev.seq : null, reportId: t.scope && t.scope.reportId };
       storeSet('ot.task', t.taskId); rememberTask(t.taskId);
       liveTask.current = t; setTask(t); setActivity(activityFromHistory(activityList));
+      // m9 §21: a reopened task shows its stored command trail.
+      if (Array.isArray(t.commands)) setCmds(t.commands.slice(-200)); else if (!prev || prev.taskId !== t.taskId) setCmds([]);
       // Another task's run is not this one's: its unanswered questions go (they would hold the next ask).
       if (!prev || prev.taskId !== t.taskId) setLiveTurn(null);
       // After a reload the answers come back from the task's history, a run still going included (Stop and all).
@@ -536,7 +584,7 @@
       return backend.call('onboarding.save', { expectedRevision: o.revision, patch: patch }).then(setOnb, function (err) {
         // Someone else saved first: adopt their revision and apply this edit once more.
         if (err.code === -32002 && err.data && err.data.current && !retried) { setOnb(err.data.current); return saveOnb(patch, true); }
-        flash('Not saved'); throw err;
+        flash(OT.failWord('saveFailed')); throw err;
       });
     }
     // The chosen AI's save (c: {value, label, kind}): the host only starts and asks the AI saved as chosen, so every
@@ -720,7 +768,8 @@
       if (ev.type === 'agent.question') {
         // m5 §9: an ask from here already has its entry (it takes the turn); one from elsewhere gets its panel.
         // m9 §17.3: a fix ask (or its continuation after administrator checks): the card's FixPanel shows the work, not a reply.
-        ensureAnswer(pl.turnId, ev.seq, { q: pl.text || null, cardId: pl.cardId || null, text: null, busy: 'Thinking…', failedTurn: false, fix: pl.intent === 'fix' || !!pl.checks });
+        ensureAnswer(pl.turnId, ev.seq, Object.assign({ q: pl.text || null, cardId: pl.cardId || null, text: null, busy: 'Thinking…', failedTurn: false, fix: pl.intent === 'fix' || !!pl.checks },
+          pl.intent === 'first_look' ? { scan: true, firstLook: true, kept: pl.text || undefined } : null));
         setAnswers(function (list) {
           var i = answerIndex(list, pl.turnId, tid); if (i < 0) return list;
           var n = list.slice(); n[i] = Object.assign({}, n[i], { turnId: pl.turnId, q: n[i].q || pl.text || null }); return n;
@@ -741,7 +790,11 @@
         });
         if (pl.turnId && pl.status === 'running') patch(pl.turnId, { busy: toolWords(pl) });
         // m5 §5: a note or a new card changes the deck the user sees.
-        if (pl.status === 'complete' && (pl.tool === 'note_card' || pl.tool === 'add_card')) refreshDeck();
+        // m9 §21 P6: so does an explanation or a guide put on a card.
+        if (pl.status === 'complete' && ['note_card', 'add_card', 'explain_card', 'guide_card'].indexOf(pl.tool) >= 0) refreshDeck();
+      } else if (ev.type === 'agent.command') {
+        // m9 §21: the command trail, live (each state change of an item replaces it).
+        if (pl.id) { workPulse(); setCmds(function (list) { return CL.mergeCommand(list, pl); }); }
       } else if (ev.type === 'agent.message') {
         // A turn started before a reload or a reconnect has no entry yet: it gets one (the answer lands somewhere).
         var mtext = { text: stripCites(pl.text), citations: pl.citations || [], followUps: pl.followUps || [], busy: null, failedTurn: false,
@@ -832,19 +885,18 @@
       });
     }
     // Run checks → checks.approve with the request's revision; Windows asks next. A stale revision shows the request as it
-    // is now (the user clicks again); in the cooldown the request waits with its retryAt.
+    // is now (the user clicks again).
     function approveChecks(requestId) {
       var q = checkReqsRef.current[requestId]; if (!q || !(q.checks || []).length) return;
       checksCall(requestId, 'checks.approve', { idempotencyKey: uuid(), requestId: requestId, revision: q.revision }, function (err, fresh) {
         var d = err && err.data;
         if (err && err.code === -32002 && d && d.current) { if (fresh) putCheck(d.current); }
-        else if (err && err.code === -32013 && d && d.reason === 'cooldown') { if (fresh) putCheck(Object.assign({}, checkReqsRef.current[requestId] || q, { retryAt: d.retryAt || null })); }
-        else if (!(err && err.code === -32013)) flash(notSupported(err) ? 'Not available' : 'Not saved');
+        else if (!(err && err.code === -32013)) flash(OT.failWord(notSupported(err) ? 'unavailableNow' : 'saveFailed'));
       });
     }
     function declineChecks(requestId) {
       if (!checkReqsRef.current[requestId]) return;
-      checksCall(requestId, 'checks.decline', { requestId: requestId }, function (err) { if (!(err && err.code === -32013)) flash(notSupported(err) ? 'Not available' : 'Not saved'); });
+      checksCall(requestId, 'checks.decline', { requestId: requestId }, function (err) { if (!(err && err.code === -32013)) flash(OT.failWord(notSupported(err) ? 'unavailableNow' : 'saveFailed')); });
     }
     // Fix for me (and its Try again / Fix for me retries, and "Change something…" with revise): agent.ask with intent fix
     // in the app's chat task (a task is started for the chosen AI when there is none).
@@ -862,12 +914,6 @@
         if (done) done(true);
       }, function () { if (done) done(false); refreshDeck(); });
     }
-    // The plan the card's current fix points to (the deck as the user sees it), or null.
-    function cardFixPlan(cid) {
-      var f = fuRef.current; if (!f || !cid) return null;
-      var c = [f.card].concat(f.upcoming || []).find(function (x) { return x && x.id === cid; });
-      return c && c.fix ? c.fix.planId || null : null;
-    }
     // needs you, on a report card: Check again re-reads the card's finding (the card closes when the issue is gone).
     // Design v82: Checking… while it runs; still there → the line under the note; gone → the green line for about 2 seconds,
     // then the deck is read again (the host closed the card).
@@ -878,18 +924,7 @@
         var word = FIX.recheckWord(r && r.status);
         put({ checking: false, recheck: word });
         if (word === 'gone') later(function () { put(null); refreshDeck(); }, 2000);
-      }, function () { put(null); flash('Not available'); });
-    }
-    // Design v82: Show script brings the script waiting beside the chat into view and focuses it.
-    function showScript(planId) {
-      var ent = plansRef.current[planId];
-      if (ent && ent.closed) { putPlan(planId, { closed: false }); pendingShow.current = planId; return; }
-      var el = document.querySelector('.ot-plan-' + planId);
-      if (!el) return;
-      if (el.scrollIntoView) el.scrollIntoView({ block: 'start', behavior: reduce ? 'auto' : 'smooth' });
-      // The script's text first (reading it is the first thing to do there), never Decline or Approve.
-      var f = el.querySelector('[tabindex="0"]');
-      if (f && f.focus) f.focus({ preventScroll: true });
+      }, function () { put(null); flash(OT.failWord('unavailableNow')); });
     }
     // Approve… in a card: with a step switched off, action.narrow first, then the native approval of the new plan.
     function approveInCard(planId, kept) {
@@ -915,7 +950,7 @@
       // M9 §1.2: saved here or in another window; `available` stays as last read.
       if (ev.type === 'ai.permissions') {
         var np = (ev.payload || {}).permissions;
-        if (np) setPerm({ permissions: np, available: (permRef.current && permRef.current.available) || { tools: true, web: 'unknown', scripts: false } });
+        if (np) setPerm({ permissions: np, available: (permRef.current && permRef.current.available) || { tools: true, web: 'unknown' } });
         return true;
       }
       // m9 §17.3: a card's fix changed (stream user): the card shows it at once.
@@ -928,25 +963,26 @@
       if (ev.type === 'action.plan') { onPlanEvent(ev.payload || {}); return true; }
       if (ev.type === 'operation.state') {
         var os = ev.payload || {};
+        if (((plansRef.current[os.planId] || {}).plan || {}).kind === 'checklist') { onChecklistOp(os); return true; }
         // M9 §4: a fix's step states merge into its operation; once it ends it is re-read for receipts and Undo.
         var prevOp = (plansRef.current[os.planId] || {}).op || {}, osteps = prevOp.steps;
         if (os.step) {
           osteps = (osteps || []).filter(function (x) { return x.n !== os.step.n; }).concat([Object.assign({}, (osteps || []).filter(function (x) { return x.n === os.step.n; })[0], os.step)])
             .sort(function (a, b) { return a.n - b.n; });
         }
-        putPlan(os.planId, { op: Object.assign({}, prevOp, { operationId: os.operationId, planId: os.planId, state: os.state, receipt: os.receipt || null, manualUri: os.manualUri || null, steps: osteps }),
+        putPlan(os.planId, { op: Object.assign({}, prevOp, { operationId: os.operationId, planId: os.planId, state: os.state, receipt: os.receipt || null, manualUri: os.manualUri || null, steps: osteps,
+          // m9 §20.7: a recycle's items as they go (each item's state, "n of k").
+          itemList: os.itemList || prevOp.itemList }),
           progress: os.progress || null });
         var fixDone = !os.step && !!osteps && FIX.isTerminal(os.state);
-        // M9 §5.4: a script's end state is re-read too (receipt, what was sent to the AI); it never becomes verified.
-        var scriptDone = ((plansRef.current[os.planId] || {}).plan || {}).kind === 'script' && FIX.scriptEnded(os.state);
         // A single change that ended otherwise is re-read too: the event has no error (why it failed, or that it was stopped).
         var opKind = ((plansRef.current[os.planId] || {}).plan || {}).kind;
-        var singleDone = !os.step && opKind !== 'fix' && opKind !== 'script' && FIX.isTerminal(os.state);
-        if (os.state === 'verified' || fixDone || scriptDone || singleDone) backend.call('operation.get', { operationId: os.operationId }).then(function (op) {
+        var singleDone = !os.step && opKind !== 'fix' && FIX.isTerminal(os.state);
+        if (os.state === 'verified' || fixDone || singleDone) backend.call('operation.get', { operationId: os.operationId }).then(function (op) {
           putPlan(os.planId, { op: op, stopping: false });
           // A change that ended in an error (not a stop, not an action's own reported result): the Report it prompt.
           var fp = (plansRef.current[os.planId] || {}).plan || {};
-          if (PF.fix(op, fp.kind) && !FIX.isReported(fp.actionId, op) && !FIX.failKey(fp.actionId, op)) problems.raise('fix', 'fix:' + op.operationId);
+          if (PF.fix(op) &&!FIX.isReported(fp.actionId, op) && !FIX.failKey(fp.actionId, op)) problems.raise('fix', 'fix:' + op.operationId);
           // An undo of fix steps: the original's steps now read Undone.
           var up = (plansRef.current[os.planId] || {}).plan;
           if (up && up.kind === 'fix' && up.undoOf) refreshOperation(up.undoOf);
@@ -1052,6 +1088,7 @@
         if (!isCurrentTask(t.taskId)) return;
         var seen = tr.seq;
         var rows = activityFromHistory(t.activity);
+        if (Array.isArray(t.commands)) setCmds(t.commands.slice(-200));   // m9 §21: items missed while disconnected
         if (!syncAnswers(t, seen)) { setTask(t); setActivity(rows); return; }
         // Older than what live events showed: keep the live task and rows; add only rows it hadn't seen.
         setActivity(function (list) {
@@ -1097,6 +1134,7 @@
         if (s.status !== 'running' && s.status !== 'queued') finishScan(scanRef.current, { status: s.status, reportId: s.reportId });
       }, function (err) {
         busy.current = false;
+        keptScan.current = null; setKept(null);   // §19.1: nothing is lost: the words stay in the box, not kept
         setStage({ id: from, leaving: false });
         var benchBusy = err && err.code === -32013 && err.data && err.data.reason === 'bench_active';
         flash(err && err.code === -32004 ? 'A scan is running' : benchBusy ? 'After the benchmark' : 'Scan failed');
@@ -1131,19 +1169,26 @@
         setWave({ speed: 0.7, words: [] });
         setStage({ id: stageId, leaving: false });
       };
+      // m9 §20.5 (§19.1): a report from a finished scan brings the first look and the kept words (the effect below sends
+      // them once it is on screen); a failed scan leaves the words in the box, no longer kept.
+      var brought = payload.reportId && payload.status !== 'failed' && payload.status !== 'cancelled' && payload.status !== 'interrupted';
+      if (!brought) { setKept(null); keptScan.current = null; }
       if (!payload.reportId) { loadStarters(); done('main'); if (payload.status === 'failed') flash('Scan failed'); return; }
-      loadReport(payload.reportId).then(function () { done('main'); }, function () { loadStarters(); done('main'); });
+      loadReport(payload.reportId).then(function () { if (brought) arrival.current = payload.reportId; done('main'); },
+        function () { setKept(null); keptScan.current = null; loadStarters(); done('main'); });
     }
     function stopScan() {
       var s = scanRef.current; if (!s || s.handled) return;
       s.handled = true; setScanCurrent(null);
       backend.call('scan.cancel', { scanId: s.scanId }).then(function (snap) {
+        // m9 §20.5 (§19.1): a stopped scan sends nothing; the words stay in the box, no longer kept.
+        setKept(null); keptScan.current = null;
         setWave({ speed: 0.7, words: [] });
         var show = function (stageId) { setCardState({}); setSummary(null); closePanels(); setStage({ id: stageId, leaving: false }); flash('Scan stopped'); };
         if (!snap.reportId) { loadStarters(); show('main'); return; }
         // The partial report keeps what was already checked; with nothing checked yet there is nothing to review.
         loadReport(snap.reportId).then(function () { show('main'); }, function () { loadStarters(); show('main'); });
-      }, function () { s.handled = false; flash('Not stopped'); });
+      }, function () { s.handled = false; flash(OT.failWord('stopFailed')); });
     }
 
     /* ---------- follow-ups ---------- */
@@ -1155,12 +1200,12 @@
         var since = deckSince();
         return backend.call('followup.respond', Object.assign({ idempotencyKey: uuid(), reportId: f.reportId, expectedRevision: revision == null ? f.revision : revision }, params))
           .then(function (res) { setFu(res, since); return { ok: true, fu: res }; }, function (err) {
-            if (err && err.code === -32002 && err.data && err.data.current) { setFu(err.data.current, since); flash('Updated'); return { ok: false, stale: true }; }
+            if (err && err.code === -32002 && err.data && err.data.current) { setFu(err.data.current, since); flash(OT.failWord('refreshed')); return { ok: false, stale: true }; }
             if (err && (err.code === -32013 || err.code === -32001)) {
               var since2 = deckSince();
-              return backend.call('followup.get', { reportId: f.reportId }).then(function (cur) { setFu(cur, since2); flash('Updated'); return { ok: false }; }, function () { return { ok: false }; });
+              return backend.call('followup.get', { reportId: f.reportId }).then(function (cur) { setFu(cur, since2); flash(OT.failWord('refreshed')); return { ok: false }; }, function () { return { ok: false }; });
             }
-            flash('Not saved'); return { ok: false };
+            flash(OT.failWord('saveFailed')); return { ok: false };
           });
       };
       var next = fuChain.current.then(run, run);
@@ -1183,7 +1228,7 @@
     function ignoreAs(card, choice) {
       var cid = card.id;
       // An AI card has no finding of its own: it is hidden as a card (followup.respond ignore), never by disposition.
-      if (card.origin === 'ai' || !card.findingId) { if (choice === 'intended') flash('Not available'); else leave(cid, 'ignore'); return; }
+      if (card.origin === 'ai' || !card.findingId) { if (choice === 'intended') flash(OT.failWord('unavailableNow')); else leave(cid, 'ignore'); return; }
       var params = { idempotencyKey: uuid(), reportId: fuRef.current.reportId, findingId: card.findingId,
         status: choice === 'snooze' ? 'snoozed' : choice === 'intended' ? 'intended' : 'ignored', scope: choice === 'rule' ? 'rule' : 'finding' };
       if (choice === 'snooze') params.expiresAt = new Date(Date.now() + SNOOZE_DAYS * 864e5).toISOString();
@@ -1192,13 +1237,13 @@
         var since = deckSince();
         return backend.call('finding.setDisposition', params).then(function (res) { setFu(res, since); return { ok: true }; }, function (err) {
           if (notSupported(err)) return null;
-          flash('Not saved'); return { ok: false };
+          flash(OT.failWord('saveFailed')); return { ok: false };
         });
       };
       var call = fuChain.current.then(run, run);
       fuChain.current = call;
       Promise.all([call, delay(reduce ? 0 : 420)]).then(function (res) {
-        if (res[0] === null) { setCardLeaving(null); if (choice !== 'intended') leave(cid, 'ignore'); else flash('Not available'); return; }
+        if (res[0] === null) { setCardLeaving(null); if (choice !== 'intended') leave(cid, 'ignore'); else flash(OT.failWord('unavailableNow')); return; }
         if (res[0].ok) clearMode(cid);
         setCardLeaving(null);
       });
@@ -1215,17 +1260,29 @@
       var run = function () {
         var since = deckSince();
         return backend.call('finding.clearDisposition', { idempotencyKey: uuid(), reportId: fuRef.current.reportId, findingId: fid })
-          .then(function (res) { setFu(res, since); clearMode(cid); return true; }, function (err) { if (notSupported(err)) return false; flash('Not saved'); return true; });
+          .then(function (res) { setFu(res, since); clearMode(cid); return true; }, function (err) { if (notSupported(err)) return false; flash(OT.failWord('saveFailed')); return true; });
       };
       var call = fuChain.current.then(run, run);
       fuChain.current = call;
       call.then(function (done) { if (!done) legacy(); else markBusy(cid, false); });
     }
+    // m9 §21 P6: a guide step's place: a Settings page (the catalog) or a Windows tool from the host's allowlist (shell.openTool).
+    function openPlace(place) {
+      if (OT.isSettingsPlace(place)) { openSettings(place); return; }
+      if (OT.GUIDE_TOOLS.indexOf(place) < 0) return;
+      backend.call('shell.openTool', { tool: place }).catch(function () { flash(OT.failWord('unavailableNow')); });
+    }
+    function showAiPanel(cid, which) { setAiPanel(function (m) { var n = Object.assign({}, m); if (which) n[cid] = which; else delete n[cid]; return n; }); }
+    // Check again on the AI's guide: agent.ask with intent recheck; the AI looks again and notes looks_fixed or still_happening.
+    function guideRecheck(cid) {
+      if (answersRef.current.some(function (a) { return a.cardId === cid && a.intent === 'recheck' && a.text == null && !a.failedTurn; })) return;
+      agentAsk('', cid, null, { intent: 'recheck' });
+    }
     function openSettings(uri) {
       if (SETTINGS_CATALOG.indexOf(uri) < 0) return;
       // The website cannot open Windows Settings; only the desktop shell can (and checks the catalog again).
       if (isFixture) { flash('Opens Windows Settings'); return; }
-      backend.call('shell.openSettings', { uri: uri }).catch(function () { flash('Not available'); });
+      backend.call('shell.openSettings', { uri: uri }).catch(function () { flash(OT.failWord('unavailableNow')); });
     }
     function loadDetails(findingId) {
       if (!findingId || details[findingId] || !report) return;
@@ -1240,7 +1297,8 @@
       // A fix the host refused is shown too (which step and why).
       if (pl.requestedBy && pl.requestedBy.kind && pl.requestedBy.kind !== 'user' && (pl.status === 'awaiting_user' || pl.status === 'ineligible')) {
         backend.call('action.get', { planId: pl.planId }).then(function (plan) {
-          if (plan.status === 'awaiting_user' || plan.kind === 'fix') putPlan(pl.planId, { plan: plan, op: plan.operation || null, kind: 'agent' });
+          // m9 §21: a checklist no step of which can run (nothing_runs) is shown too, its steps saying why.
+          if (plan.status === 'awaiting_user' || plan.kind === 'fix' || plan.kind === 'checklist') putPlan(pl.planId, { plan: plan, op: plan.operation || null, kind: 'agent' });
         }, function () {});
       }
     }
@@ -1262,17 +1320,14 @@
       backend.call('action.preview', params).then(function (plan) {
         putPlan(plan.planId, { plan: plan, op: null, cardId: cid, kind: 'card' });
         setMode(cid, plan.status === 'ineligible' ? 'ineligible' : 'preview', { planId: plan.planId });
-      }, function () { setMode(cid, null); flash('Not available'); });
+      }, function () { setMode(cid, null); flash(OT.failWord('unavailableNow')); });
     }
     // Approve goes to the desktop shell's native dialog (shell.approvePlan); the page never approves by itself.
-    function approvePlan(planId, cid, choice) {
+    function approvePlan(planId, cid) {
       if (cid) setMode(cid, 'running', { planId: planId });
       putPlan(planId, { approving: true });
       putPlan(planId, { approveError: null, approveCause: null });
-      // M9 §5.2: a script's restore-point and output choices are made in the native dialog; only the browser demo's
-      // simulated dialog takes them (and the read-to-the-end and tick) from the card.
       var params = { planId: planId };
-      if (choice && isFixture) { params.options = { restorePoint: !!choice.restorePoint, shareOutput: !!choice.shareOutput }; params.ticked = true; params.readToEnd = true; }
       // §8: approved | declined | expired | stale | unavailable | error.
       backend.call('shell.approvePlan', params).then(function (r) { onApproval(planId, cid, r || {}); }, function () { onApproval(planId, cid, { status: 'error' }); });
     }
@@ -1289,7 +1344,7 @@
           if (cid) setMode(cid, 'preview', { planId: planId });
           return;
         }
-        flash(r.status === 'expired' ? 'Expired' : 'Updated');
+        flash(OT.failWord('planExpired'));
         if (next === 'repreview') previewAction(card, plan.actionId, plan.targetRef && plan.targetRef.evidenceId);
         else if (next === 'undo') { putPlan(planId, { closed: true }); undoOperation({ operationId: plan.undoOf }); }
         else putPlan(planId, { closed: true });
@@ -1320,7 +1375,7 @@
       backend.call('action.undo', up).then(function (plan) {
         delete undoing.current[op.operationId];
         putPlan(plan.planId, { plan: plan, op: null, kind: 'undo' });
-      }, function () { delete undoing.current[op.operationId]; flash('Not available'); });
+      }, function () { delete undoing.current[op.operationId]; flash(OT.failWord('unavailableNow')); });
     }
     function refreshOperation(operationId) {
       backend.call('operation.get', { operationId: operationId }).then(function (op) { if (plansRef.current[op.planId]) putPlan(op.planId, { op: op }); }, function () {});
@@ -1330,7 +1385,126 @@
     function stopOperation(planId, op) {
       if (!op || !op.operationId) return;
       putPlan(planId, { stopping: true });
-      backend.call('operation.stop', { operationId: op.operationId }).catch(function () { putPlan(planId, { stopping: false }); flash('Not available'); });
+      backend.call('operation.stop', { operationId: op.operationId }).catch(function () { putPlan(planId, { stopping: false }); flash(OT.failWord('stopFailed')); });
+    }
+    /* ---------- m9 §21 phase 4: checklists (design v106 PlanChecklist) ---------- */
+    // operation.state of a checklist: the state (and a step's) at once; the event carries no output or signature, so the
+    // operation is read again (operation.get) on every step change and at the end. An undo plan's end refreshes the original.
+    function onChecklistOp(os) {
+      var e = plansRef.current[os.planId] || {}, prevOp = e.op || {}, osteps = prevOp.steps;
+      if (os.step) osteps = (osteps || []).filter(function (x) { return x.n !== os.step.n; }).concat([Object.assign({}, (osteps || []).filter(function (x) { return x.n === os.step.n; })[0], os.step)])
+        .sort(function (a, b) { return a.n - b.n; });
+      // §21 P4: adminSession (prompt | window) while the helper's session opens; every event says it (absent: not opening).
+      putPlan(os.planId, { op: Object.assign({}, prevOp, { operationId: os.operationId, planId: os.planId, state: os.state, steps: osteps, adminSession: os.adminSession || undefined }), progress: os.progress || null });
+      if (!os.step && !CL_END[os.state] && os.state !== 'paused') return;
+      backend.call('operation.get', { operationId: os.operationId }).then(function (op) {
+        var cur = plansRef.current[os.planId] || {};
+        // An older read never replaces a newer state the events already showed.
+        if (cur.op && CL_END[cur.op.state] && !CL_END[op.state]) return;
+        putPlan(os.planId, CL_END[op.state] ? { op: op, stopping: false } : { op: op });
+        var up = cur.plan;
+        if (CL_END[op.state] && up && up.undoOf) refreshOperation(up.undoOf);
+      }, function () {});
+    }
+    // Run: shell.approvePlan {planId, ticked, restorePoint} (PlanChecklist onApprove(tickedIndexes, {restorePoint})).
+    function approveChecklist(planId, tickedIdx, opts) {
+      var e = plansRef.current[planId] || {};
+      if (e.approving) return;
+      var params = CL.approvalParams(planId, (e.plan && e.plan.steps) || [], tickedIdx, opts);
+      putPlan(planId, { approving: true, approveError: null, approveCause: null, blockedAt: null, ticked: params.ticked });
+      backend.call('shell.approvePlan', params).then(function (r) { onChecklistApproval(planId, r || {}); }, function () { onChecklistApproval(planId, { status: 'error' }); });
+    }
+    function onChecklistApproval(planId, r) {
+      if (r.status === 'approved' || r.status === 'stale' || r.status === 'expired') { onApproval(planId, null, r); return; }
+      var why = CL.approvalError(r);
+      putPlan(planId, { approving: false, approveError: why.error, approveCause: why.errorCause, blockedAt: why.blockedAt });
+    }
+    // Needs you: Run it anyway… (§21 review D4, Design v109) asks the shell for its native "Run this program anyway?" window
+    // (shell.runAnyway); only that window's Run anyway goes on with the paused step (an administrator step: the helper's own
+    // window). While it is open both buttons wait (confirmingRunAnyway). Cancel keeps the plan paused. Stop the plan is operation.stop.
+    function continueOperation(planId, op) {
+      if (!op || !op.operationId) return;
+      var e = plansRef.current[planId] || {};
+      if (e.confirmingRunAnyway) return;
+      putPlan(planId, { confirmingRunAnyway: true });
+      backend.call('shell.runAnyway', { operationId: op.operationId }).then(function (r) {
+        putPlan(planId, r && r.operation && r.operation.operationId ? { confirmingRunAnyway: false, op: r.operation } : { confirmingRunAnyway: false });
+        if (!r || (r.status !== 'continued' && r.status !== 'cancelled')) { flash(OT.failWord('unavailableNow')); refreshOperation(op.operationId); }
+      }, function () { putPlan(planId, { confirmingRunAnyway: false }); flash(OT.failWord('unavailableNow')); refreshOperation(op.operationId); });
+    }
+    // PlanChecklist props for a checklist entry (checklist.js checklistView). extra: inCard, onClose, onDecline, onChangeRequest,
+    // onAskAgain, key, className.
+    function checklistProps(e, extra) {
+      var pl = e.plan, v = CL.checklistView(pl, e.op, e), who = FIX.requesterName(pl, task);
+      return Object.assign({ title: v.title, reason: v.reason, requestedBy: who, ai: v.by || who, steps: v.steps, state: v.state,
+        restorePoint: v.restorePoint, restorePointState: v.restorePointState, restorePointAt: v.restorePointAt, idBase: 'cl-' + e.planId,
+        adminWindow: v.adminWindow, nothingRan: v.nothingRan,
+        error: e.approveError || null, errorCause: e.approveCause || null, stopping: !!e.stopping, confirmingRunAnyway: !!e.confirmingRunAnyway,
+        onApprove: function (idx, opts) { approveChecklist(e.planId, idx, opts); },
+        onDecline: function () { declinePlan(e.planId); },
+        onStop: function () { stopOperation(e.planId, e.op); },
+        onRunAnyway: function () { continueOperation(e.planId, e.op); },
+        onUndoStep: function (i) { if (v.steps[i]) undoOperation(e.op, [v.steps[i].n]); },
+        onUndoAll: function () { undoOperation(e.op); } }, extra || {});
+    }
+    /* m9 §20.7, §20.11: removing files (files.recycle) and programs (program.uninstall), design v106 (js/removal.js). One
+       set of props for the card (FixPanel recycle | uninstall) and beside the chat (an assistant's plan, a put back, a Try
+       again); extra: inCard, onClose. */
+    function removalProps(e, extra) {
+      var RM = OT.removal, pl = e.plan, op = e.op, loc = RM.localeOf(backend), who = FIX.requesterName(pl, task);
+      var why = pl.why && typeof pl.why === 'object' ? pl.why : pl.why ? { text: String(pl.why) } : null;
+      // errorCause / error: why the approval couldn't start (fix-plan.js approvalError), in the removal card's own words (v107).
+      var base = { from: (why && why.by) || who || undefined, requestedBy: who, reason: why && why.text, locale: loc, waiting: !!e.approving,
+        errorCause: e.approveCause || undefined, error: e.approveError || undefined,
+        onApprove: function () { approveInCard(e.planId); }, onDecline: function () { declinePlan(e.planId); } };
+      // A plan that no longer waits (cancelled): its one button reads Close and closes the card.
+      var closeOnly = e.approveCause === 'cancelled' && !op;
+      if (RM.isRecycle(pl)) {
+        var entries = Object.keys(plans).map(function (k) { return Object.assign({ planId: k }, plans[k]); });
+        var v = RM.recycleView(pl, op, { locale: loc, putting: op && op.operationId ? RM.puttingFor(entries, op.operationId) : null });
+        var mine = v.kind === 'recycle' && RM.opEnded(op);
+        return Object.assign(base, v, {
+          onShow: function (i) { revealItem(e.planId, v.items[i].n); },
+          onPutBack: mine ? function (i) { putBack(op, v.items[i].n); } : null,
+          onPutBackAll: mine ? function () { putBack(op, null); } : null,
+          onRetry: mine ? function () { retryRemoval(e); } : null }, extra || {}, closeOnly ? { onDecline: (extra && extra.onClose) || null } : {});
+      }
+      return Object.assign(base, RM.uninstallView(pl, op, { locale: loc }), {
+        stopping: !!e.stopping, onStopWaiting: function () { stopOperation(e.planId, op); },
+        checking: !!e.checking, onCheckAgain: function () { recheckRemoval(e); },
+        // Still installed: a new plan for the same program (the host resolves it again from the evidence).
+        onRetry: pl.targetRef && op ? function () { retryRemoval(e); } : null }, extra || {}, closeOnly ? { onDecline: (extra && extra.onClose) || null } : {});
+    }
+    // Show in File Explorer (the shell's reveal bridge): the page names only the plan and the item's number.
+    function revealItem(planId, n) {
+      var no = function () { flash(OT.failWord('unavailableNow')); };
+      backend.call('shell.revealItem', { planId: planId, n: 1, item: n }).then(function (r) { if (!r || r.status !== 'opened') no(); }, no);
+    }
+    // Put back (one item) and Put all back (n null): action.undo {operationId, items?}, a plan of its own beside the chat.
+    // A refused one shows on the original's items (its operation's event), so its plan isn't shown.
+    function putBack(op, n) {
+      var key = op.operationId + ':' + (n == null ? 'all' : n);
+      if (undoing.current[key]) return;
+      undoing.current[key] = true;
+      backend.call('action.undo', OT.removal.putBackParams(uuid(), op.operationId, n)).then(function (plan) {
+        delete undoing.current[key];
+        putPlan(plan.planId, { plan: plan, op: null, kind: 'undo', closed: plan.status === 'ineligible' });
+        refreshOperation(op.operationId);
+      }, function () { delete undoing.current[key]; flash(OT.failWord('unavailableNow')); });
+    }
+    // Try again (action.preview {retryOf}): the items not moved, or the program still installed (the host resolves it again
+    // from the evidence the earlier plan named, with or without a report).
+    function retryRemoval(e) {
+      var pl = e.plan, q = { idempotencyKey: uuid(), actionId: pl.actionId, retryOf: e.op.operationId };
+      backend.call('action.preview', q).then(function (plan) { putPlan(plan.planId, { plan: plan, op: null, kind: 'undo' }); },
+        function () { flash(OT.failWord('unavailableNow')); });
+    }
+    // Check again on an uninstall Optimus stopped waiting for: operation.recheck reads the registration once.
+    function recheckRemoval(e) {
+      if (!e.op || (plansRef.current[e.planId] || {}).checking) return;
+      putPlan(e.planId, { checking: true });
+      backend.call('operation.recheck', { operationId: e.op.operationId }).then(function (op) { putPlan(e.planId, { op: op, checking: false }); },
+        function () { putPlan(e.planId, { checking: false }); flash(OT.failWord('unavailableNow')); });
     }
     // The approval card for any change (entry: { planId, plan, op, approving, approveError, approveCause, stopping }).
     // design ApprovalCard (v53): a fix with its steps, a single change as one step (fix-plan.js planView); waiting while
@@ -1344,7 +1518,7 @@
     function planCardProps(e, extra) {
       extra = extra || {};
       var pl = e.plan, single = pl.kind !== 'fix';
-      var v = FIX.planView(pl, e.op, extra.manualUri || null, { progress: e.progress, guide: extra.guide || null, recheck: e.recheck || null, title: extra.guideTitle || null,
+      var v = FIX.planView(pl, e.op, extra.manualUri || null, { progress: e.progress, guide: extra.guide || null, recheck: e.recheck || null, title: extra.guideTitle || null, released: adminReleased(),
         settingsPath: extra.settingsPath || null, task: task });
       // A long single operation reports progress and can be stopped (the host's provider tools and long flags).
       var long = single && (pl.kind === 'provider' || (pl.flags || []).indexOf('long') >= 0);
@@ -1354,7 +1528,8 @@
       var planSettings = extra.onPlanSettings || openSettings;
       var props = Object.assign({ title: pl.undoOf ? 'Undo' : pl.title || (v.steps[0] && v.steps[0].label) || 'Change',
         requestedBy: FIX.requesterName(pl, task),
-        reason: why && why.text, from: why && why.by, steps: v.steps, state: state, blockedWhy: v.blockedWhy,
+        // design v93: a helper failure's sentence once in the can't-run banner (adminFail, plain).
+        reason: why && why.text, from: why && why.by, steps: v.steps, state: state, blockedWhy: v.adminFail ? OT.adminFail(v.adminFail, 'plain', why && why.by) : v.blockedWhy,
         onOpenPlanSettings: v.planSettingsUri ? function () { planSettings(v.planSettingsUri); } : null,
         waiting: !!e.approving, error: e.approveError || null, errorCause: e.approveCause || null, stopping: !!e.stopping,
         onApprove: function () { approvePlan(e.planId, null); },
@@ -1388,33 +1563,9 @@
       if (e.approveCause === 'cancelled') props.onDecline = props.onClose || null;
       return props;
     }
-    // M9 §5: the script approval card (entry: { planId, plan, op, progress, approving, approveError, stopping, view, transcript }).
-    function scriptCardProps(e, extra) {
-      var pl = e.plan, v = FIX.scriptView(pl, e.op, e.progress), who = FIX.requesterName(pl, task);
-      // An approval that couldn't start keeps the card waiting; a plan that no longer waits closes on Decline.
-      if ((e.approveCause || e.approveError) && !e.op) v.state = 'awaiting';
-      var close = e.approveCause === 'cancelled' && extra && extra.onClose;
-      return Object.assign(v, { title: pl.title || 'Script', requestedBy: who, from: who, reason: pl.why && pl.why.text,
-        waiting: !!e.approving, error: e.approveError || null, errorCause: e.approveCause || null, stopping: !!e.stopping,
-        transcript: e.transcript ? e.transcript.text : '', transcriptCut: !!(e.transcript && e.transcript.truncated),
-        view: e.view || null, onView: function (x) { putPlan(e.planId, { view: x }); if (x === 'transcript') loadTranscript(e.planId, e.op); },
-        onApprove: function (choice) { approvePlan(e.planId, null, choice); },
-        onDecline: close || function () { declinePlan(e.planId); }, onStop: function () { stopOperation(e.planId, e.op); } }, extra || {});
-    }
-    // operation.transcript (desktop): the captured output, read-only; read again each time it is opened.
-    function loadTranscript(planId, op) {
-      if (!op || !op.operationId) return;
-      backend.call('operation.transcript', { operationId: op.operationId }).then(function (r) { putPlan(planId, { transcript: r || { text: '', truncated: false } }); },
-        function () { flash('Not available'); });
-    }
-    // Activity's Transcript on a run row: the script's card comes back with its transcript open.
-    function showTranscript(planId) {
-      var e = plansRef.current[planId]; if (!e) return;
-      putPlan(planId, { closed: false, view: 'transcript' }); loadTranscript(planId, e.op);
-    }
     function checkOperation(entry) {
       if (!entry || !entry.op) return;
-      backend.call('operation.get', { operationId: entry.op.operationId }).then(function (op) { putPlan(op.planId, { op: op }); }, function () { flash('Not available'); });
+      backend.call('operation.get', { operationId: entry.op.operationId }).then(function (op) { putPlan(op.planId, { op: op }); }, function () { flash(OT.failWord('unavailableNow')); });
     }
     // Check again (a guided task, or a report-only result): manual.recheck rereads the finding, the button reads Checking…
     // meanwhile. A guided task that is fixed → the Verified card with its steps done; not yet → the guided note's "Checked
@@ -1427,7 +1578,7 @@
         var status = r && r.status;
         if (!FIX.isGuided(e.plan)) { putPlan(e.planId, { checking: false, reportRecheck: FIX.recheckWord(status) }); return; }
         putPlan(e.planId, status === 'verified_by_rescan' ? { checking: false, recheck: status } : { checking: false, stillSame: true });
-      }, function () { putPlan(e.planId, { checking: false }); flash('Not available'); });
+      }, function () { putPlan(e.planId, { checking: false }); flash(OT.failWord('unavailableNow')); });
     }
     // One card at a time opens full width (Why, steps, preview, ask); closing returns to the grid.
     function setFocusPart(cid, part, on) {
@@ -1453,12 +1604,14 @@
       if (o === 'Intended') { ignoreAs(curCard, 'intended'); return; }
       if (o !== 'Ask about this') setFocus(function (f) { return { cid: cid, main: f.cid === cid && f.main, why: f.why, ask: f.ask }; });
       if (o === 'Open settings') { openSettings(curSettings); return; }
+      // m9 §21 P6: the AI's explanation or guide, in the card.
+      if (o === 'Explain' || o === 'Show me how') { showAiPanel(cid, o === 'Explain' ? 'explain' : 'guide'); return; }
       if (DEFENDER_OPTIONS[o]) { previewAction(curCard, DEFENDER_OPTIONS[o]); return; }
       // Design v59: a guided finding's steps are the guided approval card (the host's manual.open plan), never a mode of
       // the card itself.
       if (o === 'View steps') previewAction(curCard, 'manual.open');
       // A preview is always built by the backend (a plan); without an action there is nothing to preview.
-      else if (o === 'Preview change') { if (curCard.actionId) previewAction(curCard, curCard.actionId); else if (curCard.guide) previewAction(curCard, 'manual.open'); else flash('Not available'); }
+      else if (o === 'Preview change') { if (curCard.actionId) previewAction(curCard, curCard.actionId); else if (curCard.guide) previewAction(curCard, 'manual.open'); else flash(OT.failWord('unavailableNow')); }
       else if (o === 'Ask about this') { setFocusPart(cid, 'ask', true); setAskToken(function (t) { return { cid: cid, n: t.n + 1 }; }); }
       else if (OPTION_IDS[o]) leave(cid, OPTION_IDS[o]);
     }
@@ -1469,19 +1622,25 @@
     // otherwise the current task only when it is the chosen AI's, else a new task for the chosen AI (OT.askTarget).
     function agentAsk(text, cardId, t, extra) {
       var rep = reportRef.current, pending = Object.assign({ text: text, cardId: cardId }, extra);
-      var isFix = !!(extra && extra.intent === 'fix');
+      var isFix = !!(extra && extra.intent === 'fix'), isLook = !!(extra && extra.intent === 'first_look'), isRecheck = !!(extra && extra.intent === 'recheck');
       var target = OT.askTarget({ given: t || null, current: liveTask.current, chosenKind: connRef.current.kind, reportId: rep && rep.reportId });
       if (target.start) { startTask({ kind: target.start, pending: pending }); return; }
       if (!target.task) return;
       t = target.task;
       // Only an answer still on its way holds the next question; a failed one doesn't.
       // Only this task's unanswered question holds the next one (another task's never does).
-      if (answersRef.current.some(function (a) { return a.taskId === t.taskId && a.text == null && !a.failedTurn; })) { flash('One moment'); return; }
+      if (answersRef.current.some(function (a) { return a.taskId === t.taskId && a.text == null && !a.failedTurn; })) {
+        if (extra && extra.kept) setRestore({ text: extra.kept, token: Date.now() });   // §19.1: the kept words go back in the box
+        flash(OT.failWord('wait')); return;
+      }
       var id = uuid();
       // m5 §9: every question from the box is a panel of its own, newest on top.
       setAnswers(function (list) { return list.concat([Object.assign({ id: id, q: text || null, cardId: cardId || null, taskId: t.taskId, turnId: null, text: null, busy: 'Thinking…', reportId: rep ? rep.reportId : null, at: new Date().toISOString() }, extra, isFix ? { fix: true } : null)]).slice(-KEEP_ANSWERS); });
       var params = { idempotencyKey: uuid(), taskId: t.taskId };
-      if (text || !isFix) params.text = text;
+      if (text || (!isFix && !isLook && !isRecheck)) params.text = text;
+      if (isRecheck) params.intent = 'recheck';   // m9 §21 P6: the guide's Check again (no text)
+      // m9 §20.5: the first look is a host intent; the host writes the request, text is only the user's own words.
+      if (isLook) params.intent = 'first_look';
       if (cardId) params.cardId = cardId;
       // m9 §17.3: Fix for me (intent fix; text optional), "Change something…" (revise: the plan it replaces).
       if (isFix) { params.intent = 'fix'; if (extra.revise) params.revise = extra.revise; }
@@ -1496,9 +1655,9 @@
         // The answer to a task that is no longer the current one: nothing to show or offer.
         if (!isCurrentTask(t.taskId)) { drop(); return; }
         // m9 §17.3: a refused fix ask changes nothing: busy says so; anything else re-reads the cards (their fix as it is).
-        if (isFix && !taskEnded(err)) {
+        if ((isFix || isRecheck) && !taskEnded(err)) {
           drop();
-          if (err && err.code === -32013 && err.data && err.data.reason === 'busy') flash('One moment'); else refreshDeck();
+          if (err && err.code === -32013 && err.data && err.data.reason === 'busy') flash(OT.failWord('wait')); else refreshDeck();
           return;
         }
         // The task ended (expired, stopped, budget used, failed): a fresh one with the same question.
@@ -1517,9 +1676,12 @@
       var rep = reportRef.current;
       if (!g || !rep) return;
       // A typed question that can't go now goes back in the box, so nothing typed is lost.
-      var giveBack = function () { if (g.pending && !g.pending.cardId && !g.pending.scan) setRestore({ text: g.pending.text, token: Date.now() }); };
+      var giveBack = function () {
+        if (g.pending && g.pending.kept) setRestore({ text: g.pending.kept, token: Date.now() });   // §19.1: the kept words
+        else if (g.pending && !g.pending.cardId && !g.pending.scan) setRestore({ text: g.pending.text, token: Date.now() });
+      };
       // One start at a time for an AI; a start for an AI the user has switched away from doesn't hold the new one's.
-      if (starting.current && starting.current.kind === g.kind) { giveBack(); flash('One moment'); return; }
+      if (starting.current && starting.current.kind === g.kind) { giveBack(); flash(OT.failWord('wait')); return; }
       var params = { idempotencyKey: uuid(), goal: (g.pending && g.pending.text) || 'Review my report', recipientKind: g.kind,
         scope: { reportId: rep.reportId, findingIds: null } };
       if (g.grant) params.grant = g.grant;
@@ -1541,7 +1703,7 @@
           if (OT.staleStart(g, t, connRef.current.kind)) { backend.call('agent.stop', { taskId: t.taskId }).catch(function () {}); giveBack(); return; }
           attachTask(t, []);
           if (g.grant) setGrant(null);
-          if (g.pending && g.pending.scan) firstScan(t);
+          if (g.pending && g.pending.scan) firstScan(t, g.pending.kept || null);
           else if (g.pending) agentAsk(g.pending.text, g.pending.cardId, t, g.pending.context ? { context: g.pending.context }
             : g.pending.intent ? { intent: g.pending.intent, revise: g.pending.revise || undefined } : undefined);
           else if (isMcpKind(g.kind) && !headless) setShowActivity(true);
@@ -1557,7 +1719,7 @@
           }
           if (g.grant) setGrant(function (x) { return x && Object.assign({}, x, { busy: false }); });
           giveBack();
-          flash('Not started');
+          flash(OT.failWord('startFailed'));
         });
       };
       // An in-app or headless start waits for the chosen AI's save (the host refuses an AI not saved as chosen).
@@ -1565,20 +1727,23 @@
     }
     // First-connect scan (m5 §6, stage aiscan): once per newly connected kind, right after its grant; Skip leaves it running.
     var scanBack = React.useRef('main');
-    function firstScan(t) {
+    // m9 §20.5 (§19.1): with kept words, the first look and the user's question are one run; the answer is titled with the
+    // question (design v89: with "With <AI>'s first look at your PC" under it) and counts as that AI's first look.
+    function firstScan(t, keptWords) {
       markScanned(t.recipient.kind);
       scanBack.current = 'main';
       setShowActivity(false);
       setAnswers(function (list) { return list.filter(function (a) { return !a.scan; }); });
-      agentAsk(SCAN_PROMPT, null, t, { scan: true });
+      agentAsk(keptWords || '', null, t, keptWords ? { scan: true, intent: 'first_look', firstLook: true, q: keptWords, kept: keptWords } : { scan: true, intent: 'first_look', firstLook: true });
       go('aiscan');
     }
-    function offerFirstScan(kind) {
+    function offerFirstScan(kind, keptWords) {
       // Only ever for the AI chosen now (a first look offered before a later switch is not run).
-      if (!kind || kind !== connRef.current.kind || !fuRef.current || scannedKinds().indexOf(kind) >= 0) return;
+      if (!kind || kind !== connRef.current.kind || !fuRef.current || scannedKinds().indexOf(kind) >= 0) return false;
       var live = OT.askTarget({ current: liveTask.current, chosenKind: kind, reportId: fuRef.current.reportId }).task;
-      if (live) { firstScan(live); return; }
-      startTask({ kind: kind, pending: { text: SCAN_PROMPT, cardId: null, scan: true } });
+      if (live) { firstScan(live, keptWords); return true; }
+      startTask({ kind: kind, pending: keptWords ? { text: keptWords, cardId: null, scan: true, kept: keptWords } : { text: '', cardId: null, scan: true } });
+      return true;
     }
     // m5 §8: Stop ends only the running answer (turn or headless run); the task and its permissions stay.
     // forTask: the task whose run to stop (a card's fix names its own, card.fix.taskId); else the current task.
@@ -1593,7 +1758,7 @@
       // cancelled:false: nothing was running any more (the answer was already on its way); keep the entry for it.
       backend.call('agent.cancel', { taskId: t.taskId }).then(function (r) { if (r && r.cancelled) clear(); }, function (err) {
         if (!isCurrentTask(t.taskId)) return;
-        if (err && err.code === -32001) clear(); else flash(notSupported(err) ? 'Not available' : 'Not stopped');
+        if (err && err.code === -32001) clear(); else flash(OT.failWord(notSupported(err) ? 'stopUnsupported' : 'stopFailed'));
       });
     }
     /* ---------- m5 §9: answer panels and History ---------- */
@@ -1616,7 +1781,7 @@
     // (agentAsk starts a fresh one if it ended), or an earlier task that is still active; otherwise the usual way.
     function followUp(a, q) {
       if (!task || a.taskId === task.taskId) { agentAsk(q, null); return; }
-      if (runInProgress) { flash('One moment'); return; }
+      if (runInProgress) { flash(OT.failWord('wait')); return; }
       backend.call('agent.get', { taskId: a.taskId }).then(function (t) {
         var rep = reportRef.current;
         var fits = !!OT.askTarget({ current: t, chosenKind: connRef.current.kind, reportId: rep && rep.reportId }).task;
@@ -1629,7 +1794,7 @@
     function stopTask() {
       if (!task) return;
       var tid = task.taskId;
-      backend.call('agent.stop', { taskId: tid }).then(mergeTask, function () { if (isCurrentTask(tid)) flash('Not stopped'); });
+      backend.call('agent.stop', { taskId: tid }).then(mergeTask, function () { if (isCurrentTask(tid)) flash(OT.failWord('stopFailed')); });
     }
     function decidePairing(approve) {
       var pr = pairing || (connect && connect.pairingId ? { pairingId: connect.pairingId, client: null } : null);
@@ -1638,7 +1803,7 @@
       setPairBusy(true);
       backend.call('agent.approvePairing', { pairingId: pr.pairingId, approve: approve }).then(function (r) {
         setPairBusy(false); setPairing(null); loadProviders();
-        if (r.status !== 'approved') { flash('Denied'); setConnect(function (c) { return c ? Object.assign({}, c, { phase: 'register', code: null, pairingId: null }) : c; }); return; }
+        if (r.status !== 'approved') { flash(OT.failWord('pairDenied')); setConnect(function (c) { return c ? Object.assign({}, c, { phase: 'register', code: null, pairingId: null }) : c; }); return; }
         if (kind) pairedIds.current[kind] = r.pairingId;
         setGrant({ kind: kind, pairingId: r.pairingId });
         var label = aiName(kind, providers[kind] && providers[kind].label) || 'Claude';
@@ -1654,8 +1819,8 @@
           setPairing(function (cur) { return cur && cur.pairingId === pr.pairingId ? null : cur; });
           setConnect(function (c) { return c && c.pairingId === pr.pairingId ? Object.assign({}, c, { phase: 'register', code: null, pairingId: null }) : c; });
           loadProviders();
-          flash(/expired/.test(reason) ? 'Expired' : 'Updated');
-        } else flash('Not saved');
+          flash(OT.failWord(/expired/.test(reason) ? 'pairExpired' : 'pairChanged'));
+        } else flash(OT.failWord('pairFailed'));
       });
     }
     // Any citation chip opens a small evidence card: report evidence straight away, the AI's own measurements from its
@@ -1703,6 +1868,8 @@
     }
     function ask(cid, text) {
       var route = routeAsk(askState);
+      // m9 §20.2: a short yes on a card is a fix request bound to that card (the words go as its text).
+      if (route === 'agent' && typedYes(text)) { fixAsk(cid, text); return; }
       if (route === 'agent') { agentAsk(text, cid); return; }
       if (route !== 'local') offerAction(askState);
       respond({ scope: 'card', cardId: cid, text: text }).then(function (res) { if (res.stale) setAskRestore({ text: text, token: Date.now(), cid: cid }); });
@@ -1717,10 +1884,27 @@
         showPanel(id);
       }, function () { submitMain(text, true); });
     }
-    function submitMain(text, noGuide) {
+    // m9 §20.5 (§19.1): the box's Enter while there is no report or a scan runs (design v89 `onQueue`): the one kept
+    // message (typing again and Enter replaces it; × sends ''). With no report and no scan running the words also start
+    // the scan with their intent, as before; a pure scan command starts it and is not kept.
+    function queueMain(text) {
+      if (!text) { setKept(null); return; }
+      var scanning = stage.id === 'scanning' || busy.current || !!(scanRef.current && !scanRef.current.handled);
+      if (scanning) {
+        if (pureScanCommand(text)) { setKept(null); clearBox(); flash('A scan is running'); return; }
+        setKept(text); return;
+      }
+      if (report && stage.id === 'main') { clearBox(); submitMain(text); return; }
+      if (isLocal && OT.isAppQuestion(text)) { clearBox(); guideAnswer(text); return; }
+      if (pureScanCommand(text)) { setKept(null); keptScan.current = null; clearBox(); }
+      else { setKept(text); keptScan.current = text; }
+      runAudit(text, routeIntent(text));
+    }
+    // asQuestion: kept words sent once the report exists (never a new scan, whatever they say).
+    function submitMain(text, noGuide, asQuestion) {
       if (!noGuide && isLocal && OT.isAppQuestion(text)) { guideAnswer(text); return; }
       // With a report, free text is a reply or a question about it. Starters, "scan…", and anything before a report scan.
-      if (stage.id !== 'main' || !report || FULL_AUDIT.test(text) || starterHit(text)) { runAudit(text, routeIntent(text)); return; }
+      if (!asQuestion && (stage.id !== 'main' || !report || FULL_AUDIT.test(text) || starterHit(text))) { runAudit(text, routeIntent(text)); return; }
       var card = fu && fu.card;
       // "Do that for me" opens the exact preview; it never approves.
       if (DO_THAT.test(text)) {
@@ -1753,12 +1937,12 @@
       if (isMcpKind(k)) { if (READY_ROWS[st.row] || st.row === 'waiting') setSummary('continue'); else offerAction(st); return; }
       if (!st.usable) { offerAction(st); return; }
       setSummary('loading');
-      backend.call('review.preview', { recipientKind: k, reportId: report.reportId }).then(function (v) { setSummary({ preview: v }); }, function () { setSummary(null); flash('Not available'); });
+      backend.call('review.preview', { recipientKind: k, reportId: report.reportId }).then(function (v) { setSummary({ preview: v }); }, function () { setSummary(null); flash(OT.failWord('unavailableNow')); });
     }
     function share() {
       var v = summary && summary.preview; if (!v) return;
       setSummary('loading');
-      backend.call('review.submit', { idempotencyKey: uuid(), previewId: v.previewId }).then(function (r) { setSummary(r.lines || []); }, function () { setSummary(null); flash('Not available'); });
+      backend.call('review.submit', { idempotencyKey: uuid(), previewId: v.previewId }).then(function (r) { setSummary(r.lines || []); }, function () { setSummary(null); flash(OT.failWord('unavailableNow')); });
     }
     React.useEffect(function () {
       if (pendingSummary.current && stage.id === 'main' && !stage.leaving && report) { pendingSummary.current = false; requestSummary(); }
@@ -1769,6 +1953,34 @@
       if (stage.id !== 'main' || stage.leaving || conn.value === 'local' || conn.value === 'later') return;
       if (gateTo(conn.kind, 'main').stage === PERM_STAGE) openPermissions('main');
     }, [stage.id, stage.leaving, conn.kind, perm]);
+    // m9 §20.5 (§19.1): waits while the permissions page is due to come first.
+    function permsFirst() { return !(conn.value === 'local' || conn.value === 'later') && gateTo(conn.kind, 'main').stage === PERM_STAGE; }
+    // The scan starts by itself once first setup reaches the main page with no report and no scan running. Once: a scan
+    // the user stops is not started again, and a later start of the app with no report shows the empty box.
+    React.useEffect(function () {
+      if (autoScan.current !== 'pending' || stage.id !== 'main' || stage.leaving || permsFirst()) return;
+      autoScan.current = 'done';
+      if (reportRef.current || (scanRef.current && !scanRef.current.handled) || busy.current || bench.active) return;
+      runAudit('Full scan', 'audit.full');
+    }, [stage.id, stage.leaving, perm]);
+    // A finished scan's report is on screen: the chosen, connected AI's first look when it is due, with the kept words as
+    // its first question in the same run; first look done: the kept words are an ordinary question. Local only: they rank
+    // the suggestions (unless the scan was started with exactly them, which ranked already). An AI chosen but not
+    // connected, or a stopped or failed scan: the words stay in the box, no longer kept.
+    React.useEffect(function () {
+      var rid = arrival.current;
+      if (!rid || stage.id !== 'main' || stage.leaving || !report || report.reportId !== rid || permsFirst()) return;
+      arrival.current = null;
+      var words = keptRef.current, ranked = !!words && words === keptScan.current;
+      setKept(null); keptScan.current = null;
+      var kind = connRef.current.kind;
+      if (inApp && kind) {
+        if (offerFirstScan(kind, words)) { if (words) clearBox(); return; }
+        if (words) { clearBox(); submitMain(words, true, true); }
+        return;
+      }
+      if (words && isLocal) { clearBox(); if (!ranked) submitMain(words, true, true); }
+    }, [stage.id, stage.leaving, reportKey, perm]);
 
     /* ---------- login and setup ---------- */
     // Committing a connection: a different recipient revokes the current task; drafts and the report stay.
@@ -1802,7 +2014,7 @@
       if (c.kind !== prevKind && summary && summary.preview) setSummary(null);
       // The save goes first; the new AI's first look starts only once the host has it as the chosen one.
       var saved = saveChoice(c, 'use');
-      saved.then(function () { if (c.kind) loadPermissions(); }, function () { flash('Not saved'); });
+      saved.then(function () { if (c.kind) loadPermissions(); }, function () { flash(OT.failWord('saveFailed')); });
       if (summary === 'connect' && c.kind) { pendingSummary.current = true; setSummary(null); }
       if (next === 'main') loadStarters();
       // M9 §1.4: an AI whose permissions were never set shows the page first; Back and Continue lead on to `next`.
@@ -1833,13 +2045,13 @@
       if (commit && e0 && e0.status === 'connected') { commitProvider({ value: 'chatgpt', label: e0.label || 'ChatGPT', kind: kind }, true); return Promise.resolve(e0); }
       if (commit) setConnect({ tile: 'chatgpt', kind: kind, phase: 'key' });
       return backend.call('provider.connect', { kind: kind }).then(function (e) { mergeProvider(e); return e; },
-        function () { if (commit) setConnect(null); flash('Offline'); return null; });
+        function () { if (commit) setConnect(null); flash(OT.failWord('offline')); return null; });
     }
     var signInEntry = providers.chatgpt_plan;
     React.useEffect(function () {
       if (!connect || connect.kind !== 'chatgpt_plan' || !signInEntry) return;
       if (signInEntry.status === 'connected') commitProvider({ value: 'chatgpt', label: signInEntry.label || 'ChatGPT', kind: 'chatgpt_plan' }, true);
-      else if (signInEntry.status === 'error' || signInEntry.status === 'not_configured') { setConnect(null); flash(stateOf('chatgpt_plan').word || 'Not signed in'); }
+      else if (signInEntry.status === 'error' || signInEntry.status === 'not_configured') { setConnect(null); flash(stateOf('chatgpt_plan').word || OT.failWord('signin')); }
     }, [signInEntry && signInEntry.status, signInEntry && signInEntry.detail]);
     function apiAction(kind, commit) {
       if (kind === 'chatgpt_plan') return signInChatGpt(commit);
@@ -1854,14 +2066,14 @@
         if (e.failed) {
           // The key's check already moved the tile (provider.status); re-read it in case the event was missed.
           if (e.failed !== 'busy') loadProviders();
-          flash(KEY_FAIL[e.failed] || 'Not connected');
+          flash(keyFailWord(e.failed));
           return null;
         }
         mergeProvider(e);
-        if (e.status !== 'connected') { flash(stateOf(kind, e).word || 'Not set up'); return null; }
+        if (e.status !== 'connected') { flash(stateOf(kind, e).word || OT.failWord('nokey')); return null; }
         if (commit) commitProvider({ value: 'api', label: e.label, kind: kind }, true);
         return e;
-      }, function () { if (commit) setConnect(null); flash('Offline'); return null; });
+      }, function () { if (commit) setConnect(null); flash(OT.failWord('offline')); return null; });
     }
     function connectApi(kind) { apiAction(kind, true); }
     function disconnectKind(kind) {
@@ -1877,7 +2089,7 @@
           setAnswers(function (list) { return list.filter(function (a) { return a.taskId !== old || a.text != null || a.failedTurn; }); });
         }
         if (connRef.current.kind === kind) { setConn({ value: 'local', label: 'Local only', kind: null }); saveChoice({ value: 'local', label: 'Local only' }).catch(function () {}); }
-      }, function () { flash('Not saved'); });
+      }, function () { flash(OT.failWord('disconnectFailed')); });
     }
     function showCommandFor(kind) {
       setShowCmd(true);
@@ -1895,7 +2107,7 @@
         // The choice is only made on Continue (or an approved pairing); Back leaves the previous AI as it was.
         setConnect({ tile: tile, kind: kind, label: e.label || label, phase: 'register', command: reg.claude });
         if (pairing && CLIENT_KIND[pairing.client] === kind) setConnect(function (c) { return Object.assign({}, c, { phase: 'pairing', code: pairing.code, pairingId: pairing.pairingId }); });
-      }, function () { flash('Not connected'); });
+      }, function () { flash(OT.failWord('connectFailed')); });
     }
     // The shell runs one client check or change at a time; the page queues them instead of colliding ("busy").
     var clientChain = React.useRef(Promise.resolve());
@@ -1948,11 +2160,11 @@
       putClient(tile, { busy: 'Adding…', failed: null });
       clientCall('shell.registerClient', { client: client }).then(function (r) {
         putClient(tile, { busy: null });
-        if (r.status === 'added') { putClient(tile, { registered: 'yes' }); flash('Added'); }
-        else if (r.status === 'failed') flash('Not added');
+        if (r.status === 'added') { putClient(tile, { registered: 'yes' }); flash(OT.failWord('added')); }
+        else if (r.status === 'failed') flash(OT.failWord('addFailed'));
         else if (r.status === 'not_installed') putClient(tile, { installed: false });
         // cancelled: nothing changes
-      }, function () { putClient(tile, { busy: null }); flash('Not added'); });
+      }, function () { putClient(tile, { busy: null }); flash(OT.failWord('addFailed')); });
     }
     // Install and sign-in both finish in a window of their own: the tile re-checks every few seconds until they show.
     var installTimers = React.useRef({});
@@ -2040,14 +2252,43 @@
         text: verified && e.op.receipt ? e.op.receipt.text : (d.status === 'verified' || d.status === 'restored') && d.done ? d.done : d.title };
     }) : [];
     function cardOptions(card, finding) {
-      var o = (card.options || []).map(function (x) { return x === 'Ignore' && card.origin === 'ai' ? 'Hide' : x; }), extra = [];
+      // An AI check-up card says Hide (design AICheckup); a card the AI made keeps Ignore, as on every card (design v108 AIFoundCards).
+      var o = (card.options || []).map(function (x) { return x === 'Ignore' && card.origin === 'ai' && OT.checkupOf(card) ? 'Hide' : x; }), extra = [];
       var rule = finding ? finding.ruleId || '' : '';
       Object.keys(DEFENDER_OPTIONS).forEach(function (label) {
         var a = DEFENDER_OPTIONS[label], c = catalog[a];
         var fits = a === 'defender.update_signatures' ? card.actionId === a || rule === 'av.signatures_stale' : /^av\./.test(rule) || card.actionId === a;
         if (c && c.enabled && fits) extra.push(label);
       });
-      return o.length ? [o[0]].concat(extra, o.slice(1)) : extra;
+      var all = o.length ? [o[0]].concat(extra, o.slice(1)) : extra;
+      // m9 §21 P6, design v108 AIFoundCards: the AI's explanation (Explain opens FixPanel explain) and guide, when it put them
+      // on the card. found.next leads; the rest keep the order Explain, Show me how, Fix for me, Ask about this, Ignore, so
+      // Explain and Show me how stay together (InsightCard puts Fix for me right after them, or first with next = fix).
+      var ai = [];
+      if (card.explanation && card.explanation.text) ai.push('Explain');
+      if (card.aiGuide && (card.aiGuide.steps || []).length) ai.push('Show me how');
+      if (!ai.length) return all;
+      var next = card.found && card.found.next;
+      if (next === 'guide') ai.reverse();
+      return next === 'fix' ? all.slice(0, 1).concat(ai, all.slice(1)) : ai.concat(all);
+    }
+    // m9 §21 P6 (design v100 ExplainGuide): the AI's explanation or guide as the card's panel, when one is shown and no fix
+    // panel is.
+    function aiPanelProps(card, fixAvail) {
+      var cid = card.id, which = aiPanel[cid], ai = (card.found && card.found.by) || aiLabel || 'Claude';
+      var g = card.aiGuide && (card.aiGuide.steps || []).length ? card.aiGuide : null, ex = card.explanation && card.explanation.text ? card.explanation : null;
+      var close = function () { showAiPanel(cid, null); };
+      if (which === 'guide' && g) {
+        var checking = answers.some(function (a) { return a.cardId === cid && a.intent === 'recheck' && a.text == null && !a.failedTurn; });
+        var out = g.recheck && g.recheck.outcome;
+        return { state: 'guide', ai: ai, onClose: close, checking: checking, recheck: out === 'looks_fixed' ? 'gone' : out === 'still_happening' ? 'still' : undefined,
+          onCheckAgain: function () { guideRecheck(cid); },
+          guide: { title: g.title, intro: g.intro, steps: g.steps, idBase: 'gs-' + cid, onOpen: function (i) { var s = g.steps[i]; if (s && s.open) openPlace(s.open); } } };
+      }
+      if (which === 'explain' && ex) return { state: 'explain', ai: ai, text: ex.text, onClose: close,
+        onGuide: g ? function () { showAiPanel(cid, 'guide'); } : null,
+        onFix: fixAvail === 'yes' ? function () { close(); fixAsk(cid); } : null };
+      return null;
     }
     var openId = focus.cid && cards.some(function (c) { return c.id === focus.cid; }) &&
       (focus.main || (cardState[focus.cid] || {}).mode || focus.why[focus.cid] || focus.ask[focus.cid]) ? focus.cid : null;
@@ -2061,17 +2302,14 @@
       window.addEventListener('keydown', onKey);
       return function () { window.removeEventListener('keydown', onKey); };
     }, [canFold, peek, detailOpen, showActivity, sheet, menu]);
-    // m9 §17.3: a plan bound to a card on screen is shown inside that card (a script stays here: the card has no script view).
+    // m9 §17.3: a plan bound to a card on screen is shown inside that card.
     var deckIds = {}; cards.forEach(function (c) { deckIds[c.id] = true; });
-    var inCard = function (e) { return !!(e.plan && e.plan.cardId && deckIds[e.plan.cardId] && e.plan.kind !== 'script'); };
-    // A script a card on screen points to is always here (whatever read it first: a reload's operations, the card's plan read),
-    // until closed; a script reopened from Activity too.
-    var pointed = {}; cards.forEach(function (c) { if (c.fix && c.fix.planId) pointed[c.fix.planId] = true; });
+    // m9 §21: a card-bound checklist stays in its card in every state (card.fix: running while paused, finished when done).
+    var inCard = function (e) { return !!(e.plan && e.plan.cardId && deckIds[e.plan.cardId]); };
     var sidePlans = Object.keys(plans).map(function (k) { return Object.assign({ planId: k }, plans[k]); }).filter(function (e) {
-      if (e.plan && e.plan.kind === 'script' && (pointed[e.planId] || e.closed === false)) return !e.closed;
       return (e.kind === 'agent' || e.kind === 'undo') && e.plan && !e.closed && !inCard(e) && ((e.plan.status !== 'declined' && e.plan.status !== 'cancelled') || !!e.approveCause) &&
         // An expired fix stays until dismissed (it says so and offers Dismiss); other expired plans just go.
-        (e.plan.status !== 'expired' || (e.plan.kind === 'fix' && !e.plan.undoOf && !e.op));
+        (e.plan.status !== 'expired' || ((e.plan.kind === 'fix' || e.plan.kind === 'checklist') && !e.plan.undoOf && !e.op));
     });
     var cls = function (base) { return cx(base, stage.leaving ? 'ot-sink' : 'ot-enter'); };
     var id = stage.id, signedIn = id !== 'login' && id !== 'boot' && id !== PERM_STAGE;
@@ -2129,8 +2367,8 @@
     }
     // The manual layout's Copy: the command to the clipboard (Copied once it is there).
     function copyCommand(text) {
-      var fail = function () { flash('Copy failed'); throw new Error('copy'); };
-      try { return navigator.clipboard.writeText(text || '').then(null, fail); } catch (e) { flash('Copy failed'); return Promise.reject(e); }
+      var fail = function () { flash(OT.failWord('copyFailed')); throw new Error('copy'); };
+      try { return navigator.clipboard.writeText(text || '').then(null, fail); } catch (e) { flash(OT.failWord('copyFailed')); return Promise.reject(e); }
     }
     var waitKind = id === 'login' ? (connect && connect.kind) : detailOpen ? pillKind : null;
     var waitEntry = waitKind ? providers[waitKind] : null;
@@ -2159,29 +2397,41 @@
       }
       return tev.current[id] || null;
     }
-    // A failed in-app turn shows the connection's state word and its action (or "No answer").
-    var failWord = askState.tone === 'expired' && askState.word ? askState.word : 'No answer';
-    var failAction = ACTION_WORD[askState.action] && isApiKind(conn.kind) ? { label: ACTION_WORD[askState.action], onClick: function () { apiAction(conn.kind, false); } }
-      : askState.action === 'signIn' && isMcpKind(conn.kind) ? { label: ACTION_WORD.signIn, onClick: function () { signInClient(tileOfKind(conn.kind)); } } : null;
-    // M6.0: a turn the host stopped because the AI tried a blocked tool says so (no connection action).
-    var BLOCKED_WORD = 'Stopped · the AI tried a blocked tool';
-    function failOf(a) { return !a.failedTurn ? null : a.failCode === 'tool_blocked' ? BLOCKED_WORD : failWord; }
-    function failActionOf(a) { return a.failedTurn && a.failCode !== 'tool_blocked' ? failAction : null; }
+    // design v91 (FailureWords, FailedAnswer): a failed in-app turn shows the connection's state word and its main action when
+    // that state needs attention (the pill's own word), else "<AI> didn’t answer. Ask again."; a turn the host stopped
+    // because of a tool it isn't allowed to use says so (no action).
+    var askKind = isLocal ? null : conn.kind;
+    var askPanel = OT.pillPanelState({ kind: askKind, local: !askKind, entry: askKind ? providers[askKind] : null, label: conn.label, task: task }, false);
+    var askAttention = OT.pillStatus(askPanel.state).status === 'expired';
+    function failOf(a) {
+      if (!a.failedTurn) return null;
+      if (a.failCode === 'tool_blocked') return { reason: 'toolBlocked' };
+      if (a.failCode === 'too_many_commands') return { reason: 'tooManyCommands' }; // m9 §21.11 item 8 (design v99)
+      return askAttention ? { state: askPanel.state, kind: askPanel.kind } : { reason: 'noAnswer' };
+    }
+    function failTextOf(a) { var f = failOf(a); return !f ? null : f.state ? OT.failWord(f.state) : OT.failWord(f.reason, aiLabel || undefined); }
+    function failAction(name) { pillAction(name, askKind); }
     var aiLabel = (task && task.recipient && aiName(task.recipient.kind, task.recipient.label)) || (curProvider && aiName(curProvider.kind, curProvider.label)) || (isLocal ? null : conn.label);
     problems.ai.current = aiLabel;
     var reportAnswers = answers.filter(function (a) { return !a.cardId && (!a.reportId || !report || a.reportId === report.reportId); }).map(function (a) {
-      return Object.assign({}, a, { cites: (a.citations || []).map(citeChip), failed: failOf(a), action: failActionOf(a) });
+      return Object.assign({}, a, { cites: (a.citations || []).map(citeChip), failed: failOf(a) });
     });
     // A turn or run in progress (m5 §8): only then is there something to Stop; Stop cancels the run, never the task.
     var taskWaiting = !!task && answers.some(function (a) { return a.taskId === task.taskId && a.text == null && !a.failedTurn; });
     var runInProgress = taskActive && (!!liveTurn || taskWaiting);
+    // m9 §21: the free command running now (administrator items run in the helper and aren't stopped this way).
+    var runningCmd = taskActive ? CL.runningCommand(cmds) : null;
+    function stopCommand(c) {
+      if (!c || !task) return;
+      backend.call('agent.stopCommand', { taskId: task.taskId, commandId: c.id }).catch(function (err) { flash(OT.failWord(notSupported(err) ? 'stopUnsupported' : 'stopFailed')); });
+    }
     var answersBusy = reportAnswers.some(function (a) { return a.text == null && !a.failed; });
     // While a report-wide answer is on its way the toolbar stays; only Summarize with AI waits (one run per task).
     var reportBusy = (answersBusy && runInProgress) || summary === 'loading';
     // m5 §9: one panel per question, newest first; History lists them all (closed ones included).
     var pv2 = answerPanels(answers, { open: panelOpen, deleted: deleted });
     var panels = pv2.panels.map(function (a) {
-      return Object.assign({}, a, { cites: (a.citations || []).map(citeChip), failed: failOf(a), action: failActionOf(a) });
+      return Object.assign({}, a, { cites: (a.citations || []).map(citeChip), failed: failOf(a) });
     });
     // History: answers and finished benchmarks together, newest first.
     var historyRows = pv2.history.concat(bench.history).map(function (r, i) { return { r: r, i: i, t: Date.parse(r.at || '') || 0 }; })
@@ -2209,19 +2459,13 @@
     }
     function openBench() { setMenu(null); bench.openPanel(); focusBench(); }
     // design AgentActivity rows: the words (fix-plan.js activityWords), the tool id as the mono line, where it ran and its size.
-    var actItems = [].concat.apply([], activity.map(function (a) {
+    var actItems = activity.map(function (a) {
       var args = a.arguments || {}, pe = a.planId ? plans[a.planId] : null;
       var w = FIX.activityWords(a.tool, a.status !== 'running', a.label, pe && pe.plan && pe.plan.steps ? pe.plan.steps.length : 0, args.diagnosticId);
-      var it = { id: a.invocationId, title: w.title, detail: w.detail, tool: w.tool, origin: a.origin, originLabel: ORIGIN_LABEL[a.origin] || a.origin, size: a.bytes ? kib(a.bytes) : null,
+      return { id: a.invocationId, title: w.title, detail: w.detail, tool: w.tool, origin: a.origin, originLabel: ORIGIN_LABEL[a.origin] || a.origin, size: a.bytes ? kib(a.bytes) : null,
         status: a.status, evidenceIds: a.evidenceIds, startedAt: startedAt.current[a.invocationId],
         window: a.status === 'running' && a.tool === 'run_diagnostic' && args.diagnosticId === 'process.sample' ? (args.window || 15) : null };
-      var e = a.tool === 'propose_script' && pe ? pe : null;
-      if (!e || !e.op || !e.plan || e.plan.kind !== 'script') return [it];
-      var ended = FIX.scriptEnded(e.op.state), pid = a.planId, run = FIX.activityWords('script.run', ended);
-      return [it, { id: 'run:' + e.op.operationId, title: run.title, tool: run.tool, detail: ended ? FIX.scriptRunWords(e.op) : null, origin: it.origin, originLabel: it.originLabel,
-        status: ended ? 'complete' : 'running', startedAt: e.op.startedAt ? Date.parse(e.op.startedAt) : null,
-        action: FIX.scriptHasTranscript(e.op) ? { label: 'Transcript', onClick: function () { showTranscript(pid); } } : null }];
-    }));
+    });
     // While the assistant or a native client works and Activity is closed, the pill says so.
     var working = taskActive && !showActivity && (!!workedAt || activity.some(function (a) { return a.status === 'running'; }) || taskWaiting);
     // design v86 (PillPanelStates): the pill panel's state (pillPanelState), and the toolbar pill shows its status word.
@@ -2229,7 +2473,8 @@
     var pillWord = OT.pillStatus(pillPanel.state);
     // Pairing in one place: while the open panel shows pairing, the main-page PairingCard is not shown.
     var pairInPanel = detailOpen && pillPanel.state === 'pairing';
-    var TASK_WORD = { stopped: 'Stopped', expired: 'Expired', exhausted: 'Budget used', failed: 'Failed' };
+    // design v91: Activity title endings (· Stopped, · Ended, · Step limit reached, · Failed).
+    var TASK_WORD = OT.TASK_END;
     // M9 §6: labels by finding (design ResearchNote props) and the toolbar chip, for the current report only.
     var curResearch = research && report && research.reportId === report.reportId ? research : null;
     var researchNotes = OT.researchNotes(curResearch);
@@ -2303,7 +2548,42 @@
     }
     var chipAi = (curProvider && aiName(curProvider.kind, curProvider.label)) || null;
     var toolbarChip = OT.toolbarChip(curResearch, { newCheckups: ckNew.length, ai: chipAi });
-    var sheetRows = rows.map(function (r) { return r.fid && researchNotes[r.fid] ? Object.assign({}, r, { research: researchNotes[r.fid].verdict }) : r; });
+    // Design v89/v91 (ResolvedCard): the full report lists a finding the user decided about (resolved, intended, ignored)
+    // in its category with a tag and Bring back. The dispositions are read again while the report is open (report.get).
+    var dsp = React.useState(null), sheetDispo = dsp[0], setSheetDispo = dsp[1];
+    var dispoKey = sheet && report ? report.reportId + ':' + (fu ? fu.revision : 0) : null;
+    React.useEffect(function () {
+      if (!dispoKey) return;
+      var rid = report.reportId, live = true;
+      backend.call('report.get', { reportId: rid }).then(function (r) {
+        if (!live) return;
+        var m = {}; ((r && r.findings) || []).forEach(function (f) { m[f.id] = f.disposition || null; });
+        setSheetDispo({ reportId: rid, map: m });
+      }, function () {});
+      return function () { live = false; };
+    }, [dispoKey]);
+    var DECIDED = { resolved: 'resolved', intended: 'intended', ignored: 'ignored', snoozed: 'ignored' };
+    function decisionOf(fid) {
+      var m = sheetDispo && report && sheetDispo.reportId === report.reportId ? sheetDispo.map : null;
+      var f = report ? report.findings.filter(function (x) { return x.id === fid; })[0] : null;
+      var d = m && Object.prototype.hasOwnProperty.call(m, fid) ? m[fid] : f ? f.disposition : null;
+      return d && DECIDED[d.status] ? { kind: DECIDED[d.status], by: d.by || undefined } : null;
+    }
+    function bringBack(rowId) {
+      var r = rows.filter(function (x) { return x.id === rowId; })[0];
+      if (!r || !r.fid || !fuRef.current) return;
+      var run = function () {
+        var since = deckSince();
+        return backend.call('finding.clearDisposition', { idempotencyKey: uuid(), reportId: fuRef.current.reportId, findingId: r.fid })
+          .then(function (res) { setFu(res, since); }, function () { flash(OT.failWord('saveFailed')); });
+      };
+      fuChain.current = fuChain.current.then(run, run);
+    }
+    var sheetRows = rows.map(function (r) {
+      var x = r.fid && researchNotes[r.fid] ? Object.assign({}, r, { research: researchNotes[r.fid].verdict }) : r;
+      var dec = r.fid ? decisionOf(r.fid) : null;
+      return dec ? Object.assign({}, x, { decision: dec }) : x;
+    });
     var grantFor = grant && report && grant.kind ? grant : null;
     // The pairing panel: "Updated" when the choices changed elsewhere while it is open.
     var grantKey = grantFor ? grantFor.kind + ':' + (grantFor.pairingId || '') : null;
@@ -2335,23 +2615,30 @@
         backend.call('action.get', { planId: pid }).then(function (plan) { putPlan(pid, { plan: plan, op: plan.operation || null, kind: 'agent' }); }, function () { delete planLoads.current[pid]; });
       });
     }, [fixPlanIds.join(','), planTick]);
-    // The wait after a no counts down once a second (design AdminChecks wait), and goes back to ask at 0.
-    var ckWaiting = Object.keys(checkReqs).some(function (k) { var q = checkReqs[k]; return q.state === 'awaiting_user' && q.retryAt && Date.parse(q.retryAt) > Date.now(); });
+    // Design v93: the user's own No at Windows' prompt or Cancel in the helper's window on a card's plan: the card returns
+    // to normal and flashes "Cancelled · nothing changed", once per plan.
+    var cancelFlashed = React.useRef({});
+    var selfCancelled = Object.keys(plans).filter(function (k) {
+      var e = plans[k], pl = e && e.plan; if (!pl || !pl.cardId || cancelFlashed.current[k]) return false;
+      var ak = FIX.adminCaseOf(e.op && e.op.error) || FIX.adminCaseOf(pl.ineligible);
+      return !!ak && (pl.status === 'declined' || pl.status === 'failed' || (e.op && FIX.isTerminal(e.op.state))) && FIX.adminSelfCancel(ak);
+    });
     React.useEffect(function () {
-      if (!ckWaiting) return;
-      var t = setInterval(function () { setTick(function (n) { return n + 1; }); }, 1000);
-      return function () { clearInterval(t); };
-    }, [ckWaiting]);
+      if (!selfCancelled.length) return;
+      selfCancelled.forEach(function (k) { cancelFlashed.current[k] = true; });
+      flash(OT.failWord('adminCancelled'));
+    }, [selfCancelled.join(',')]);
     // Fix for me is offered (design FixForMe) only with an AI that has tools, on the open cards of the deck.
     var fixTools = inApp && !!report && !!perm && !!perm.available && perm.available.tools !== false;
-    var fixChanges = perm && perm.permissions && perm.permissions['do'] ? perm.permissions['do'].changes : 'off';
+    // m9 §21.11 item 11: one switch, do.change (a version 1 record's changes read the same way).
+    var fixDo = perm && perm.permissions && perm.permissions['do'], fixChanges = fixDo && (fixDo.change === true || (fixDo.change == null && fixDo.changes && fixDo.changes !== 'off')) ? 'on' : 'off';
     function checksProps(requestId) {
-      var v = FIX.checksView(checkReqs[requestId], Date.now()) || { state: 'ask', cause: null, secondsLeft: null, checks: [] };
-      return { checks: v.checks, checksState: v.state, checksCause: v.cause || undefined, secondsLeft: v.secondsLeft || undefined, unread: v.unread,
-        onRunChecks: function () { approveChecks(requestId); }, onDeclineChecks: function () { declineChecks(requestId); } };
+      var v = FIX.checksView(checkReqs[requestId], Date.now(), adminReleased()) || { state: 'ask', cause: null, checks: [] };
+      return { checks: v.checks, checkCommands: CL.checkCommands(checkReqs[requestId]) || undefined, checksState: v.state, checksCause: v.cause || undefined, unread: v.unread,
+        onReport: openProblemReport('fix'), onRunChecks: function () { approveChecks(requestId); }, onDeclineChecks: function () { declineChecks(requestId); } };
     }
     // card.fix → the card's FixPanel props (fix-plan.js fixPanelState), or null: nothing to show (no fix, or its plan not read
-    // yet, or a script, which stays beside the chat).
+    // yet).
     function cardFixProps(card, opts) {
       var cf = card.fix, ps = FIX.fixPanelState(cf);
       if (!ps) return null;
@@ -2359,16 +2646,39 @@
       var base = { state: ps.state, ai: ai };
       if (ps.state === 'working') {
         // Design v82/v83: how the card's checks ended, under the working line, while the AI goes on.
-        var cr = FIX.checksResult(checkReqs[cardChecks.current[cid]]);
+        var cr = FIX.checksResult(checkReqs[cardChecks.current[cid]], adminReleased());
         // Review 5: Stop stops the run of the task that owns this fix (card.fix.taskId); off until that is known.
         var owner = cf.taskId || null;
-        return Object.assign(base, { checksResult: cr ? cr.result : undefined, checksCause: cr && cr.cause ? cr.cause : undefined, onStop: owner ? function () { cancelRun(owner); } : null });
+        // design v106: the commands the AI ran for this card's ask (its latest turn on the card), as the trail with Stop.
+        var turn = null; answers.forEach(function (a) { if (a.cardId === cid && a.turnId && (!owner || a.taskId === owner)) turn = a.turnId; });
+        var trail = turn && (!owner || (task && task.taskId === owner)) ? CL.trailItems(cmds, turn) : [];
+        return Object.assign(base, { checksResult: cr ? cr.result : undefined, checksCause: cr && cr.cause ? cr.cause : undefined, onStop: owner ? function () { cancelRun(owner); } : null,
+          commands: trail.length ? trail : undefined });
+      }
+      // m9 §21: a checklist shows in the card in every state (blocked when no step can run included), its steps saying why.
+      var ce = cf.planId ? plans[cf.planId] : null;
+      if (ce && ce.plan && ce.plan.kind === 'checklist' && ps.state !== 'checks' && ps.state !== 'checksRunning') {
+        var cpid = cf.planId, awaiting = ce.plan.status === 'awaiting_user';
+        var cplan = checklistProps(Object.assign({ planId: cpid }, ce), { inCard: true, requestedBy: null,
+          onDecline: awaiting ? function () { declinePlan(cpid); } : function () { dismissFix(cid); },
+          // "Change something…": this plan is withdrawn and the card goes back to working (never while it is being approved).
+          onChangeRequest: awaiting ? function (text) { if (!(plansRef.current[cpid] || {}).approving) fixAsk(cid, text, cpid); } : null,
+          onAskAgain: function () { fixAsk(cid); },
+          onClose: function () { dismissFix(cid); } });
+        cplan.key = cpid;
+        return Object.assign(base, { state: 'checklist', plan: cplan });
       }
       // Review 1: a request not read yet (after a reload, before checks.list answers) is not shown as an empty one.
       if (ps.state === 'checks' || ps.state === 'checksRunning') return checkReqs[cf.requestId] ? Object.assign(base, checksProps(cf.requestId)) : null;
       if (ps.state === 'blocked') {
         // Design v82: the cause sets the sentence; only adminOff offers Permissions; every cause keeps Fix for me.
-        var cause = FIX.blockedCause(cf.code);
+        // Design v93: an administrator-helper failure is its case (adminFail) with Report a problem for helperMissing and internal.
+        // m9 §20.7: a removal the host refused says why in the design's words (js/removal.js refusal).
+        var rf = cf.planId && plans[cf.planId] ? OT.removal.refusal(plans[cf.planId].plan, ai) : null;
+        if (rf) return Object.assign(base, rf, { onRetry: function () { fixAsk(cid); }, onOpenSettings: rf.settingsUri ? function () { openSettings(rf.settingsUri); } : null });
+        var cause = FIX.blockedCause(cf.code), ak = FIX.adminCaseOf(cf);
+        if (ak && FIX.adminSelfCancel(ak)) return null;   // the user's own cancel: back to normal (and the flash)
+        if (ak) return Object.assign(base, { adminFail: ak, onReport: openProblemReport('fix'), onRetry: function () { fixAsk(cid); } });
         return Object.assign(base, { cause: cause, onPermissions: cause === 'adminOff' ? function () { openPermissions(id, true); } : null, onRetry: function () { fixAsk(cid); } });
       }
       if (ps.state === 'needsYou') {
@@ -2376,15 +2686,26 @@
         return Object.assign(base, { note: opts.note, checking: !!rc.checking, recheck: rc.recheck || undefined,
           onCheckAgain: opts.findingId ? function () { if (!(rechecks[cid] || {}).checking) recheckCard(cid, opts.findingId); } : null, onClose: function () { dismissFix(cid); } });
       }
-      if (ps.state === 'nothing') return Object.assign(base, { note: opts.note, onClose: function () { dismissFix(cid); } });
+      // Design v89/v90 Resolved: only on a card the host marks resolvable (never real threats); a card not from a scan finding
+      // (AI-added, check-up) says Resolved removes it. followup.respond option resolved; the card leaves.
+      if (ps.state === 'nothing') return Object.assign(base, { note: opts.note, onClose: function () { dismissFix(cid); },
+        onResolve: card.resolvable ? function () { leave(cid, 'resolved'); } : undefined, notFromScan: card.resolvable && (card.origin === 'ai' || !card.findingId) ? true : undefined });
       if (ps.state === 'noFix') return Object.assign(base, { onRetry: function () { fixAsk(cid); } });
       var e = cf.planId ? plans[cf.planId] : null;
       if (!e || !e.plan) return null;
       var pid = cf.planId;
-      // Design v82/v84 (re-check 3): a card-bound script lives beside the chat in every state (it says truthfully how it went);
-      // the card only points to it: waiting, running or ended. Never the generic plan card ("Nothing changed" is not known).
-      if (e.plan.kind === 'script') return Object.assign(base, { state: 'script', scriptState: ps.state === 'scriptOnly' ? 'ended' : FIX.scriptPointer(e.plan, e.op), onShowScript: function () { showScript(pid); } });
-      if (ps.state === 'scriptOnly') return null;   // stopped, not a script: no panel on the card
+      if (ps.state === 'stopped') return null;   // stopped: no panel on the card
+      // m9 §20.7: removing files or a program: its own card in every state (Close on a verified one closes the card).
+      if (OT.removal.isRemoval(e.plan)) {
+        var rp = removalProps(Object.assign({ planId: pid }, e), { key: pid, onClose: ps.state === 'verified' ? function () { leave(cid, 'done'); } : function () { dismissFix(cid); } });
+        delete rp.requestedBy; if (!rp.from) delete rp.from;
+        return Object.assign(base, { state: OT.removal.isRecycle(e.plan) ? 'recycle' : 'uninstall', plan: rp });
+      }
+      // Design v93: the administrator helper failed before anything was written: blocked with its case (never vanishes);
+      // the user's own No at Windows' prompt or Cancel in the helper's window: the card is back to normal (and flashes).
+      var pv = FIX.planView(e.plan, e.op, null, { released: adminReleased() });
+      if (pv.adminFail && FIX.adminSelfCancel(pv.adminFail)) return null;
+      if (pv.adminFail) return Object.assign(base, { state: 'blocked', adminFail: pv.adminFail, onReport: openProblemReport(e.plan.kind === 'fix' ? 'fix' : 'action'), onRetry: function () { fixAsk(cid); } });
       var plan = planCardProps(Object.assign({ planId: pid }, e), {
         leftOut: FIX.leftOutView(e.plan), removed: FIX.removedLabels(e.plan),
         onPermissions: function () { openPermissions(id, true); },
@@ -2406,23 +2727,19 @@
     });
     var agentPanels = function () {
       return sideChecks.map(function (q) {
-        var v = FIX.checksView(q, Date.now());
+        var v = FIX.checksView(q, Date.now(), adminReleased());
         // As the design's AdminRights page shows it beside the chat: in a glass panel.
-        return h(GlassPanel, { key: 'checks:' + q.requestId, className: 'ot-enter ot-checks-side', style: { padding: 16 } }, h(OT.AdminChecks, { state: v.state, cause: v.cause || undefined, secondsLeft: v.secondsLeft || undefined,
-          unread: v.unread, ai: aiLabel || undefined, checks: v.checks, onRun: function () { approveChecks(q.requestId); }, onDecline: function () { declineChecks(q.requestId); } }));
+        return h(GlassPanel, { key: 'checks:' + q.requestId, className: 'ot-enter ot-checks-side', style: { padding: 16 } }, h(OT.AdminChecks, { state: v.state, cause: v.cause || undefined,
+          unread: v.unread, ai: aiLabel || undefined, checks: v.checks, commands: CL.checkCommands(q) || undefined, onReport: openProblemReport('ai_task'), onRun: function () { approveChecks(q.requestId); }, onDecline: function () { declineChecks(q.requestId); } }));
       }).concat(sidePlans.map(function (e) {
         var pl = e.plan;
         var close = function () { putPlan(e.planId, { closed: true }); };
-        // ot-plan-<id>: a card's Show script finds it.
-        // Re-check 3: closing a card's ended script also ends the card's fix (fix.dismiss); the card is back to normal.
-        // It is hidden once the dismissal succeeded (a failed one leaves it shown). Review: only the card's current script
-        // ends the card's fix; an older one (reopened from Activity) only closes.
-        var closeScript = pl.cardId && FIX.scriptPointer(pl, e.op) === 'ended' && cardFixPlan(pl.cardId) === e.planId ? function () {
-          if ((plansRef.current[e.planId] || {}).closing) return;
-          putPlan(e.planId, { closing: true });
-          dismissFix(pl.cardId, function (ok) { putPlan(e.planId, ok ? { closing: false, closed: true } : { closing: false }); });
-        } : close;
-        if (pl.kind === 'script') return h(ScriptApproval, scriptCardProps(e, { key: 'plan:' + e.planId, className: 'ot-enter ot-plan-' + e.planId, onClose: closeScript }));
+        // m9 §21: a plan with commands (or its undo) is the design's checklist.
+        if (pl.kind === 'checklist') return h(OT.PlanChecklist, checklistProps(e, { key: 'plan:' + e.planId, className: 'ot-enter', onClose: close,
+          onDecline: pl.status === 'awaiting_user' ? function () { declinePlan(e.planId); } : close }));
+        // m9 §20.7: removing files or a program has its own card (one the host refused stays the approval card, with its reason).
+        if (OT.removal.isRemoval(pl) && pl.status !== 'ineligible') return h(OT.removal.isRecycle(pl) ? OT.RecycleApproval : OT.UninstallApproval,
+          removalProps(e, { key: 'plan:' + e.planId, className: 'ot-enter', onClose: close }));
         // A fix, or a single change an assistant asked for (or an Undo): the approval card (a single change is one step).
         var extra = { key: 'plan:' + e.planId, className: 'ot-enter', onClose: close };
         // Undo of a single change: its own card replaces this one.
@@ -2433,16 +2750,18 @@
           onPair: function () { decidePairing(true); }, onCancel: function () { decidePairing(false); } }),
         grantFor && h(PermissionGrant, { key: 'grant:' + grantFor.kind + ':' + (perm ? perm.permissions.revision : 0), className: 'ot-enter', client: grantName,
           preset: permToggles(perm ? perm.permissions : permDefaults()), webUnavailable: grantAvail.web === 'no', adminUnavailable: grantAvail.admin === false, provider: grantName,
-          showScripts: false, busy: !!grantFor.busy, updated: grantUpdated, onCancel: function () { setGrant(null); }, onContinue: allowPairing }),
+          busy: !!grantFor.busy, updated: grantUpdated, onCancel: function () { setGrant(null); }, onContinue: allowPairing }),
         // design v72: once the task's latest question is answered and nothing runs, the finished view (the steps folded).
         // A typed question's answer panel carries the answer, so the panel gets none: the question is its headline. The
         // first look (no typed goal) keeps its answer under “First look at your PC”.
         showActivity && task && h(ActivityPanel, { key: 'act', className: 'ot-enter', title: aiName(task.recipient.kind, task.recipient.label) + (taskActive ? '' : ' · ' + (TASK_WORD[task.status] || task.status)),
-          finished: !!lastDone && !runInProgress, agent: aiName(task.recipient.kind, task.recipient.label), goal: lastDone && !lastDone.scan ? lastDone.q : null,
+          finished: !!lastDone && !runInProgress, agent: aiName(task.recipient.kind, task.recipient.label), goal: lastDone && (!lastDone.scan || lastDone.kept) ? lastDone.q : null, withFirstLook: !!(lastDone && (lastDone.firstLook || lastDone.scan) && lastDone.kept),
           answer: lastDone && lastDone.scan && !runInProgress ? OT.runAnswer(lastDone.text, (lastDone.citations || []).map(citeChip), openCite) : null,
           active: taskActive, items: actItems, nativeClient: !!(task.recipient && /_mcp$/.test(task.recipient.kind || '') && task.recipient.mode !== 'headless'), used: task.used, limits: task.grant && task.grant.limits, highlight: actHit,
           // Stop only while a turn or run is in progress, and it cancels that run (agent.cancel), not the task.
-          onStop: runInProgress ? cancelRun : null, onClose: function () { setShowActivity(false); setActHit(null); } })]));
+          onStop: runInProgress ? cancelRun : null, onClose: function () { setShowActivity(false); setActHit(null); },
+          // m9 §21: the task's command trail; its Stop stops the command running now (agent.stopCommand), the task goes on.
+          commands: CL.trailItems(cmds), onStopCommand: runningCmd ? function () { stopCommand(runningCmd); } : null })]));
     };
 
     var toastEl = toast && h('div', { className: 'ot-toast text-mono-sm ot-fade', role: 'status' }, toast);
@@ -2467,7 +2786,7 @@
         initialApi: conn.kind === 'openai_api' ? 'openai' : 'anthropic', connect: connect, pairBusy: pairBusy,
         onApprove: function () { decidePairing(true); }, onDeny: function () { decidePairing(false); },
         onContinue: function () { if (connect) commitProvider({ value: connect.tile, label: connect.label || conn.label, kind: connect.kind }); },
-        onCopyFail: function () { flash('Copy failed'); },
+        onCopyFail: function () { flash(OT.failWord('copyFailed')); },
         tileStates: tileStates, waitLong: waitLong,
         onTile: checkClient, onClientAction: clientAction, clientViews: clientViews, tileStatus: tileStatus,
         onLater: function () { chooseProvider('later', 'Later'); },
@@ -2487,7 +2806,7 @@
         agent: pName, provider: pName, initial: permToggles(pr.permissions), explainOnly: pAvail.tools === false, webUnavailable: pAvail.web === 'no',
         // m9 §17.1 (design v75): the administrator row, disabled with its grey line while not available in this version.
         adminUnavailable: pAvail.admin === false,
-        showScripts: !!pAvail.scripts, busy: permBusy, onBack: function () { leavePermissions(true); }, onContinue: savePermissions }), toastEl);
+        busy: permBusy, onBack: function () { leavePermissions(true); }, onContinue: savePermissions }), toastEl);
     } else if (id === 'use') {
       body = h('div', { key: 'use', className: cls('ot-flow-panel') }, h(ChoicePanel, { step: '1 / 3', title: 'How do you use your PC?', initial: usage,
         options: USE_OPTIONS, onNext: function (sel) {
@@ -2515,19 +2834,21 @@
           }, function () { busy.current = false; setInv({ current: -1, rows: emptyRows() }); setWave({ speed: 0.7, words: [] }); });
         },
         onDone: function () {
+          autoScan.current = 'pending';   // m9 §20.5: first setup is over; the scan starts on the main page
           saveOnb({ step: 'complete' }).then(loadStarters, function () {});
           setWave({ speed: 0.7, words: [] }); go('main');
         },
         // Skip creates no inventory job.
         onSkip: function () {
           if (busy.current) return;
+          autoScan.current = 'pending';
           saveStep({ inventoryConsent: 'skipped', step: 'complete' }, 'main', loadStarters);
         } }), toastEl);
     } else if (id === 'aiscan') {
       // First look: live tool rows, then the answer; Skip any time (the run goes on), Continue once it answered.
       var scanAns = reportAnswers.filter(function (a) { return a.scan; }).pop() || null;
       var back = function () { go(scanBack.current); };
-      body = h('div', { key: 'aiscan', className: cls('ot-flow-panel') }, h(OT.AiScanPanel, { title: aiLabel, active: taskActive, items: actItems,
+      body = h('div', { key: 'aiscan', className: cls('ot-flow-panel') }, h(OT.AiScanPanel, { title: aiLabel, onFailAction: failAction, goal: scanAns && scanAns.kept ? scanAns.kept : null, active: taskActive, items: actItems,
         answer: scanAns, done: !!(scanAns && (scanAns.text != null || scanAns.failed)), onCite: openCite, onContinue: back, onSkip: back }), toastEl);
     } else if (id !== 'boot') {
       var onMain = id === 'main';
@@ -2537,13 +2858,18 @@
           h('div', { className: 'ot-welcome text-headline' }, 'Welcome back'),
           h('div', { className: 'ot-reportbar ot-welcome-bar' },
             h('span', { className: 'text-mono-sm ot-muted' }, whenDay(welcome.generatedAt) + (welcome.pending > 0 ? ' · ' + welcome.pending + ' to review' : '')))),
-        h(PromptBox, { className: 'ot-enter', busy: id === 'scanning', autoFocus: true, onDraft: setDraft, restore: restore,
+        // Design v89 (FirstMessage): on the scanning screen the box is under the scan line.
+        id === 'scanning' && h(ScanStatus, { key: 'scanline', className: 'ot-enter', cats: scanCats.length ? scanCats : OT.ui.SCAN_CATS, done: scanDone, current: scanCurrent, skipping: skipping, onSkip: skipCollector, onStop: stopScan }),
+        // m9 §20.5 (design v89 FirstMessage): before the first report and while a scan runs, Enter keeps the words (waiting).
+        h(PromptBox, { key: 'box:' + boxGen, className: 'ot-enter', autoFocus: true, onDraft: setDraft, restore: restore,
+          waiting: !report || id === 'scanning', queued: kept || undefined, onQueue: queueMain, local: isLocal,
+          // design v94: a scan while a report exists and this AI's first look is done: the kept words are an ordinary question.
+          rescan: !!report && id === 'scanning' && !isLocal && !!conn.kind && scannedKinds().indexOf(conn.kind) >= 0, ai: (curProvider && aiName(curProvider.kind, curProvider.label)) || (isLocal ? undefined : aiName(conn.kind, conn.label) || undefined),
           placeholder: onMain && report ? 'Ask or reply…' : 'What would you like to check?',
           onSubmit: submitMain }),
         // M9 §1.4: what the AI may do, in one line; Change opens the permissions page.
         onMain && permLine && h(PermissionsSummary, { className: 'ot-perm-under ot-enter', text: permLine, onChange: function () { openPermissions(id, true); } }),
         toast && h('div', { className: 'ot-toast text-mono-sm ot-fade', role: 'status' }, toast),
-        id === 'scanning' && h(ScanStatus, { className: 'ot-enter', cats: scanCats.length ? scanCats : OT.ui.SCAN_CATS, done: scanDone, current: scanCurrent, skipping: skipping, onSkip: skipCollector, onStop: stopScan }),
         // One toolbar under the box. Suggestions and History drop down here; Report opens the report over the page.
         // While a report-wide answer runs it stays: only Summarize waits (the answer's panel has the gear and Stop).
         onMain && h('div', { className: 'ot-toolwrap ot-enter' },
@@ -2581,7 +2907,7 @@
         onMain && classes && h(SharePreview, { className: 'ot-enter', agent: (curProvider && aiName(curProvider.kind, curProvider.label)) || conn.label, classes: classes, size: kib(summary.preview.bytes || 0),
           onCancel: function () { setSummary(null); }, onShare: share }),
         onMain && summary === 'continue' && h(ContinuePanel, { className: 'ot-enter', client: WINDOW_NAME, prompt: CONTINUE_PROMPT,
-          onCopyFail: function () { flash('Copy failed'); }, onClose: function () { setSummary(null); } }),
+          onCopyFail: function () { flash(OT.failWord('copyFailed')); }, onClose: function () { setSummary(null); } }),
         // m5 §9: each question its own panel, newest first. A follow-up opens a new panel above (same conversation).
         onMain && panels.map(function (a) {
           var mine = !!task && a.taskId === task.taskId;
@@ -2589,7 +2915,7 @@
           if (a.local) return h(OT.GuideAnswer, { key: a.id, answerId: a.id, className: 'ot-enter', question: a.q, text: a.text,
             onClose: function () { setOpen([a.id], false); },
             onConnect: function () { setDetailOpen(false); setReturnTo(id); setWave({ speed: 0.7, words: [] }); go('login'); } });
-          return h(OT.AnswerPanel, { key: a.id, className: 'ot-enter', item: a, onCite: openCite, onOpenSource: openSource,
+          return h(OT.AnswerPanel, { key: a.id, className: 'ot-enter', item: a, onCite: openCite, onOpenSource: openSource, ai: aiLabel || undefined, onFailAction: failAction,
             onFollow: inApp ? function (q) { followUp(a, q); } : null, followBusy: runInProgress,
             onStop: mine && runInProgress ? cancelRun : null, onClose: function () { setOpen([a.id], false); }, onBenchmark: openBench });
         }),
@@ -2600,9 +2926,9 @@
                 return h('button', { key: eid, type: 'button', className: 'ot-cite text-mono-sm', title: eid, onClick: function () { openCite(eid); } }, labels[eid] || eid);
               }));
             }))),
-        // The deck, on the same page: the open card stays open until another is opened, Collapse or Escape.
+        // The deck, on the same page: the open card takes the card area (design v96 CardStage) until Collapse or Escape.
         onMain && report && fu && (curCard
-          ? h(OT.CardGrid, { className: cx('ot-cards', 'n-' + cards.length, openId && 'has-open'), openKey: openId }, deck.map(function (d) {
+          ? h(OT.CardStage, { className: cx('ot-cards', 'n-' + cards.length), openKey: openId }, deck.map(function (d) {
             var card = d.card, ci = d.i;
             var cid = card.id, curCard = card, curId = cid, curState = cardState[cid] || {};
             var curFinding = report ? report.findings.filter(function (f) { return f.id === card.findingId; })[0] : null;
@@ -2628,8 +2954,13 @@
             // Coordinator (e) / design v82: a fix turn's reply is not shown under a card that shows a fix panel (it stays in the chat).
             if (cardAnswer && cardAnswer.fix && fixPanel) cardAnswer = null;
             var fixAvail = curCard.fix && !opinion ? null : FIX.fixAvailability({ tools: fixTools, open: true, changes: fixChanges, busy: runInProgress });
+            if (!fixPanel) fixPanel = aiPanelProps(curCard, fixAvail);
+            // m9 §21 P6: the guide's Check again answer stays in the chat (its outcome shows in the guide).
+            if (cardAnswer && cardAnswer.intent === 'recheck') cardAnswer = null;
             return h(InsightCard, { key: curId, cardKey: curId, className: cid === openId ? 'is-open' : null, category: curCard.category,
               isNew: isNewCard(cid),
+              // m9 §20.3 (design v89 QuestionCards): the host marks a card whose text asks something.
+              question: !!curCard.question,
               // An AI card: its title is the claim and its why the observation (the host sends text = why).
               text: aiCard ? curCard.title || curCard.text : curCard.text,
               onFocus: function () { focusCard(cid); }, onCollapse: cid === openId && canFold ? foldCards : null,
@@ -2637,8 +2968,14 @@
               // m5 §5: the AI's note (plain text, shown as text only) and the AI tag on cards it added.
               // With the AI's opinion shown in the fix panel, its note is shown there (once).
               note: opinion ? null : cardNote, noteBy: aiLabel, aiTag: curCard.origin === 'ai',
+              // m9 §21 P6 (design v100 AIFoundCards): what the AI found, with the sources it looked at.
+              found: curCard.found || null,
               ai: (curCard.fix && curCard.fix.by) || aiLabel || undefined, fix: fixPanel, fixAvailable: fixAvail || undefined,
               onFix: function () { fixAsk(cid); }, onPermissions: function () { openPermissions(id, true); },
+              // m9 §20.7 (design v106 WhatsInside): a storage card's What's inside, one level at a time; read again when its plan changes.
+              contents: curCard.category === 'storage' && fuRef.current && fuRef.current.reportId ? { locale: OT.removal.localeOf(backend),
+                refreshKey: curCard.fix ? curCard.fix.planId + ':' + curCard.fix.state : '',
+                load: (function (rid) { return function (node) { var q = { reportId: rid, cardId: cid }; if (node) q.node = node; return backend.call('storage.tree', q); }; })(fuRef.current.reportId) } : null,
               // M9 §6.2: the research label and its note; the card, its severity and its options stay as they are.
               research: !aiCard && card.findingId && researchNotes[card.findingId] ? Object.assign({ onOpenSource: openSource }, researchNotes[card.findingId]) : null,
               checkup: checkup,
@@ -2653,13 +2990,13 @@
               onWhyToggle: function (on) { setFocusPart(cid, 'why', on); },
               onAskFocus: function () { setFocusPart(cid, 'ask', true); }, onAskBlur: function () { if (!cardAnswer || cardAnswer.text != null || cardAnswer.failedTurn) setFocusPart(cid, 'ask', false); },
               onLater: function () { leave(cid, 'later'); },
-              // An AI card has one plain Hide (card-level); a finding's card offers what Ignore would hide.
+              // An AI card has one plain Ignore (card-level; Hide on a check-up card); a finding's card offers what Ignore would hide.
               ignoreChoices: aiCard ? null : ignoreChoices(curFinding ? curFinding.ruleId : '', curCard.category),
-              onIgnore: function (choice) { ignoreAs(curCard, choice); }, hideLabel: aiCard ? 'Hide' : null,
+              onIgnore: function (choice) { ignoreAs(curCard, choice); }, hideLabel: checkup ? 'Hide' : null,
               options: cardOptions(curCard, curFinding), guide: curCard.guide,
               // Every change in a card is the approval card inside it: a fix with its steps, a single change as one step
               // (preview, Defender scans, can't run, result, Undo).
-              change: curPlan && curPlan.kind !== 'script' ? planCardProps(Object.assign({ planId: curState.planId }, curPlanEntry), {
+              change: curPlan ? planCardProps(Object.assign({ planId: curState.planId }, curPlanEntry), {
                 // No Undo offered for a verified change: the manual route (the finding's Settings page), when there is one.
                 manualUri: curSettings,
                 onApprove: function () { approvePlan(curState.planId, curId); },
@@ -2678,7 +3015,7 @@
               pick: curState.mode === 'pick' && curState.pick ? { choices: curState.pick.choices,
                 onPick: function (evidenceId) { previewAction(curCard, curState.pick.actionId, evidenceId); },
                 onBack: function () { setMode(curId, null); backFocus.current = curId; } } : null,
-              mode: curPhase, reply: cardAnswer ? (cardAnswer.failedTurn ? failOf(cardAnswer) : cardAnswer.text) : replyText(curCard.reply),
+              mode: curPhase, reply: cardAnswer ? (cardAnswer.failedTurn ? failTextOf(cardAnswer) : cardAnswer.text) : replyText(curCard.reply),
               // M6a §8: the card's AI answer keeps its voltage note and Run benchmark, as an answer panel does.
               replyRisk: !!(cardAnswer && cardAnswer.text && (cardAnswer.warnings || []).indexOf('voltage') >= 0),
               onReplyBenchmark: cardAnswer && cardAnswer.text && cardAnswer.suggest === 'benchmark' ? openBench : null,
@@ -2729,7 +3066,7 @@
         onReport: peek.inReport ? function () { var id = peek.id; setPeek(null); setSheet(rows.some(function (r) { return r.id === id; }) ? id : 'open'); } : null,
         onClose: function () { setPeek(null); } }),
       sheet && h(ReportSheet, { className: toLogin ? 'ot-sink' : null, rows: sheetRows, categories: report ? report.categories : null, fixed: fixed, when: whenLabel(report), highlight: sheet === 'open' ? null : sheet, summary: summaryLines,
-        checkups: sheetCheckups, onOpenSource: openSource,
+        checkups: sheetCheckups, onOpenSource: openSource, onBringBack: bringBack,
         // The summary answers on the main page, under the box.
         onSummarize: summaryLines ? null : function () { setSheet(null); requestSummary(); }, onClose: function () { setSheet(null); } }));
   }
@@ -2750,4 +3087,6 @@
 
   OT.AppFlow = AppFlow;
   OT.ErrorBoundary = ErrorBoundary;
+  OT.typedYes = typedYes;
+  OT.pureScanCommand = pureScanCommand;
 })();

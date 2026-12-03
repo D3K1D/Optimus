@@ -30,12 +30,21 @@ internal sealed class MainForm : Form
         _backend = backend;
         _clients = new ClientConnector(new ProcessRunner(), CliLocator.System, new WinFormsClientConfirmPrompt(this),
             ClientConnector.DefaultBridgePath, installer: new ConsoleInstallLauncher(), opener: new ConsoleInstallLauncher());
+        // m9 §20.7: one Show in File Explorer for the page and the native approval window (the path always comes from the plan).
+        var reveals = new ItemRevealer();
+        void Reveal(string planId, int n, int item) => _ = Task.Run(async () =>
+        {
+            // Observed: a fault here would otherwise go unseen (fire and forget). The type only, never the message.
+            try { await reveals.HandleAsync(JsonValue.Create(0), new JsonObject { ["planId"] = planId, ["n"] = n, ["item"] = item }, backend, log, CancellationToken.None).ConfigureAwait(false); }
+            catch (Exception ex) { log.Warn($"files: {ItemRevealer.Method} from a window failed n={n} item={item} reason={ex.GetType().Name}", ErrorSites.FilesRevealTask); }
+        });
         _dispatcher = new BridgeDispatcher(new BridgeRouter(), backend, log,
             apiKeys: new ApiKeyRequest(new WinFormsApiKeyPrompt(this)),
-            approvals: new PlanApproval(new WinFormsPlanPrompt(this)),
+            approvals: new PlanApproval(new WinFormsPlanPrompt(this, Reveal)),
             clients: _clients,
             images: new ImageSave(new WinFormsSaveImagePrompt(this)),
-            retryBackend: backend.RetryNow);
+            retryBackend: backend.RetryNow,
+            reveals: reveals);
 
         Text = "Optimus";
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); // the gear .ico set as ApplicationIcon

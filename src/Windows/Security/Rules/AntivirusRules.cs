@@ -9,6 +9,8 @@ namespace OptimizationTool.Windows.Security.Rules;
 internal sealed class AvNoneActiveRule : IRule
 {
     public string Id => "av.none_active";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Suggesting(["defender.quick_scan"]);
     public string Version => "1.0.0";
     public string Category => "security";
     public IReadOnlyList<string> Inputs { get; } = [WscCollector.CollectorId];
@@ -41,6 +43,8 @@ internal sealed class AvNoneActiveRule : IRule
 internal sealed class AvRtpOffRule : IRule
 {
     public string Id => "av.rtp_off";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Suggesting(["defender.quick_scan"]);
     public string Version => "1.0.0";
     public string Category => "security";
     public IReadOnlyList<string> Inputs { get; } = [DefenderCollector.CollectorId];
@@ -69,6 +73,8 @@ internal sealed class AvSignaturesStaleRule : IRule
 {
     public const int MaxAgeDays = 7;
     public string Id => "av.signatures_stale";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Suggesting(["defender.update_signatures"]);
     public string Version => "1.0.0";
     public string Category => "security";
     public IReadOnlyList<string> Inputs { get; } = [DefenderCollector.CollectorId, WscCollector.CollectorId];
@@ -127,6 +133,8 @@ internal sealed class AvActiveThreatRule : IRule
 {
     private const int FindingCap = 5;
     public string Id => "av.active_threat";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Suggesting(["defender.quick_scan", "defender.full_scan"]);
     public string Version => "1.0.0";
     public string Category => "security";
     public IReadOnlyList<string> Inputs { get; } = [DefenderCollector.CollectorId];

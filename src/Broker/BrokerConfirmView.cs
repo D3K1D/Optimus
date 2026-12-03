@@ -12,7 +12,8 @@ public sealed record BrokerConfirmStep(int N, string Label, string Target, IRead
     bool Irreversible = false, bool DataLoss = false, bool Repair = false);
 
 /// <summary>How a line on the broker's windows is drawn: the words come from the design; only the look varies.</summary>
-public enum BrokerLineKind { Heading, Explanation, StepName, Target, Row, Badges, Note, Notice, FoundBy, Warning, Red }
+/// <remarks>Command: an exact command in a read-only monospace box; Reason: its reason, in grey (m9 §21.11 item 6).</remarks>
+public enum BrokerLineKind { Heading, Explanation, StepName, Target, Row, Badges, Note, Notice, FoundBy, Warning, Red, Command, Reason }
 
 /// <summary>One line of a broker window, in the order it is shown.</summary>
 public sealed record BrokerLine(BrokerLineKind Kind, string Text);

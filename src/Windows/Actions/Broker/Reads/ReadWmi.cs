@@ -32,7 +32,7 @@ public interface IReadWmi
 
 /// <summary>
 /// Late-bound WbemScripting (the WMI client, the only COM object used), read-only. REVIEW NOTE: no Put_, Delete_ or
-/// any method outside <see cref="AllowedMethods"/> (all three are BitLocker getters that change nothing); connections
+/// any method outside <see cref="AllowedMethods"/> (empty since m9 §21.11 item 6); connections
 /// are per namespace and released on dispose. Written and reviewed; never run by tests and not run on the development PC.
 /// </summary>
 public sealed class WindowsReadWmi : IReadWmi, IDisposable
@@ -40,7 +40,7 @@ public sealed class WindowsReadWmi : IReadWmi, IDisposable
     /// <summary>The read-only methods the helper may call, by class.</summary>
     public static readonly IReadOnlyDictionary<string, string[]> AllowedMethods = new Dictionary<string, string[]>(StringComparer.Ordinal)
     {
-        ["Win32_EncryptableVolume"] = ["GetConversionStatus", "GetKeyProtectors", "GetKeyProtectorType"],
+        // m9 §21.11 item 6: none since drive encryption became a command entry (the three BitLocker getters were its only use).
     };
 
     private const int WBEM_E_INVALID_NAMESPACE = unchecked((int)0x8004100E), WBEM_E_INVALID_CLASS = unchecked((int)0x80041010),

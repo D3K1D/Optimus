@@ -6,6 +6,13 @@
     <UseWindowsForms>true</UseWindowsForms>
     <AssemblyName>OptimizationTool.Broker</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- §21 review C2 (R3): the elevated helper runs no startup hook. Writes System.StartupHookProvider.IsSupported=false to
+         its runtimeconfig.json; System.Private.CoreLib then skips DOTNET_STARTUP_HOOKS before Main (framework-dependent or not). -->
+    <StartupHookSupport>false</StartupHookSupport>
+    <!-- §21 review C2: a published framework-dependent apphost looks for .NET only in the registered and default global
+         install locations, never in DOTNET_ROOT from the user's environment (.NET 9+; publish only). The shipped helper is
+         self-contained (packaging/publish.ps1), where the runtime is app-local anyway. -->
+    <AppHostDotNetSearch>Global</AppHostDotNetSearch>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Transport\OptimizationTool.Transport.csproj" />

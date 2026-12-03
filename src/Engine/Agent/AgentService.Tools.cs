@@ -97,11 +97,14 @@ public sealed partial class AgentService
     private async Task<JsonObject> CallToolCoreAsync(string taskId, string tool, JsonObject? rawArgs, string origin, string? turnId, CancellationToken ct)
     {
         var invocationId = "call-" + Ids.RandomHex(6);
+        // m9 §21 phase 1: a free command has its own flow (limits, expansion, parse, classify, run, trail); AgentService.Commands.cs.
+        if (tool == Diagnostics.RunCommand) return await RunCommandAsync(taskId, invocationId, rawArgs, origin, turnId, ct).ConfigureAwait(false);
         var originRun = CurrentRun(taskId); // the ask this call belongs to (null outside a run): a cancel of it fences the lookup
 
         // Phase 1: grant, arguments, permission and budget, before anything runs.
         JsonObject? early = null;
         Engine.Actions.TargetRef? targetRef = null; // request_action: the evidence its targetRef named, resolved in phase 1
+        IReadOnlyList<Engine.Actions.TargetRef>? itemRefs = null; // m9 §20.7: parameters.items[].targetRef, resolved the same way
         List<Engine.Actions.FixStepRequest>? fixSteps = null; // propose_fix: each step with its targetRef resolved in phase 1
         string? by = null; // the AI's display name for a plan's quoted reason
         LookupPlan? lookup = null; // web_lookup: the finding and the subject the host built (m9 §7)
@@ -160,7 +163,7 @@ public sealed partial class AgentService
                 }
                 AddUsed(task, "diagnosticCalls", 1);
             }
-            if (tool is Diagnostics.RequestAction or Diagnostics.ProposeFix or Diagnostics.ProposeScript)
+            if (tool is Diagnostics.RequestAction or Diagnostics.ProposeFix)
             {
                 // m9 §17.3: the card the plan belongs to (this fix ask's attempt, or a cardRef); its rules first.
                 by = AiName(task["recipient"].Text("kind"), origin);
@@ -189,53 +192,27 @@ public sealed partial class AgentService
                 }
                 if (args["targetRef"]?["evidenceId"]?.GetValue<string>() is { } evidenceId)
                     targetRef = new Engine.Actions.TargetRef(evidenceId, Engine.Actions.ActionService.AgentEvidence(db, taskId, report, finding, evidenceId));
+                itemRefs = Engine.Actions.ActionService.ItemRefs(args["parameters"] as JsonObject,
+                    id => Engine.Actions.ActionService.AgentEvidence(db, taskId, report, finding, id));
                 if (tool == Diagnostics.ProposeFix)
-                    fixSteps = [.. args["steps"]!.AsArray().OfType<JsonObject>().Select(s => new Engine.Actions.FixStepRequest(
+                    fixSteps = [.. args["steps"]!.AsArray().OfType<JsonObject>().Select(s => s.Text("kind") == "command"
+                        // m9 §21.3: a command step; its text is expanded and parsed in phase 2 (PrepareCommandStepsAsync).
+                        ? new Engine.Actions.FixStepRequest("", null, s["why"]?.GetValue<string>(), null)
+                        {
+                            Command = CommandStepDraft(s),
+                            Needs = NeedsOf(s),
+                        }
+                        : new Engine.Actions.FixStepRequest(
                         s.Text("actionId"), s["parameters"]?.DeepClone() as JsonObject, s["why"]?.GetValue<string>(),
                         s["targetRef"]?["evidenceId"]?.GetValue<string>() is { } stepEvidence
                             ? new Engine.Actions.TargetRef(stepEvidence, Engine.Actions.ActionService.AgentEvidence(db, taskId, report, finding, stepEvidence))
-                            : null))];
-                by = AiName(task["recipient"].Text("kind"), origin);
-            }
-            if (tool == Diagnostics.ProposeScript)
-            {
-                // m9 §5.1, §5.5, §5.7: an in-app or headless task only (never a paired window), never web-tainted, within
-                // limits.scripts (refused proposals count); a call while a plan waits returns that plan, uncharged.
-                string? scriptRefusal = Actions is null || !Actions.ScriptsAvailable ? "Scripts are not available in this version."
-                    : task["pairing"] is JsonObject ? "Scripts can't be proposed from a paired window."
-                    : IsWebTainted(task) ? "Start a new conversation to propose a script." : null;
-                var (_, _, scriptScope) = ActionScope(db, task, args["findingRef"]?.GetValue<string>());
-                scriptRefusal ??= scriptScope;
-                if (scriptRefusal is not null)
-                {
-                    ToolEvent(db, taskId, invocationId, turnId, tool, args, "denied", 0, [], origin);
-                    early = ToolError("not_allowed", scriptRefusal);
-                    return null;
-                }
-                // m9 §17.6: this task's pending script plan in the slot the new one would take comes back uncharged; any other
-                // occupied slot, or three pending, is not_allowed.
-                if (Actions!.ScriptSlotHolder(db, taskId, card?.CardId) is { } pendingPlan)
-                {
-                    early = Release(db, task, grant, invocationId, turnId, tool, args, origin, new JsonObject
+                            : null)
                     {
-                        ["planId"] = pendingPlan, ["status"] = "awaiting_user", ["summary"] = "A change is already waiting for the user's decision.",
-                        ["guard"] = new JsonObject { ["refused"] = new JsonArray(), ["warnings"] = new JsonArray() },
-                    }, "");
-                    return null;
-                }
-                // The budget counts new proposals only: the pending plan above comes back even when it is used up.
-                if (ScriptProposals(task) >= grant.Limits.Scripts)
-                {
-                    ToolEvent(db, taskId, invocationId, turnId, tool, args, "denied", 0, [], origin);
-                    early = ToolError("not_allowed", "This task has used all of its script proposals.");
-                    return null;
-                }
-                if (Actions.SlotRefusal(db, taskId, card?.CardId, otherThan: null) is { } slotRefusal)
-                {
-                    ToolEvent(db, taskId, invocationId, turnId, tool, args, "denied", 0, [], origin);
-                    early = ToolError("not_allowed", slotRefusal);
-                    return null;
-                }
+                        ItemRefs = Engine.Actions.ActionService.ItemRefs(s["parameters"] as JsonObject,
+                            id => Engine.Actions.ActionService.AgentEvidence(db, taskId, report, finding, id)),
+                        Needs = NeedsOf(s),
+                    })];
+                by = AiName(task["recipient"].Text("kind"), origin);
             }
             if (tool == Diagnostics.WebLookup)
             {
@@ -273,21 +250,13 @@ public sealed partial class AgentService
             looked = await LookupAsync(taskId, prepared.Task["recipient"].Text("kind"), lookup!, originRun, ct).ConfigureAwait(false);
             if (looked.Error is { } lookupError) return Finish(taskId, invocationId, turnId, tool, prepared.Args, origin, lookupError, label);
         }
-        Engine.Actions.ScriptProposed? scripted = null;
-        if (tool is Diagnostics.RequestAction or Diagnostics.ProposeFix or Diagnostics.ProposeScript)
+        if (tool is Diagnostics.RequestAction or Diagnostics.ProposeFix)
         {
             try
             {
-                if (tool == Diagnostics.ProposeScript)
-                {
-                    var a = prepared.Args;
-                    scripted = await Actions!.CreateScriptAsync(new Engine.Actions.ScriptProposal(a.Text("title"), a.Text("why"), by, a.Text("script"),
-                        a["parts"] as JsonArray, a["elevated"]?.GetValue<bool>() == true, a["findingRef"]?.GetValue<string>()),
-                        new Actions.RequestedBy(origin, taskId, invocationId), ct, card).ConfigureAwait(false);
-                    requested = scripted.Plan;
-                }
-                else if (tool == Diagnostics.ProposeFix)
-                    requested = await Actions!.CreateFixAsync(prepared.Args.Text("title"), prepared.Args.Text("why"), by, fixSteps!,
+                if (tool == Diagnostics.ProposeFix)
+                    requested = await Actions!.CreateFixAsync(prepared.Args.Text("title"), prepared.Args.Text("why"), by,
+                        await PrepareCommandStepsAsync(taskId, fixSteps!, ct).ConfigureAwait(false),
                         prepared.Args["findingRef"]?.GetValue<string>(), new Actions.RequestedBy(origin, taskId, invocationId), card).ConfigureAwait(false);
                 else
                 {
@@ -297,7 +266,7 @@ public sealed partial class AgentService
                     ? new JsonObject { ["text"] = text, ["by"] = by } : null;
                 requested = await Actions!.CreatePlanAsync(prepared.Args.Text("actionId"), null,
                     prepared.Args["parameters"]?.DeepClone() as JsonObject, prepared.Args["findingRef"]?.GetValue<string>(),
-                    new Actions.RequestedBy(origin, taskId, invocationId), undoOf: null, targetRef: targetRef, why: why, card: card).ConfigureAwait(false);
+                    new Actions.RequestedBy(origin, taskId, invocationId), undoOf: null, targetRef: targetRef, why: why, card: card, itemRefs: itemRefs).ConfigureAwait(false);
                 }
             }
             catch (RpcError e) when ((e.ErrorData as JsonObject)?["reason"]?.GetValue<string>() == Engine.Actions.ActionService.TaskInactive)
@@ -413,7 +382,7 @@ public sealed partial class AgentService
                     result = DiagnosticResult(db, taskId, grant, prepared.Args.Text("diagnosticId"), run!.Status, run.Reason, run.IntervalSeconds, bodies);
                     arrayKey = "evidence";
                     break;
-                case Diagnostics.RequestAction or Diagnostics.ProposeFix or Diagnostics.ProposeScript when requested is null:
+                case Diagnostics.RequestAction or Diagnostics.ProposeFix when requested is null:
                     ToolEvent(db, taskId, invocationId, turnId, tool, prepared.Args, "error", 0, [], origin);
                     return ToolError("revoked", "The task ended before the change could be requested.");
                 case Diagnostics.RequestAction:
@@ -421,11 +390,9 @@ public sealed partial class AgentService
                     arrayKey = "";
                     break;
                 case Diagnostics.ProposeFix:
-                    result = FixSummary(requested!);
-                    arrayKey = "";
-                    break;
-                case Diagnostics.ProposeScript:
-                    result = ScriptResult(scripted!);
+                    result = Engine.Actions.ActionService.IsChecklist(requested!)
+                        ? Engine.Actions.ActionService.ChecklistSummary(requested!, s => Clean(s)) // m9 §21.3
+                        : FixSummary(requested!);
                     arrayKey = "";
                     break;
                 case Diagnostics.GetOperation when prepared.Args["planId"] is not null:
@@ -506,32 +473,6 @@ public sealed partial class AgentService
         return new JsonObject { ["planId"] = plan.Text("planId"), ["status"] = plan.Text("status"), ["summary"] = summary, ["steps"] = steps };
     }
 
-    /// <summary>
-    /// propose_script's result (m9 §5.2, §5.7): {planId, status, summary, guard:{refused:[{rule, line}], warnings:[{rule, line}]}}.
-    /// The script's text and the warnings' card text stay in the app.
-    /// </summary>
-    private static JsonObject ScriptResult(Engine.Actions.ScriptProposed proposed) => new()
-    {
-        ["planId"] = proposed.Plan.Text("planId"), ["status"] = proposed.Plan.Text("status"),
-        ["summary"] = Clean(Engine.Actions.ActionService.ScriptSummary(proposed.Plan)),
-        ["guard"] = new JsonObject
-        {
-            ["refused"] = new JsonArray([.. proposed.Refused.Select(r => (JsonNode?)new JsonObject { ["rule"] = r.Rule, ["line"] = r.Line })]),
-            ["warnings"] = new JsonArray([.. proposed.Warnings.Select(w => (JsonNode?)new JsonObject { ["rule"] = w.Rule, ["line"] = w.Line })]),
-        },
-    };
-
-    /// <summary>How many scripts this task proposed (m9 §5.1 rule 8, limits.scripts; refused proposals count).</summary>
-    internal static int ScriptProposals(JsonObject task) => task["scriptProposals"] is JsonValue v && v.TryGetValue<int>(out var n) ? n : 0;
-
-    /// <summary>Charges one script proposal to the task, in the caller's transaction (the one that stores the plan).</summary>
-    internal static void ChargeScriptProposal(Db db, string taskId)
-    {
-        var task = LoadTask(db, taskId);
-        task["scriptProposals"] = ScriptProposals(task) + 1;
-        SaveTask(db, task);
-    }
-
     /// <summary>The AI's display name for a plan's quoted reason ("From Claude: …"), from the task's provider.</summary>
     private static string AiName(string recipientKind, string origin) => (recipientKind, origin) switch
     {
@@ -561,10 +502,10 @@ public sealed partial class AgentService
         if (db.Scalar("SELECT 1 FROM action_plans WHERE plan_id = $p AND task_id = $t", ("$p", planId), ("$t", taskId)) is null) return null;
         var plan = Actions!.PlanView(db, planId); // also applies lazy expiry
         var view = PlanSummary(plan);
-        if (plan["kind"]?.GetValue<string>() == Engine.Actions.ActionService.ScriptKind)
+        if (Engine.Actions.ActionService.IsChecklist(plan))
         {
-            // m9 §5.7: a script's state, exit code, duration and line counts; its output excerpt only when the user shared it.
-            view["operation"] = plan["operation"] is JsonObject scriptOp ? Engine.Actions.ActionService.ScriptAiView(scriptOp) : null;
+            // m9 §21.3: per step its state, exit code and the same filtered output the user sees.
+            view["operation"] = plan["operation"] is JsonObject checklistOp ? Engine.Actions.ActionService.ChecklistAiView(checklistOp) : null;
             return view;
         }
         if (plan["operation"] is JsonObject op)
@@ -637,7 +578,10 @@ public sealed partial class AgentService
             ToolEvent(db, taskId, invocationId, turnId, tool, args, "error", 0, [], origin, label: label);
             return ToolError("too_large", "The result is larger than this task allows.");
         }
-        if (UsedValue(task, "bytesShared") + bytes > grant.Limits.TotalBytes)
+        // m9 §21: command output has its own per-task budget (AgentService.Commands.cs); m9 §21.11 item 6: so has an administrator
+        // command item's output read through get_operation.
+        var command = tool == Diagnostics.RunCommand || (tool == Diagnostics.GetOperation && body["kind"]?.GetValue<string>() == "command");
+        if (!command && UsedValue(task, "bytesShared") + bytes > grant.Limits.TotalBytes)
         {
             SetStatus(db, task, "exhausted");
             ToolEvent(db, taskId, invocationId, turnId, tool, args, "error", 0, [], origin, label: label);
@@ -647,11 +591,12 @@ public sealed partial class AgentService
         var ids = EvidenceIdsIn(result).Distinct().ToList();
         foreach (var id in ids)
             db.Exec("INSERT OR IGNORE INTO agent_released (task_id, evidence_id) VALUES ($t, $e)", ("$t", taskId), ("$e", id));
-        AddUsed(task, "bytesShared", bytes);
+        if (command) task[CommandBytesField] = CommandBytesUsed(task) + bytes;
+        else AddUsed(task, "bytesShared", bytes);
         Touch(task);
         SaveTask(db, task);
         ToolEvent(db, taskId, invocationId, turnId, tool, args, "complete", bytes, ids, origin,
-            tool is Diagnostics.RequestAction or Diagnostics.ProposeFix or Diagnostics.ProposeScript ? result["planId"]?.GetValue<string>() : null, label);
+            tool is Diagnostics.RequestAction or Diagnostics.ProposeFix ? result["planId"]?.GetValue<string>() : null, label);
         return result;
     }
 
@@ -871,6 +816,7 @@ public sealed partial class AgentService
     /// <summary>Runs a diagnostic's collectors with the scan's timeouts. Null when none of them exist in this build.</summary>
     private async Task<DiagnosticRun?> RunDiagnosticAsync(DiagnosticDef def, JsonObject args, CancellationToken ct)
     {
+        if (def.Id == Diagnostics.StorageFolders) return await FoldersDiagnosticAsync(ct).ConfigureAwait(false);
         if (_catalog.Modules is not { } modules) return null;
         var options = _catalog.Options;
         if (def.Id == "process.sample") options = options with { SampleWindow = TimeSpan.FromSeconds(args["window"]!.GetValue<int>()) };
@@ -894,6 +840,19 @@ public sealed partial class AgentService
         var status = statuses.Count == 1 ? statuses[0] : statuses.All(s => s == "complete") ? "complete" : facts.Count > 0 ? "partial" : statuses[0];
         int? interval = def.Id == "process.sample" ? args["window"]!.GetValue<int>() : null;
         return new DiagnosticRun(status, reasons.Count == 0 ? null : string.Join(" ", reasons), facts, interval);
+    }
+
+    /// <summary>
+    /// m9 §20.7 storage.folders: the user-folders collector over <see cref="AgentOptions.UserFiles"/>, with the scan's timeout
+    /// handling. Null when this build has no file seam (the fixture source). Facts keep the collector's order (biggest first).
+    /// </summary>
+    private async Task<DiagnosticRun?> FoldersDiagnosticAsync(CancellationToken ct)
+    {
+        if (_options.UserFiles is not { } files) return null;
+        var collector = new Storage.UserFoldersCollector(files, () => _options.LocalIdentities?.Invoke() ?? IdentityFilter.Local());
+        var (got, receipt) = await ScanCoordinator.CollectAsync(collector, ct).ConfigureAwait(false);
+        if (receipt.Status == "cancelled") return new DiagnosticRun("cancelled", null, [], null);
+        return new DiagnosticRun(receipt.Status, receipt.Reason, got.Select(f => ((ICollector)collector, f)).ToList(), null);
     }
 
     /// <summary>Stores a diagnostic's facts as task evidence: ev- + H(taskId, invocationId, collectorId, subject).</summary>
@@ -1000,7 +959,7 @@ public sealed partial class AgentService
         if (TaskCheckOp(db, taskId, operationId) is { } check) return AdminOperationView(db, taskId, grant, check);
         var row = db.Query("SELECT status, result FROM agent_operations WHERE operation_id = $o AND task_id = $t",
             r => (Status: r.GetString(0), Result: r.IsDBNull(1) ? null : r.GetString(1)), ("$o", operationId), ("$t", taskId)).FirstOrDefault();
-        if (row.Status is null) return Actions?.ScriptOperationForTask(db, taskId, operationId); // m9 §5.7: this task's script run
+        if (row.Status is null) return null;
         var view = new JsonObject { ["operationId"] = operationId, ["status"] = row.Status };
         if (row.Status == "complete" && row.Result is not null && Json.Parse(row.Result) is JsonObject meta)
         {

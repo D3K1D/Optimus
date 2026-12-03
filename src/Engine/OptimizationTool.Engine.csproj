@@ -10,6 +10,8 @@
   <ItemGroup>
     <!-- The single synthetic M1 dataset, shared with the UI's fixture adapter. -->
     <EmbeddedResource Include="..\..\contracts\fixtures\m1-simulated-audit.json" LogicalName="m1-simulated-audit.json" />
+    <!-- §21 phase 1: what Windows PowerShell 5.1 says about the read-only allowlist (tools/commands/New-CommandManifest.ps1). -->
+    <EmbeddedResource Include="Commands\manifest\ps51-readonly.json" LogicalName="ps51-readonly.json" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="OptimizationTool.Tests" />

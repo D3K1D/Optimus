@@ -30,7 +30,8 @@ internal sealed class Ctx
 
     public static void AssertCard(FindingDraft f)
     {
-        Assert.Equal(["View steps", "Ask about this", "Ignore"], f.Card.Options);
+        // m9 §20.2: a card with its own linked change offers "Preview change" first.
+        Assert.Equal(f.Card.ActionId is null ? ["View steps", "Ask about this", "Ignore"] : ["Preview change", "Ask about this", "Ignore"], f.Card.Options);
         Assert.Contains("Would you like to", f.Card.Text);
         Assert.InRange(f.Card.Guide?.Count ?? 0, 2, 4);
         Assert.NotEmpty(f.EvidenceIds);

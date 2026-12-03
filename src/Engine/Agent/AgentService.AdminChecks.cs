@@ -2,6 +2,8 @@ using System.Globalization;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using OptimizationTool.Engine.Actions;
+using OptimizationTool.Engine.Commands;
+using OptimizationTool.Transport.Logging;
 
 namespace OptimizationTool.Engine.Agent;
 
@@ -11,26 +13,20 @@ namespace OptimizationTool.Engine.Agent;
 // membership frozen from there) or declines it with checks.decline; agent.checks on stream user carries every change. The
 // host rechecks the task, the grant (checks and admin), the flag and the budget before the helper is started and again before
 // the results are released; a narrowing, a task end or a change of the chosen AI cancels the request (a running session gets
-// stop) and nothing is stored. After any decline or cancel by the user (in the app, at UAC or in the helper's window) no read
-// is dispatched for 60 s (retryAt). Valid results become the task's evidence (source admin, coverage kept). When a request
+// stop) and nothing is stored. m9 §21.11 item 8: no cooldown after a decline, no "declined before" and no limit on requests
+// per task (the runaway limits are the diagnostic budget and the ask's round trips). Valid results become the task's evidence (source admin, coverage kept). When a request
 // that a turn asked for ends, ONE continuation is recorded and started through the normal ask admission.
 public sealed partial class AgentService
 {
-    public const int MaxCheckRequestsPerTask = 2;
     public static readonly TimeSpan CheckRequestWait = TimeSpan.FromMinutes(10);
-    public static readonly TimeSpan ReadCooldown = TimeSpan.FromSeconds(60);
 
     /// <summary>A request's and an administrator check operation's states (§17.6: complete, not done).</summary>
     public static readonly string[] CheckStates = ["awaiting_user", "running", "complete", "declined", "expired", "failed", "cancelled"];
 
     public const string ChecksEvent = "agent.checks";
     public const string AdminUnavailableMessage = "Administrator checks aren't available in this version.";
-    public const string DeclinedBeforeMessage = "The user declined this check earlier in this conversation. Go on without it.";
-    public const string CheckRequestsUsed = "This conversation has used its two requests for administrator checks.";
     public const string OtherWindowMessage = "That check is already waiting with another time span.";
 
-    private long _cooldownEnd; // the cooldown's end as a monotonic timestamp (TimeProvider.GetTimestamp), 0: none
-    private DateTimeOffset _cooldownRetryAt; // its wall-clock end as last shown (retryAt)
     private readonly Dictionary<string, CancellationTokenSource> _checkStops = [];
     private readonly SemaphoreSlim _readOne = new(1, 1); // one helper session at a time, held through its intake
 
@@ -40,7 +36,21 @@ public sealed partial class AgentService
     private sealed record CheckRequest(string RequestId, string TaskId, string? TurnId, string? AttemptId, string? CardId, int Revision, string State,
         string? Code, bool Frozen, string CreatedAt, string ExpiresAt);
 
-    private sealed record CheckOp(string OperationId, string CheckId, int N, int? Window, string Status, JsonObject? Result);
+    /// <summary>One operation of a request. m9 §21.11 item 6: a command item also has its exact command, why and trail id (admin_read_items).</summary>
+    private sealed record CheckOp(string OperationId, string CheckId, int N, int? Window, string Status, JsonObject? Result,
+        string? Command = null, string? Why = null, string? TrailId = null)
+    {
+        public bool IsCommand => Command is not null;
+    }
+
+    private const string OpColumns = """
+        o.operation_id, o.check_id, o.n, o.check_window, o.status, o.result, i.command, i.why, i.trail_id
+        FROM agent_operations o LEFT JOIN admin_read_items i ON i.operation_id = o.operation_id
+        """;
+
+    private static CheckOp OpRow(Microsoft.Data.Sqlite.SqliteDataReader r) => new(r.GetString(0), r.GetString(1), r.GetInt32(2), r.IsDBNull(3) ? null : r.GetInt32(3),
+        r.GetString(4), r.IsDBNull(5) ? null : Json.Parse(r.GetString(5)) as JsonObject,
+        r.IsDBNull(6) ? null : r.GetString(6), r.IsDBNull(7) ? null : r.GetString(7), r.IsDBNull(8) ? null : r.GetString(8));
 
     private const string RequestColumns = "request_id, task_id, turn_id, attempt_id, card_id, revision, state, code, frozen, created_at, expires_at";
 
@@ -56,116 +66,39 @@ public sealed partial class AgentService
             .Where(q => states.Length == 0 || states.Contains(q.State)).ToList();
 
     private static List<CheckOp> Ops(Db db, string requestId) =>
-        db.Query("SELECT operation_id, check_id, n, check_window, status, result FROM agent_operations WHERE request_id = $r ORDER BY n",
-            r => new CheckOp(r.GetString(0), r.GetString(1), r.GetInt32(2), r.IsDBNull(3) ? null : r.GetInt32(3), r.GetString(4),
-                r.IsDBNull(5) ? null : Json.Parse(r.GetString(5)) as JsonObject), ("$r", requestId));
+        db.Query($"SELECT {OpColumns} WHERE o.request_id = $r ORDER BY o.n", OpRow, ("$r", requestId));
 
-    /// <summary>The time left in the cooldown, on the monotonic clock (a wall-clock change neither shortens nor extends it), or null.</summary>
-    private TimeSpan? CooldownLeft()
-    {
-        lock (_gate)
-        {
-            if (_cooldownEnd == 0) return null;
-            var left = _time.GetElapsedTime(_time.GetTimestamp(), _cooldownEnd);
-            return left > TimeSpan.Zero ? left : null;
-        }
-    }
-
-    /// <summary>
-    /// When the cooldown ends, as a wall-clock time (retryAt): now plus the monotonic time left. Kept stable between calls
-    /// (the same retryAt in agent.checks and a refused checks.approve) and recomputed only when the wall clock moved.
-    /// </summary>
-    private DateTimeOffset? CooldownUntil()
-    {
-        if (CooldownLeft() is not { } left) return null;
-        var expected = Now() + left;
-        lock (_gate)
-        {
-            if ((_cooldownRetryAt - expected).Duration() > TimeSpan.FromSeconds(1))
-            {
-                _cooldownRetryAt = expected;
-                _cooldownMoved = true; // the views shown so far carry the old retryAt: the status sweep sends them again
-            }
-            return _cooldownRetryAt;
-        }
-    }
-
-    private bool _cooldownMoved; // retryAt was recomputed (the wall clock moved) since the waiting views were last sent. Guarded by _gate.
-
-    private string? RetryAt() => CooldownUntil() is { } until ? Time.Format(until) : null;
-
-    /// <summary>The settings row that keeps the cooldown's end across a restart.</summary>
-    internal const string CooldownSetting = "checks.cooldownUntil";
-
-    /// <summary>Starts (or, after a restart, resumes) the in-process cooldown with <paramref name="left"/> to go and stores its wall-clock end.</summary>
-    private void SetCooldown(Db db, TimeSpan left)
-    {
-        var until = Now() + left;
-        Settings.Set(db, CooldownSetting, Time.Format(until));
-        lock (_gate)
-        {
-            // GetElapsedTime(now, end) == left: the end as a timestamp of this process's monotonic clock.
-            _cooldownEnd = _time.GetTimestamp() + (long)(left.TotalSeconds * _time.TimestampFrequency);
-            _cooldownRetryAt = until;
-            _cooldownMoved = false;
-        }
-    }
-
-    /// <summary>
-    /// The status sweep's look at the cooldown. Once it has passed, its stored end is cleared (it can't come back after a
-    /// clock rollback) and the waiting requests are sent again with retryAt null. While it runs, a wall clock that moved
-    /// (retryAt recomputed, here or by any read since) stores the corrected end and sends the waiting requests again with
-    /// the corrected retryAt, so a countdown already shown is corrected.
-    /// </summary>
-    private void SweepCooldown(Db db)
-    {
-        bool passed;
-        lock (_gate)
-        {
-            if (_cooldownEnd == 0) return;
-            passed = _time.GetElapsedTime(_time.GetTimestamp(), _cooldownEnd) <= TimeSpan.Zero;
-            if (passed)
-            {
-                _cooldownEnd = 0;
-                _cooldownMoved = false;
-            }
-        }
-        if (passed) db.Exec("DELETE FROM settings WHERE key = $k", ("$k", CooldownSetting));
-        else
-        {
-            if (CooldownUntil() is not { } until) return; // ended between the two reads: the next tick clears it
-            lock (_gate)
-            {
-                if (!_cooldownMoved) return;
-                _cooldownMoved = false;
-            }
-            Settings.Set(db, CooldownSetting, Time.Format(until));
-        }
-        foreach (var waiting in db.Query($"SELECT {RequestColumns} FROM check_requests WHERE state = 'awaiting_user'", RequestRow))
-            EmitChecks(db, waiting);
-    }
-
-    /// <summary>
-    /// A decline or cancel by the user (in the app, at UAC, in the helper's window, Stop): no read request is dispatched for
-    /// 60 s, app-wide, also after a restart (the end is stored); waiting requests show retryAt.
-    /// </summary>
-    private void StartCooldown(Db db)
-    {
-        SetCooldown(db, ReadCooldown);
-        foreach (var waiting in db.Query($"SELECT {RequestColumns} FROM check_requests WHERE state = 'awaiting_user'", RequestRow))
-            EmitChecks(db, waiting);
-    }
+    /// <summary>The settings row where versions before m9 §21.11 item 8 kept the cooldown's end (cleared at startup).</summary>
+    internal const string LegacyCooldownSetting = "checks.cooldownUntil";
 
     /// <summary>The request as the app shows it (checks.approve / checks.decline results and the agent.checks payload).</summary>
     private JsonObject RequestView(Db db, CheckRequest q) => new()
     {
         ["requestId"] = q.RequestId, ["revision"] = q.Revision, ["taskId"] = q.TaskId, ["cardId"] = q.CardId, ["state"] = q.State, ["code"] = q.Code,
-        ["retryAt"] = q.State == "awaiting_user" ? RetryAt() : null, ["expiresAt"] = q.ExpiresAt,
-        ["checks"] = new JsonArray([.. Ops(db, q.RequestId).Select(o => (JsonNode?)new JsonObject
-        {
-            ["operationId"] = o.OperationId, ["id"] = o.CheckId, ["label"] = AdminChecks.HostLabel(o.CheckId, o.Window) ?? o.CheckId, ["state"] = o.Status,
-        })]),
+        ["expiresAt"] = q.ExpiresAt,
+        // m9 §20.12: a request the helper ended (failed or declined) carries its code's case, from the one table.
+        ["adminCase"] = q.State is "failed" or "declined" ? AdminFailCases.Of(q.Code) : null,
+        ["checks"] = new JsonArray([.. Ops(db, q.RequestId).Select(o => (JsonNode?)CheckView(o))]),
     };
+
+    /// <summary>
+    /// One item of the request as the app shows it. m9 §21.11 item 6: a command item also carries its exact command (real
+    /// values, as the helper's window shows and runs it) and its why (the AI's, or an entry's compiled line); the AI's own
+    /// command is labelled by its text.
+    /// </summary>
+    private static JsonObject CheckView(CheckOp o)
+    {
+        var view = new JsonObject
+        {
+            ["operationId"] = o.OperationId, ["id"] = o.CheckId, ["label"] = AdminChecks.HostLabel(o.CheckId, o.Window) ?? o.Command ?? o.CheckId, ["state"] = o.Status,
+        };
+        if (o.IsCommand)
+        {
+            view["command"] = o.Command;
+            view["why"] = o.Why;
+        }
+        return view;
+    }
 
     private void EmitChecks(Db db, CheckRequest q)
     {
@@ -183,12 +116,8 @@ public sealed partial class AgentService
             EndRequest(db, q, "expired", null, _ => ("expired", null));
     }
 
-    /// <summary>The status sweep's tick (every 2 s): expiry, and the cooldown's end or a wall-clock move re-sends the waiting requests.</summary>
-    internal void CheckRequestsTick() => _store.Write(db =>
-    {
-        ExpireDueChecks(db);
-        SweepCooldown(db);
-    });
+    /// <summary>The status sweep's tick (every 2 s): expiry.</summary>
+    internal void CheckRequestsTick() => _store.Write(ExpireDueChecks);
 
     /// <summary>
     /// A request reaches an end state: its operations still open take <paramref name="opState"/>, agent.checks (and card.fix)
@@ -201,8 +130,13 @@ public sealed partial class AgentService
             var (status, opCode) = opState(op);
             db.Exec("UPDATE agent_operations SET status = $s, result = $r WHERE operation_id = $o",
                 ("$s", status), ("$r", opCode is null ? null : Json.Write(new JsonObject { ["diagnosticId"] = op.CheckId, ["code"] = opCode })), ("$o", op.OperationId));
+            FinishAdminTrail(db, q.TaskId, op, status == "cancelled" ? CommandStopped : CommandFailed, "", null); // a live command item ends with it
         }
         db.Exec("UPDATE check_requests SET state = $s, code = $c, ended_at = $n WHERE request_id = $r", ("$s", state), ("$c", code), ("$n", db.Now()), ("$r", q.RequestId));
+        // m9 §20.12: how the request ended, once: a failure is Warn with its code and case; any other end is Info.
+        var line = $"agent: checks request {q.RequestId} ended state={state} reason={code ?? "none"} adminCase={AdminFailCases.Of(code) ?? "none"}";
+        if (state == "failed") AppLog.Current.Warn(line, ErrorSites.AdminChecksEnded);
+        else AppLog.Current.Info(line, ErrorSites.AdminChecksEnded);
         var ended = q with { State = state, Code = code };
         if (RecordContinuation(db, ended, stale)) ScheduleContinuation(q.TaskId); // runs once this transaction has committed
         EmitChecks(db, ended);
@@ -226,7 +160,9 @@ public sealed partial class AgentService
         if (task.Text("status") != "active") return "task_ended";
         if (!AdminChecksAvailable) return "admin_unavailable";
         var grant = GrantOf(task);
-        if (!grant.Admin || Ops(db, q.RequestId).Any(o => !grant.Diagnostics.Contains(o.CheckId))) return "permissions";
+        // m9 §21.11 item 6: the AI's own commands need "Look around with read-only commands"; checks and entries their diagnostic.
+        if (!grant.Admin || Ops(db, q.RequestId).Any(o => o.CheckId == AdminReads.CommandId ? !Diagnostics.CommandsAllowed(grant) : !grant.Diagnostics.Contains(o.CheckId)))
+            return "permissions";
         if (task["pairing"] is not JsonObject && !ChosenKinds(db).Contains(task["recipient"].Text("kind"))) return "ai";
         if (UsedValue(task, "bytesShared") >= grant.Limits.TotalBytes) return "exhausted";
         return null;
@@ -235,9 +171,9 @@ public sealed partial class AgentService
     // ---------------------------------------------------------------- run_diagnostic with an admin-tier id
 
     /// <summary>
-    /// Phase 1 of run_diagnostic for an administrator check, in its transaction: refusals (flag off wins over permission off;
-    /// declined_before), the diagnostic budget, then the call joins this turn's open request (a paired window: the task's open
-    /// request) or starts one (2 per task). The same check already waiting or running comes back uncharged.
+    /// Phase 1 of run_diagnostic for an administrator check, in its transaction: refusals (flag off wins over permission off),
+    /// the diagnostic budget, then the call joins this turn's open request (a paired window: the task's open request) or starts
+    /// one. The same check already waiting or running comes back uncharged.
     /// </summary>
     private JsonObject AdminCheckCall(Db db, JsonObject task, Grant grant, string invocationId, string? turnId, JsonObject args, string origin)
     {
@@ -252,8 +188,6 @@ public sealed partial class AgentService
         if (!AdminChecksAvailable) return Refuse(ActionService.AdminUnavailable, AdminUnavailableMessage);
         if (!grant.Admin) return Refuse(ActionService.AdminNotAllowed, ActionService.AdminNotAllowedMessage);
         ExpireDueChecks(db);
-        if ((long)db.Scalar("SELECT COUNT(*) FROM agent_operations WHERE task_id = $t AND check_id = $c AND status = 'declined'", ("$t", taskId), ("$c", id))! > 0)
-            return Refuse("declined_before", DeclinedBeforeMessage);
 
         JsonObject Waiting(string operationId, string status) => Release(db, task, grant, invocationId, turnId, Diagnostics.RunDiagnostic, args, origin, new JsonObject
         {
@@ -274,8 +208,9 @@ public sealed partial class AgentService
             }
 
         var join = open.LastOrDefault(q => q.State == "awaiting_user" && !q.Frozen && (turnId is null || q.TurnId == turnId)
-            && Ops(db, q.RequestId).Count < AdminChecks.MaxChecksPerRequest);
-        if (join is null && TaskRequests(db, taskId).Count >= MaxCheckRequestsPerTask) return Refuse("not_allowed", CheckRequestsUsed);
+            && Ops(db, q.RequestId).Count < AdminChecks.MaxChecksPerRequest
+            // m9 §21.11 item 6: never the same command twice in one request (an entry's text asked as a free command).
+            && !(AdminReads.Entry(id) is { } entry && Ops(db, q.RequestId).Any(o => o.Command == entry.Command)));
 
         if (UsedValue(task, "diagnosticCalls") >= grant.Limits.DiagnosticCalls)
         {
@@ -299,12 +234,18 @@ public sealed partial class AgentService
             db.Exec($"INSERT INTO check_requests ({RequestColumns}) VALUES ($r, $t, $turn, $a, $c, 1, 'awaiting_user', NULL, 0, $n, $e)",
                 ("$r", request.RequestId), ("$t", taskId), ("$turn", turnId), ("$a", request.AttemptId), ("$c", request.CardId), ("$n", request.CreatedAt), ("$e", request.ExpiresAt));
         }
-        var operationId = "op-" + Ids.RandomHex();
-        var n = Ops(db, request.RequestId).Count + 1;
-        db.Exec("""
-            INSERT INTO agent_operations (operation_id, task_id, status, created_at, request_id, check_id, n, check_window)
-            VALUES ($o, $t, 'awaiting_user', $c, $r, $id, $n, $w)
-            """, ("$o", operationId), ("$t", taskId), ("$c", db.Now()), ("$r", request.RequestId), ("$id", id), ("$n", n), ("$w", window));
+        string operationId;
+        if (AdminReads.Entry(id) is { } entry)
+            operationId = AddCommandOp(db, request, id, entry.Command, entry.Reads).OperationId; // m9 §21.11 item 6: an entry's fixed command
+        else
+        {
+            operationId = "op-" + Ids.RandomHex();
+            var n = Ops(db, request.RequestId).Count + 1;
+            db.Exec("""
+                INSERT INTO agent_operations (operation_id, task_id, status, created_at, request_id, check_id, n, check_window)
+                VALUES ($o, $t, 'awaiting_user', $c, $r, $id, $n, $w)
+                """, ("$o", operationId), ("$t", taskId), ("$c", db.Now()), ("$r", request.RequestId), ("$id", id), ("$n", n), ("$w", window));
+        }
         EmitChecks(db, request);
         return Waiting(operationId, "awaiting_user");
     }
@@ -313,7 +254,7 @@ public sealed partial class AgentService
 
     /// <summary>
     /// checks.approve {idempotencyKey, requestId, revision} → the request. Only an awaiting request (else -32013 with its state);
-    /// a stale revision → -32002 {current}; during the cooldown → -32013 {reason: cooldown, retryAt}. The recheck failing
+    /// a stale revision → -32002 {current}. The recheck failing
     /// cancels the request (its code) instead of starting the helper. Membership is frozen from here.
     /// </summary>
     public JsonNode ChecksApprove(JsonObject p)
@@ -333,8 +274,6 @@ public sealed partial class AgentService
                 if (q.State != "awaiting_user") throw RpcError.State(q.State, $"The checks are {q.State.Replace('_', ' ')}.");
                 if (revision != q.Revision)
                     throw new RpcError(ErrorCodes.StaleRevision, "The checks changed.", new JsonObject { ["reason"] = "stale_revision", ["current"] = RequestView(db, q) });
-                if (CooldownUntil() is { } until)
-                    throw new RpcError(ErrorCodes.InvalidState, "Wait a moment before running administrator checks.", new JsonObject { ["reason"] = "cooldown", ["retryAt"] = Time.Format(until) });
                 if (CheckRecheck(db, q) is { } code)
                 {
                     CancelIfOpen(db, requestId, code);
@@ -360,8 +299,8 @@ public sealed partial class AgentService
     }
 
     /// <summary>
-    /// checks.list {} (desktop only) → {requests: [request view]}: every request that has not ended (awaiting_user, also one
-    /// waiting out the cooldown with retryAt, and running), oldest first, so the app can show them again after a reload.
+    /// checks.list {} (desktop only) → {requests: [request view]}: every request that has not ended (awaiting_user and
+    /// running), oldest first, so the app can show them again after a reload.
     /// </summary>
     public JsonNode ChecksList(JsonObject p) => _store.Write(db =>
     {
@@ -373,7 +312,7 @@ public sealed partial class AgentService
         };
     });
 
-    /// <summary>checks.decline {requestId} → the request, declined; the cooldown starts. Only an awaiting request (else -32013 with its state).</summary>
+    /// <summary>checks.decline {requestId} → the request, declined. Only an awaiting request (else -32013 with its state).</summary>
     public JsonNode ChecksDecline(JsonObject p)
     {
         var requestId = P.Req(p, "requestId", 64);
@@ -382,7 +321,6 @@ public sealed partial class AgentService
         {
             var q = LoadRequest(db, requestId) ?? throw RpcError.NotFound("request", requestId);
             if (q.State != "awaiting_user") throw RpcError.State(q.State, $"The checks are {q.State.Replace('_', ' ')}.");
-            StartCooldown(db);
             EndRequest(db, q, "declined", "user_declined", _ => ("declined", "user_declined"));
             return (JsonNode)RequestView(db, LoadRequest(db, requestId)!);
         });
@@ -400,8 +338,8 @@ public sealed partial class AgentService
     /// <summary>
     /// One helper session for an approved request, in the background; the result goes through <see cref="IntakeRead"/>.
     /// Sessions run one at a time, each held through its intake. Right before the launch (after waiting for the helper) the
-    /// live request, the recheck and the cooldown are read again: a request cancelled since the approval (its stop already
-    /// signalled) or failing the recheck never starts the helper; one that meets the cooldown goes back to awaiting_user.
+    /// live request and the recheck are read again: a request cancelled since the approval (its stop already signalled) or
+    /// failing the recheck never starts the helper.
     /// </summary>
     private void DispatchRead(CheckRequest q, CancellationTokenSource stop)
     {
@@ -415,16 +353,18 @@ public sealed partial class AgentService
                 try
                 {
                     if (BeforeReadLaunch is { } hook) await hook(q.RequestId).ConfigureAwait(false);
-                    // One session at a time, through its intake: a decline there starts the cooldown before the next launch.
+                    // One session at a time, through its intake.
                     await _readOne.WaitAsync(stop.Token).ConfigureAwait(false);
                     held = true;
                     if (LaunchChecks(q.RequestId, stop) is { } checks)
                         result = reads is null ? new ElevatedReadResult("not_started", "admin_unavailable", [], false)
                             : await reads.RunReadAsync(new ElevatedReadRequest(q.RequestId, checks)
                             {
-                                // Again at the helper's own exclusion (a write or script may have held it): live request, recheck,
-                                // cooldown and shutdown, right before the launch; a cooldown sends it back to awaiting_user (retryAt).
+                                // Again at the helper's own exclusion (a write or script may have held it): live request, recheck
+                                // and shutdown, right before the launch.
                                 Admit = () => LaunchChecks(q.RequestId, stop) is not null,
+                                // m9 §21.11 item 6: after Run in the helper's window, the command items go live on the trail.
+                                Started = () => StartAdminTrail(q.RequestId),
                             }, stop.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (!held && stop.IsCancellationRequested) { } // cancelled while waiting: already ended
@@ -439,7 +379,7 @@ public sealed partial class AgentService
                 }
                 if (result is null) return; // not launched: nothing to take in
                 lock (_gate) if (_shuttingDown) return; // stopped by the shutdown: startup fails the request interrupted
-                try { IntakeRead(q.RequestId, result); }
+                try { IntakeRead(q.RequestId, result, q.TaskId); }
                 catch (Exception ex) { _log($"checks {q.RequestId} intake: {ex.GetType().Name}"); }
             }
             finally
@@ -459,15 +399,10 @@ public sealed partial class AgentService
             CancelIfOpen(db, requestId, code);
             return null;
         }
-        if (CooldownUntil() is not null)
-        {
-            // A decline while this request waited for the helper: it goes back to waiting for the user (retryAt), not failed.
-            db.Exec("UPDATE check_requests SET state = 'awaiting_user' WHERE request_id = $r", ("$r", requestId));
-            db.Exec("UPDATE agent_operations SET status = 'awaiting_user' WHERE request_id = $r AND status = 'running'", ("$r", requestId));
-            EmitChecks(db, LoadRequest(db, requestId)!);
-            return null;
-        }
-        return Ops(db, requestId).Select(o => new ElevatedReadCheck(o.N, o.CheckId, AdminChecks.Find(o.CheckId)?.Version ?? "", o.Window)).ToList();
+        return Ops(db, requestId).Select(o => o.IsCommand
+            // m9 §21.11 item 6: the exact command as stored (shown in the app); the AI's own with its why, an entry's without.
+            ? new ElevatedReadCheck(o.N, o.CheckId, AdminReads.Version, null) { Command = o.Command, Why = o.CheckId == AdminReads.CommandId ? o.Why : null }
+            : new ElevatedReadCheck(o.N, o.CheckId, AdminChecks.Find(o.CheckId)?.Version ?? "", o.Window)).ToList();
     });
 
     /// <summary>
@@ -498,9 +433,11 @@ public sealed partial class AgentService
     /// exact fields, identity included; coverage consistent) before anything is stored: malformed stores nothing; interrupted
     /// keeps the checks that finished. Valid items become the task's evidence.
     /// </summary>
-    private void IntakeRead(string requestId, ElevatedReadResult result)
+    private void IntakeRead(string requestId, ElevatedReadResult result, string taskId)
     {
         BeforeIntakeStore?.Invoke(requestId);
+        // m9 §21.11 item 6: the task's name map for command output, read before the store is taken (it reads the PC).
+        var map = result.Checks.Any(c => c.State == "ok" && c.Items.Count == 1 && AdminReads.ConformsResult(c.Items[0])) ? CommandMap(taskId) : PlaceholderMap.Empty;
         _store.Write(db =>
         {
             // Inside the transaction (store first, then the gate): a shutdown that began while this waited for the store
@@ -526,22 +463,32 @@ public sealed partial class AgentService
                     EndRequest(db, q, "failed", why, _ => ("failed", why));
                     return;
                 case "declined": // UAC cancelled, or Cancel in the helper's window
-                    StartCooldown(db);
                     var declined = SafeCode(result.Code, "declined");
                     EndRequest(db, q, "declined", declined, _ => ("declined", declined));
                     return;
                 case "stopped": // Stop in the helper's window (a stop the host sent finds the request already cancelled above)
-                    StartCooldown(db);
                     EndRequest(db, q, "cancelled", "stopped", _ => ("cancelled", "stopped"));
                     return;
             }
             var observedAt = db.Now();
+            var grant = GrantOf(LoadTask(db, q.TaskId));
             foreach (var op in ops)
             {
                 var c = result.Checks.FirstOrDefault(x => x.N == op.N);
                 if (c is null)
                 {
                     SetOp(db, op, "failed", new JsonObject { ["diagnosticId"] = op.CheckId, ["code"] = "interrupted" });
+                    FinishAdminTrail(db, q.TaskId, op, CommandFailed, "", null);
+                    continue;
+                }
+                if (op.IsCommand) // m9 §21.11 item 6: filtered output, not evidence
+                {
+                    if (c.State == "ok") SetOp(db, op, "complete", CommandIntake(db, q, op, c.Items[0], map, grant));
+                    else
+                    {
+                        SetOp(db, op, c.State == "cancelled" ? "cancelled" : "failed", new JsonObject { ["diagnosticId"] = op.CheckId, ["code"] = SafeCode(c.Code, c.State) });
+                        FinishAdminTrail(db, q.TaskId, op, c.State == "cancelled" ? CommandStopped : CommandFailed, "", null);
+                    }
                     continue;
                 }
                 if (c.State == "ok")
@@ -582,6 +529,11 @@ public sealed partial class AgentService
         {
             if (!CheckResultStates.Contains(c.State)) return false;
             if (c.State != "ok") { if (c.Items.Count > 0) return false; continue; }
+            if (ops.First(o => o.N == c.N).IsCommand) // m9 §21.11 item 6: exactly one result item, of its shape
+            {
+                if (c.Items.Count != 1 || !AdminReads.ConformsResult(c.Items[0]) || c.Coverage.Returned != 1 || c.Coverage.Total != 1) return false;
+                continue;
+            }
             var def = AdminChecks.Find(ops.First(o => o.N == c.N).CheckId);
             if (def is null || c.Items.Count > Math.Min(def.MaxItems, AdminChecks.MaxItems)) return false;
             if (c.Coverage.Returned != c.Items.Count || c.Coverage.Total < c.Coverage.Returned || (c.Coverage.Complete && c.Coverage.Total != c.Coverage.Returned)) return false;
@@ -608,12 +560,8 @@ public sealed partial class AgentService
         for (var i = 0; i < c.Items.Count; i++)
         {
             var item = c.Items[i];
-            var subject = op.CheckId switch
-            {
-                AdminChecks.StorageHealth => $"{op.CheckId}.disk.{item["disk"]}",
-                AdminChecks.Encryption => $"{op.CheckId}.volume.{item.Text("drive").TrimEnd(':').ToLowerInvariant()}",
-                _ => $"{op.CheckId}.detection.{(i + 1).ToString(CultureInfo.InvariantCulture)}",
-            };
+            // Defender history is the one compiled check left (m9 §21.11 item 6): one subject per detection.
+            var subject = $"{op.CheckId}.detection.{(i + 1).ToString(CultureInfo.InvariantCulture)}";
             rows.Add((subject, (JsonObject)item.DeepClone()));
         }
         var ids = new List<string>();
@@ -636,6 +584,7 @@ public sealed partial class AgentService
     /// <summary>get_operation for an administrator check of this task: its state; complete → the projected result with coverage; else its code.</summary>
     private JsonObject AdminOperationView(Db db, string taskId, Grant grant, CheckOp op)
     {
+        if (op.IsCommand) return CommandOperationView(db, taskId, op); // m9 §21.11 item 6
         var view = new JsonObject { ["operationId"] = op.OperationId, ["status"] = op.Status, ["diagnosticId"] = op.CheckId };
         if (op.Status == "complete" && op.Result is { } meta)
         {
@@ -654,9 +603,7 @@ public sealed partial class AgentService
 
     /// <summary>The administrator check operation <paramref name="operationId"/> of this task, or null.</summary>
     private static CheckOp? TaskCheckOp(Db db, string taskId, string operationId) =>
-        db.Query("SELECT operation_id, check_id, n, check_window, status, result FROM agent_operations WHERE operation_id = $o AND task_id = $t AND request_id IS NOT NULL",
-            r => new CheckOp(r.GetString(0), r.GetString(1), r.GetInt32(2), r.IsDBNull(3) ? null : r.GetInt32(3), r.GetString(4),
-                r.IsDBNull(5) ? null : Json.Parse(r.GetString(5)) as JsonObject), ("$o", operationId), ("$t", taskId)).FirstOrDefault();
+        db.Query($"SELECT {OpColumns} WHERE o.operation_id = $o AND o.task_id = $t AND o.request_id IS NOT NULL", OpRow, ("$o", operationId), ("$t", taskId)).FirstOrDefault();
 
     // ---------------------------------------------------------------- continuation
 
@@ -767,7 +714,7 @@ public sealed partial class AgentService
                 + (c.Evidence.Count > 0 ? $"; evidence {string.Join(", ", c.Evidence)}" : "") + (c.Code is { } code ? $" ({code})" : "") + ".");
         lines.Add("Read the results with get_operation and each operationId, and cite evidence as [ev-…]. A declined check can't be asked for again in this conversation: go on without it.");
         if (cardId is not null)
-            lines.Add($"Then finish the fix request on card {cardId}: end with exactly one plan, or note_card on it with an outcome (needs_user or nothing_to_fix).");
+            lines.Add($"Then finish the fix request on card {cardId}: end with exactly one plan (a catalog change or a fix, else an approved script where allowed), or note_card on it with an outcome as the fix request said.");
         return string.Join("\n", lines);
     }
 
@@ -777,21 +724,13 @@ public sealed partial class AgentService
             o.Result?["code"]?.GetValue<string>() is { } code ? SafeCode(code, "other") : null)), cardId);
 
     /// <summary>
-    /// Startup: the stored cooldown is restored; a session that was running died with the host: its request fails
-    /// interrupted; its continuation is dropped.
+    /// Startup: a session that was running died with the host: its request fails interrupted; its continuation is dropped.
+    /// m9 §21.11 item 8: the cooldown's stored end from an older version is cleared.
     /// </summary>
     private void RecoverChecks() => _store.Write(db =>
     {
-        // The stored end is a wall-clock time: what is left of it is clamped to 60 s (a clock that was ahead when it was set
-        // can't block longer) and stored normalised; one already passed is cleared.
-        if (Settings.Get(db, CooldownSetting) is { } stored)
-        {
-            var left = stored is JsonValue v && v.TryGetValue<string>(out var s)
-                && DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var until)
-                ? until - Now() : TimeSpan.Zero;
-            if (left > TimeSpan.Zero) SetCooldown(db, left < ReadCooldown ? left : ReadCooldown);
-            else db.Exec("DELETE FROM settings WHERE key = $k", ("$k", CooldownSetting));
-        }
+        if (db.Exec("DELETE FROM settings WHERE key = $k", ("$k", LegacyCooldownSetting)) > 0)
+            AppLog.Current.Info("agent: stored cooldown end from an older version cleared");
         foreach (var q in db.Query($"SELECT {RequestColumns} FROM check_requests WHERE state = 'running'", RequestRow))
             EndRequest(db, q, "failed", "interrupted", _ => ("failed", "interrupted"), stale: true);
         db.Exec("UPDATE continuations SET state = 'dropped' WHERE state = 'pending'");

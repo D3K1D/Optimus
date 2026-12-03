@@ -7,13 +7,14 @@
   "$defs": {
     "state": { "enum": ["awaiting_user", "running", "complete", "declined", "expired", "failed", "cancelled"],
       "description": "A request's state and each check operation's (get_operation answers the same; complete, as long diagnostics)." },
-    "checkId": { "enum": ["security.defender_history", "storage.health", "security.encryption"] },
+    "checkId": { "enum": ["security.defender_history", "storage.health", "security.encryption", "command"],
+      "description": "A compiled check (security.defender_history), an entry of the manifest's admin list (storage.health, security.encryption: fixed read-only commands, m9 §21.11 item 6), or command: the AI's own read-only command that needs administrator rights (run_command {admin:[{command, why}]})." },
     "requestId": { "type": "string", "pattern": "^chk-[0-9a-f]{16}$" },
     "code": { "type": ["string", "null"], "pattern": "^[a-z_]{1,40}$",
       "description": "Why it ended this way. cancelled: permissions (a narrowing), ai (the chosen AI changed), task_ended, admin_unavailable, exhausted, stopped. declined: user_declined (in the app), uac_cancelled, broker_cancelled (the helper's Cancel). failed: timeout, malformed, interrupted, the helper's refusal (different_admin, bad_nonce, …) or the host's not-started code (broker_missing, broker_not_started, …). null otherwise." },
     "request": {
       "type": "object",
-      "required": ["requestId", "revision", "taskId", "cardId", "state", "code", "retryAt", "expiresAt", "checks"],
+      "required": ["requestId", "revision", "taskId", "cardId", "state", "code", "expiresAt", "checks"],
       "additionalProperties": false,
       "properties": {
         "requestId": { "$ref": "#/$defs/requestId" },
@@ -22,15 +23,17 @@
         "cardId": { "type": ["string", "null"], "description": "The card of the fix attempt whose turn asked, or null." },
         "state": { "$ref": "#/$defs/state" },
         "code": { "$ref": "#/$defs/code" },
-        "retryAt": { "type": ["string", "null"], "description": "While waiting: when the 60 s cooldown after a decline or cancel ends (ISO 8601 UTC), else null. checks.approve before then: -32013 {reason: cooldown, retryAt}." },
+        "adminCase": { "$ref": "operation.schema.json#/$defs/adminCase", "description": "m9 §20.12: failed or declined: the code's case from the one table; null otherwise (and for a code without a case: user_declined, admin_unavailable, …)." },
         "expiresAt": { "type": "string", "description": "A request waits 10 minutes for the user, then it is expired." },
         "checks": { "type": "array", "minItems": 1, "maxItems": 4,
           "items": { "type": "object", "required": ["operationId", "id", "label", "state"], "additionalProperties": false,
             "properties": {
               "operationId": { "type": "string", "pattern": "^op-" },
               "id": { "$ref": "#/$defs/checkId" },
-              "label": { "type": "string", "maxLength": 80, "description": "The host's label (AdminChecks.HostLabel), e.g. \"Defender detection history · last 30 days\"." },
-              "state": { "$ref": "#/$defs/state" } } } }
+              "label": { "type": "string", "maxLength": 4096, "description": "The host's label (AdminChecks.HostLabel), e.g. \"Defender detection history · last 30 days\"; an entry's label (\"Disk health\"); the AI's own command: its text." },
+              "state": { "$ref": "#/$defs/state" },
+              "command": { "type": "string", "minLength": 1, "maxLength": 4096, "description": "m9 §21.11 item 6, command items only: the exact command (real values) as the helper's window lists it and runs it." },
+              "why": { "type": "string", "minLength": 1, "maxLength": 200, "description": "Command items only: the AI's reason, or an entry's compiled line; shown in grey beside the command." } } } }
       }
     },
     "approveParams": {
@@ -40,7 +43,7 @@
     },
     "declineParams": {
       "type": "object", "required": ["requestId"], "additionalProperties": false,
-      "description": "checks.decline → the request (declined, code user_declined); the cooldown starts. Only an awaiting request (else -32013 with its state).",
+      "description": "checks.decline → the request (declined, code user_declined). Only an awaiting request (else -32013 with its state). m9 §21.11 item 8: no cooldown follows, and the same check may be asked again.",
       "properties": { "requestId": { "$ref": "#/$defs/requestId" } }
     },
     "listParams": {
@@ -49,8 +52,34 @@
     },
     "listResult": {
       "type": "object", "required": ["requests"], "additionalProperties": false,
-      "description": "checks.list → every request that has not ended (awaiting_user, including one waiting out the cooldown with retryAt, and running), oldest first, as agent.checks carries them: the app shows them again after a reload.",
+      "description": "checks.list → every request that has not ended (awaiting_user and running), oldest first, as agent.checks carries them: the app shows them again after a reload.",
       "properties": { "requests": { "type": "array", "items": { "$ref": "#/$defs/request" } } }
+    },
+    "adminReadResult": {
+      "type": "object", "required": ["untrusted", "status", "items", "commandId"], "additionalProperties": false,
+      "description": "m9 §21.11 item 6: run_command {admin:[{command, why}]} (1-4 items). Each item is refused (not_run, with run_command's reason, classification and message, or not_admin / duplicate / too_many_commands) or joins the turn's administrator request (awaiting_user, with its operationId and its trail id). status awaiting_user when any item joined, else not_run.",
+      "properties": {
+        "untrusted": { "type": "string" }, "commandId": { "type": "string", "pattern": "^cmd-[0-9a-f]{16}$" },
+        "status": { "enum": ["awaiting_user", "not_run"] }, "next": { "type": "string" },
+        "items": { "type": "array", "minItems": 1, "maxItems": 4, "items": { "type": "object", "required": ["n", "state"], "additionalProperties": false,
+          "properties": {
+            "n": { "type": "integer", "minimum": 1, "maximum": 4 }, "state": { "enum": ["awaiting_user", "running", "not_run"], "description": "running: the same command was already approved in this task; that operation." },
+            "operationId": { "type": "string", "pattern": "^op-" }, "commandId": { "type": "string", "pattern": "^cmd-[0-9a-f]{16}$" },
+            "classification": { "enum": ["readOnly", "change", "blocked"] }, "reason": { "type": "string", "pattern": "^[a-z_]{1,40}$" },
+            "detail": { "type": "string" }, "message": { "type": "string" } } } }
+      }
+    },
+    "commandOperation": {
+      "type": "object", "required": ["operationId", "status", "diagnosticId", "kind"], "additionalProperties": false,
+      "description": "m9 §21.11 item 6: get_operation for a command item (an entry or the AI's own command): complete carries the output through run_command's filter (the same text the trail shows), within the task's command output budget; otherwise its code.",
+      "properties": {
+        "operationId": { "type": "string", "pattern": "^op-" }, "status": { "$ref": "#/$defs/state" }, "diagnosticId": { "$ref": "#/$defs/checkId" },
+        "kind": { "const": "command" }, "code": { "type": "string", "pattern": "^[a-z_]{1,40}$" },
+        "result": { "type": "object", "additionalProperties": false, "properties": {
+          "state": { "enum": ["done", "failed", "stopped"] }, "exitCode": { "type": ["integer", "null"] }, "output": { "type": "string" },
+          "omittedLines": { "type": "integer", "minimum": 0 }, "masked": { "type": "integer", "minimum": 0 }, "truncated": { "type": "boolean" },
+          "code": { "type": "string", "pattern": "^[a-z_]{1,40}$" }, "message": { "type": "string" } } }
+      }
     },
     "toolWaiting": {
       "type": "object", "required": ["untrusted", "operationId", "status", "next"], "additionalProperties": false,

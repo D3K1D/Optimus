@@ -56,12 +56,15 @@ internal sealed class BrokerReadWindow : IBrokerReadConfirm
             CancelButton = _cancel; // Esc cancels.
 
             var root = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true, Dock = DockStyle.Fill };
+            _read.Text = view.AcceptText; // Run when any command is listed (m9 §21.11 item 6)
             foreach (var line in view.Lines())
                 root.Controls.Add(line.Kind switch
                 {
-                    BrokerLineKind.Heading => Line(line.Text, bold: true, size: 12f),
+                    BrokerLineKind.Heading => (Control)Line(line.Text, bold: true, size: 12f),
                     BrokerLineKind.StepName => Line(line.Text, bold: true, top: 8),
                     BrokerLineKind.Notice => Line(line.Text, top: 10),
+                    BrokerLineKind.Command => CommandBox(line.Text),
+                    BrokerLineKind.Reason => Grey(Line(line.Text)),
                     _ => Line(line.Text),
                 });
             var buttons = new FlowLayoutPanel { FlowDirection = FlowDirection.RightToLeft, AutoSize = true, Dock = DockStyle.Fill };
@@ -89,6 +92,15 @@ internal sealed class BrokerReadWindow : IBrokerReadConfirm
             Text = text, AutoSize = true, MaximumSize = new Size(460, 0), UseMnemonic = false,
             Font = new Font("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular), Margin = new Padding(0, top, 0, 2),
         };
+
+        /// <summary>The exact command in a read-only monospace box that wraps, measured and always scrollable (§21 review C6).</summary>
+        private static TextBox CommandBox(string text) => global::OptimizationTool.Broker.CommandBox.Create(text, 460, new Padding(0, 8, 0, 2));
+
+        private static Label Grey(Label label)
+        {
+            label.ForeColor = SystemColors.GrayText;
+            return label;
+        }
 
         protected override void Dispose(bool disposing)
         {

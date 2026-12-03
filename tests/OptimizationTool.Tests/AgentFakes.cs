@@ -181,6 +181,6 @@ public static class AgentSetup
     public static async Task<JsonObject> Ask(Client c, string taskId, string text = "Why is it loud?") =>
         await c.Call("agent.ask", new JsonObject { ["idempotencyKey"] = Guid.NewGuid().ToString(), ["taskId"] = taskId, ["text"] = text });
 
-    public static Task<JsonObject> TaskEvent(Client c, string taskId, string type, Func<JsonObject, bool>? match = null, int timeoutMs = 10000) =>
+    public static Task<JsonObject> TaskEvent(Client c, string taskId, string type, Func<JsonObject, bool>? match = null, int timeoutMs = 30000) =>
         c.WaitForEvent(e => e.Str("stream") == "task:" + taskId && e.Str("type") == type && (match is null || match(e["payload"]!.AsObject())), timeoutMs);
 }

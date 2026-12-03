@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Collections.Frozen;
 using System.Text;
 using System.Text.Json;
@@ -50,6 +51,8 @@ public sealed class BridgeRouter
         // v1.2 (m3-agent.md §4). provider.setKey and provider.setClient (m5) are shell-only (sent by ApiKeyRequest / ClientConnector); agent.pair, agent.pairStatus, tool.call are agent-only.
         "provider.list", "provider.connect", "provider.disconnect",
         "agent.start", "agent.get", "agent.active", "agent.ask", "agent.stop", "agent.cancel", "agent.approvePairing",
+        // m9 §21 phase 1: Stop on a running free command (the command trail).
+        "agent.stopCommand",
         "review.preview", "review.submit", "review.export", "review.import",
         // v1.3 (m4-actions.md §4). action.challenge and action.approve are shell-only (sent by PlanApproval).
         "action.catalog", "action.preview", "action.get", "action.decline", "action.undo",
@@ -57,17 +60,20 @@ public sealed class BridgeRouter
         // v1.5 (m6-benchmark.md §2).
         "bench.capabilities", "bench.start", "bench.get", "bench.cancel", "bench.list", "bench.evidence",
         // m9 §1.2 and §2 (contracts/m9-ai-powers.md §8).
-        "ai.getPermissions", "ai.setPermissions", "guide.get", "operation.stop", "operation.transcript",
+        "ai.getPermissions", "ai.setPermissions", "guide.get", "operation.stop", "operation.recheck",
+        // m9 §21.3 "Run it anyway": operation.continue is shell-only since §21 review D4 (the page asks with shell.runAnyway).
         // m9 §6. research.source is shell-only (sent by SourceOpener); the page opens a source with shell.openSource.
         "research.get", "research.start", "research.cancel",
         // m9 §17.3 "Fix for me".
         "action.narrow", "fix.dismiss", "checks.approve", "checks.decline", "checks.list",
+        // m9 §20.7 the folder tree on storage cards (read-only).
+        "storage.tree",
     }.ToFrozenSet(StringComparer.Ordinal);
 
     /// <summary>Renderer-callable methods the shell handles itself (§9). Never forwarded to the backend.</summary>
-    public static readonly FrozenSet<string> ShellMethods = new[] { SettingsLauncher.Method, SettingsLauncher.UrlMethod, ApiKeyRequest.Method, PlanApproval.Method, ImageSave.Method,
+    public static readonly FrozenSet<string> ShellMethods = new[] { SettingsLauncher.Method, SettingsLauncher.UrlMethod, SettingsLauncher.ToolMethod, ApiKeyRequest.Method, PlanApproval.Method, PlanApproval.RunAnywayMethod, ImageSave.Method,
         ClientConnector.StatusMethod, ClientConnector.RegisterMethod, ClientConnector.UnregisterMethod, ClientConnector.InstallMethod, ClientConnector.OpenMethod, ClientConnector.SignInMethod,
-        Backend.BackendConnection.RetryMethod, SourceOpener.Method,
+        Backend.BackendConnection.RetryMethod, SourceOpener.Method, ItemRevealer.Method,
         ProblemReporter.ReportMethod, ProblemReporter.OpenIssueMethod, ProblemReporter.CrashStatusMethod, ProblemReporter.CrashDismissMethod }.ToFrozenSet(StringComparer.Ordinal);
 
     private static readonly JsonDocumentOptions ParseOptions = new() { MaxDepth = 64 };
@@ -168,6 +174,18 @@ public static class BridgeMessages
     public static string Event(JsonNode? notifyParams) =>
         new JsonObject { ["type"] = "event", ["event"] = notifyParams?.DeepClone() }.ToJsonString();
 
-    public static string Backend(string state, JsonNode? detail) =>
-        new JsonObject { ["type"] = "backend", ["state"] = state, ["detail"] = detail?.DeepClone() }.ToJsonString();
+    /// <summary>
+    /// The backend's state for the page, with Windows' language (m9 §20.7): <c>windows {language, format}</c>, the display language
+    /// (CurrentUICulture) and the regional format the user picked (CurrentCulture), as language tags; the page writes dates,
+    /// counts and sizes in <c>format</c>. A tag Windows doesn't name (the invariant culture) is left out.
+    /// </summary>
+    public static string Backend(string state, JsonNode? detail) => Backend(state, detail, CultureInfo.CurrentUICulture, CultureInfo.CurrentCulture);
+
+    internal static string Backend(string state, JsonNode? detail, CultureInfo display, CultureInfo format)
+    {
+        var windows = new JsonObject();
+        if (display.Name.Length > 0) windows["language"] = display.Name;
+        if (format.Name.Length > 0) windows["format"] = format.Name;
+        return new JsonObject { ["type"] = "backend", ["state"] = state, ["detail"] = detail?.DeepClone(), ["windows"] = windows }.ToJsonString();
+    }
 }

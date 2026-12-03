@@ -77,6 +77,23 @@ public interface IActionHandler
     bool NothingToUndo => false;
 
     /// <summary>
+    /// m9 §20.7: the action starts a program the user works through and then waits for its effect (program.uninstall). Its
+    /// provider run is never stopped by Optimus: operation.stop only ends the waiting (the handler returns at once, the
+    /// program keeps running) and the operation ends <c>indeterminate</c> with code <c>not_confirmed</c>, which
+    /// operation.recheck can settle later (gone → verified, else completed). Its "completed" stays completed (the program
+    /// closed without the change), never verified. A restart reconcile that does not see the change is not_confirmed too.
+    /// </summary>
+    bool WaitsForUser => false;
+
+    /// <summary>
+    /// Check again's outcome for a <see cref="WaitsForUser"/> action (operation.recheck): <paramref name="changed"/> is true when
+    /// <paramref name="live"/> equals the plan's after. Verified or completed; the handler gives its own words and result name.
+    /// </summary>
+    ActionOutcome RecheckOutcome(JsonObject live, bool changed) => changed
+        ? new ActionOutcome("verified", (JsonObject)live.DeepClone(), "Checked again: the change is there.")
+        : new ActionOutcome("completed", (JsonObject)live.DeepClone(), "Checked again: it hasn't changed.");
+
+    /// <summary>
     /// Reads live state and builds the plan content, or an ineligible result. Called for preview and again inside
     /// the target lock right before execution; the engine refuses to run if Before/After differ from the approved plan.
     /// </summary>
@@ -117,6 +134,18 @@ public sealed record ActionRequest(string ActionId, JsonObject? Target, JsonObje
     /// Null when the request named no targetRef.
     /// </summary>
     public TargetEvidence? Evidence { get; init; }
+
+    /// <summary>
+    /// Engine-only (m9 §20.7): the local evidence each <c>parameters.items[].targetRef</c> named, in the caller's order, after the
+    /// engine resolved every one by the same rule as <see cref="Evidence"/>. Null when the request names no items.
+    /// </summary>
+    public IReadOnlyList<TargetEvidence>? Items { get; init; }
+
+    /// <summary>
+    /// Engine-only (m9 §20.11 "Try again"): <see cref="Target"/> holds the items of an earlier plan that were not moved
+    /// (<see cref="IItemListHandler.RetryRequest"/>); the handler re-checks each from live state as a new plan.
+    /// </summary>
+    public bool Retry { get; init; }
 }
 
 /// <summary>
@@ -136,8 +165,13 @@ public sealed record ActionResolution(
     IReadOnlyList<string> Tradeoffs,
     string? UndoConditions,
     string? IneligibleCode = null, string? IneligibleMessage = null, string? ManualUri = null,
-    string? Privilege = null, IReadOnlyList<string>? Flags = null, IReadOnlyList<string>? Resources = null, bool? UndoSupported = null)
+    string? Privilege = null, IReadOnlyList<string>? Flags = null, IReadOnlyList<string>? Resources = null, bool? UndoSupported = null,
+    JsonObject? ItemList = null, string? IneligibleCategory = null)
 {
+    // IneligibleCategory (m9 §20.7): which kind of protected target refused it (plan ineligible.category), e.g. program.uninstall
+    // optimus (Optimus itself) | driver | windows | runtime | security_center | …; null when the code says enough.
+    // ItemList (m9 §20.7): the item list the user sees (plan.itemList, or a fix step's), also on an ineligible resolution
+    // (its left-out items say why). Display only; the target binds what runs.
     // Privilege: per-target override of the handler default ("none" | "admin"); null = the handler's.
     // Flags: added to the handler's (never removes one). Resources: canonical keys of everything the step reads or
     // writes (contracts/m9-ai-powers.md §3.1, ResourceKeys); the plan's lock set.
@@ -149,13 +183,49 @@ public sealed record ActionResolution(
 }
 
 /// <summary>The approved plan as the handler executes it. PlanHash is passed through to elevation untouched.</summary>
-public sealed record ActionExecution(string PlanId, string PlanHash, JsonObject Target, JsonObject Before, JsonObject After, JsonObject? Parameters);
+public sealed record ActionExecution(string PlanId, string PlanHash, JsonObject Target, JsonObject Before, JsonObject After, JsonObject? Parameters)
+{
+    /// <summary>
+    /// m9 §20.11: an item-list handler (<see cref="IItemListHandler"/>) reports each item as it ends ({n, state}); the engine
+    /// keeps it on the operation (its item list and "n of k"). Null when nobody listens.
+    /// </summary>
+    public Action<JsonObject>? ItemDone { get; init; }
+}
 
 /// <summary>
 /// state: verified (target now equals After) | failed (still equals Before) | indeterminate (anything else or unknown)
-/// | declined (e.g. UAC cancelled) | completed (provider operation finished; see Observed for its own result).
+/// | declined (e.g. UAC cancelled) | completed (provider operation finished; see Observed for its own result)
+/// | partial (an item-list handler, m9 §20.11: some items done, some not; Observed.items says which).
 /// </summary>
-public sealed record ActionOutcome(string State, JsonObject Observed, string ReceiptText, string? Code = null, string? Message = null);
+public sealed record ActionOutcome(string State, JsonObject Observed, string ReceiptText, string? Code = null, string? Message = null)
+{
+    /// <summary>m9 §20.7: a finer host code under Code (operation error.reason), e.g. program.uninstall not_opened, wait_timed_out.</summary>
+    public string? Reason { get; init; }
+    /// <summary>m9 §20.7: the Windows error number behind a failure (operation error.win32), beside the message.</summary>
+    public int? Win32 { get; init; }
+}
+
+/// <summary>
+/// m9 §20.7, §20.11: a handler whose plan is a list of items with an outcome each (files.recycle). Its resolution carries
+/// <see cref="ActionResolution.ItemList"/>; its outcome's Observed is {items: [{n, state}], leftOut?: [{name, reason}],
+/// records?: [...]} (records: the handler's local anchors for put back, kept on the operation, never in a view); "partial" is
+/// one of its outcome states. Undo is per item (<c>action.undo {operationId, items}</c>), Try again a new plan
+/// (<c>action.preview {retryOf}</c>).
+/// </summary>
+public interface IItemListHandler
+{
+    /// <summary>
+    /// The put-back request (the engine sets Undo) for the items among <paramref name="wanted"/> (item numbers; null = every
+    /// moved item), from the plan's target and the operation's records. Null when none of them can be put back.
+    /// </summary>
+    ActionRequest? PutBackRequest(JsonObject target, JsonArray records, IReadOnlyList<int>? wanted);
+
+    /// <summary>
+    /// Try again: the request (the engine sets Retry) for the items of <paramref name="target"/> whose state in
+    /// <paramref name="items"/> ({n, state}) says they were not moved and may be tried again. Null when there are none.
+    /// </summary>
+    ActionRequest? RetryRequest(JsonObject target, JsonArray items);
+}
 
 /// <summary>An undo step names the broker's own protected record of the original step (m9 §3.5).</summary>
 public sealed record ElevatedUndoOf(string ReceiptId, int N);
@@ -208,8 +278,17 @@ public interface IElevation
     ElevatedJournal? Journal(string planId);
 }
 
-/// <summary>One administrator check of a read request (m9 §17.2): catalog id and version (Agent.AdminChecks), window in days or null.</summary>
-public sealed record ElevatedReadCheck(int N, string Id, string HandlerVersion, int? WindowDays);
+/// <summary>
+/// One item of a read request (m9 §17.2): a compiled check (catalog id and version, Agent.AdminChecks; window in days or
+/// null), or a command item (m9 §21.11 item 6; Commands.AdminReads): an entry of the admin list or the AI's own command
+/// (id "command"), with the exact <see cref="Command"/> text as it will be shown and run, and for the AI's own command its
+/// <see cref="Why"/>. Version Commands.AdminReads.Version; no window.
+/// </summary>
+public sealed record ElevatedReadCheck(int N, string Id, string HandlerVersion, int? WindowDays)
+{
+    public string? Command { get; init; }
+    public string? Why { get; init; }
+}
 
 /// <summary>One read request: 1–4 checks, <c>n</c> strictly ascending from 1. One UAC prompt and one helper window.</summary>
 public sealed record ElevatedReadRequest(string RequestId, IReadOnlyList<ElevatedReadCheck> Checks)

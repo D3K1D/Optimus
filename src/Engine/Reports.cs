@@ -65,7 +65,7 @@ internal sealed class ReportBuilder(Fixture fixture, AuditCatalog catalog, Setti
                 var settingsPaths = paths ?? SettingsPaths.None;
                 settingsPaths.Add(finding, draft.Card.SettingsUri);
                 findings.Add(finding);
-                var card = rule is FixtureRule fr ? Followups.CardFromFixture(fr.Def, reportId, finding) : Followups.CardFromDraft(reportId, finding, draft);
+                var card = rule is FixtureRule fr ? Followups.CardFromFixture(fr.Def, reportId, finding) : Followups.CardFromDraft(reportId, finding, draft, rule.Way);
                 settingsPaths.Add(card, card["settingsUri"]?.GetValue<string>());
                 cards.Add(card);
                 produced++;

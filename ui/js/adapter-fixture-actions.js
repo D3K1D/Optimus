@@ -8,15 +8,15 @@
                                                             the shell, §8): approves, unless fixture.setApproval set another answer.
      fixture.setApproval {status, error?}                   the next approval answers declined / unavailable / error (once).
      fixture.drift {}                                       changes the power plan behind the app's back (undo then refuses).
+     fixture.setApproval {error:"blocked_in_sequence", n?, detail?}  a checklist's next approval: refused for the whole plan in order.
      fixture.setApproval {tick:false}                       the simulated dialog's tick was not given: a flagged plan is declined.
      fixture.proposeFix {sample?|args?, fixSteps?}          an assistant's fix plan appears (m9 §4 propose_fix; samples below).
                                                             Returns the propose_fix tool result, or its tool error.
      fixture.failStep {n, outcome?}                         the next approved fix fails (or goes indeterminate) at step n.
      fixture.resetFixPc {}                                  puts the fix targets back as they were (demo again).
-     fixture.setAdminAvailable {available}                  administrator steps in fixes (and elevated scripts). Off by default, as the host until the
+     fixture.setAdminAvailable {available}                  administrator steps in fixes. Off by default, as the host until the
                                                             broker batch lands: a fix with an admin step is ineligible
                                                             (admin_unavailable). On: the admin badge, order and states can be shown.
-     M9 §5 approved scripts: adapter-fixture-scripts.js (plans kind script, their run, operation.transcript, its dev hooks).
    Writes nothing anywhere: the "PC" is a few values in the fixture's state. */
 (function (root) {
   'use strict';
@@ -29,6 +29,24 @@
     'service.disable': '1.1.0', 'startup.disable': '1.1.0', 'task.disable': '1.1.0', 'firewall.block_app': '1.1.0', 'app.set_gpu_preference': '1.1.0',
     'process.end': '1.1.0', 'manual.open': '1.1.0' };
   function versionOf(actionId) { return HANDLER_VERSIONS[actionId] || '1.0.0'; }
+  // m9 §20.12: the host's ONE table, helper failure code → case (src/Engine/Actions/AdminFailCases.cs; the design's adminFail
+  // keys, v93). The host sends the case as adminCase beside the code; this copy is checked against it (HelperFailureTests).
+  var ADMIN_FAIL_CASES = {
+    broker_missing: 'helperMissing', broker_mismatch: 'helperMissing', server_mismatch: 'helperMissing', session_mismatch: 'helperMissing',
+    version_mismatch: 'helperMissing', journal_failed: 'helperMissing',
+    broker_not_started: 'windowsBlocked',
+    uac_cancelled: 'promptDeclined',
+    broker_cancelled: 'cancelled',
+    different_admin: 'otherAccount',
+    broker_timeout: 'noStart',
+    write_timeout: 'tooLong', timeout: 'tooLong',
+    journal_busy: 'busy', helper_busy: 'busy',
+    bad_request: 'internal', bad_nonce: 'internal', nonce_reuse: 'internal', replayed: 'internal', plan_mismatch: 'internal',
+    action_not_allowed: 'internal', check_not_allowed: 'internal', serialisation: 'internal', malformed: 'internal', interrupted: 'internal',
+    broker_exited: 'internal',
+    managed: 'managed', policy_changed: 'managed'
+  };
+  function adminFailCase(code) { return (code && Object.prototype.hasOwnProperty.call(ADMIN_FAIL_CASES, code)) ? ADMIN_FAIL_CASES[code] : null; }
   // Design v62 ("Nothing to undo"): actions that change nothing that would need undoing send undo {supported: false,
   // nothingToUndo: true} on the plan (and a step). The host's list (IActionHandler.NothingToUndo): the three Defender actions,
   // repair.sfc, repair.dism_restorehealth, network.flush_dns and restore_point.create (not in the fixture's catalog); never on
@@ -61,6 +79,10 @@
       group: 'power', what: 'Sets one listed power setting, such as when the screen turns off, plugged in and on battery.', flags: [] },
     { actionId: 'cleanup.empty_recycle_bin', label: 'Empty the Recycle Bin', privilege: 'none', undo: false, enabled: true, kind: 'setting',
       group: 'cleanup', what: 'Deletes everything in the Recycle Bin for good, as it is now.', flags: ['irreversible', 'data_loss'] },
+    // m9 §20.7: the host's RecycleFilesHandler (src/Windows/Actions/Files): items named by evidence of Biggest folders and files.
+    { actionId: 'files.recycle', label: 'Move to the Recycle Bin', privilege: 'none', undo: true, enabled: true, kind: 'setting',
+      group: 'storage', what: 'Moves the listed files and folders from your own folders to the Recycle Bin. You can put them back from there.', flags: [],
+      targetKind: 'file or folder from Biggest folders and files' },
     { actionId: 'service.disable', label: 'Turn off a service', privilege: 'admin', undo: true, enabled: true, kind: 'setting',
       group: 'services', what: 'Sets a Windows service to start only when needed, and can stop it now.', flags: [] },
     // m9 §13 report-only actions (the host's RepairHandler and FlushDnsHandler): they end completed, never verified.
@@ -74,7 +96,11 @@
       what: 'Clears the list of website addresses Windows remembers, so it looks them up again; nothing else changes.', flags: [] },
     // The host's ExplorerRestartHandler, report-only like the repairs (design v59; the host batch that makes it ReportsOnly).
     { actionId: 'explorer.restart', label: 'Restart Windows Explorer', privilege: 'none', undo: false, enabled: true, kind: 'provider', group: 'apps',
-      what: 'Restarts the Windows shell (taskbar, Start and folder windows) for you; open folder windows close.', flags: ['data_loss'] }
+      what: 'Restarts the Windows shell (taskbar, Start and folder windows) for you; open folder windows close.', flags: ['data_loss'] },
+    // m9 §20.7: the host's ProgramUninstallHandler (adapter-fixture-uninstall.js runs it).
+    { actionId: 'program.uninstall', label: 'Uninstall a program', privilege: 'none', undo: false, enabled: true, kind: 'provider', group: 'apps',
+      what: 'Opens a program\'s own uninstaller as you, as Windows Settings does; you follow its steps. To get the program back, install it again.',
+      flags: ['irreversible', 'runs_code'], targetKind: 'installed program (from installed apps)' }
   ];
   // m9 §3.1 lock keys, as the host's handlers name them (the fixture's targets are labels, so these are illustrative).
   var RESOURCES = { 'power.select_scheme': function (t) { return ['power:' + t.id.toUpperCase()]; },
@@ -85,7 +111,8 @@
     'network.flush_dns': function () { return ['dns:cache']; }, 'explorer.restart': function () { return ['shell:explorer']; } };
   // m9 §4 plan kinds of the single (M4) actions.
   var KIND = { 'power.select_scheme': 'setting', 'firewall.enable_public': 'setting', 'defender.update_signatures': 'provider', 'defender.quick_scan': 'provider',
-    'defender.full_scan': 'provider', 'manual.open': 'manual', 'repair.sfc': 'provider', 'repair.dism_restorehealth': 'provider', 'network.flush_dns': 'provider', 'explorer.restart': 'provider' };
+    'defender.full_scan': 'provider', 'manual.open': 'manual', 'repair.sfc': 'provider', 'repair.dism_restorehealth': 'provider', 'network.flush_dns': 'provider', 'explorer.restart': 'provider',
+    'program.uninstall': 'provider' };
   // The report-only actions (the host's ReportsOnly): what each tool reports (Repair.Outcome, FlushDnsHandler.Execute), as
   // [operation state, receipt text]; the fixture's default result first. fixture.setReportResult picks another.
   var REPORTS = {
@@ -146,6 +173,7 @@
       if (progress) ev.progress = progress;
       if (op.manualUri) ev.manualUri = op.manualUri;
       if (op.settingsPath) ev.settingsPath = op.settingsPath;
+      if (op.adminSession) ev.adminSession = op.adminSession; // §21 P4: the helper's session opening (checklists)
       ctx.emit('user', 'operation.state', ev);
     }
     // Design v59: the settingsPath the host sends beside a Settings page (English Windows only; ctx owns the one table).
@@ -253,6 +281,7 @@
       if (!c) throw E(-32602, 'invalid params', { field: 'actionId' });
       var res = undoOf ? undoOf
         : p.targetRef && !p._evidence ? bad('unknown_target', NO_TARGET)   // no handler sees the request (§3.1)
+          : p.actionId === 'program.uninstall' && uninstall ? uninstall.resolve(p._sample || null, p._evidence || null)   // m9 §20.7
           : HANDLED[p.actionId] ? resolveHandler({ actionId: p.actionId, parameters: p.parameters || null, evidence: p._evidence || null })
             : resolve(p.actionId, p.parameters, p.findingId);
       // m9 §17.1: an AI's administrator change needs administrator rights in its task's grant (by the resolved privilege).
@@ -273,11 +302,18 @@
         targetRef: p.targetRef ? { evidenceId: p.targetRef.evidenceId } : null, undoOf: p.undoOf || null,
         createdAt: now(), expiresAt: new Date(Date.now() + 300000).toISOString(),
         status: bad_ ? 'ineligible' : 'awaiting_user',
-        ineligible: bad_ ? withPath({ code: res.ineligible.code, message: res.ineligible.message, manualUri: res.ineligible.manualUri || null }, res.ineligible.manualUri) : null };
+        // m9 §20.7: a protected target's kind (program.uninstall: optimus, driver, …), as the host sends it.
+        ineligible: bad_ ? withPath(Object.assign({ code: res.ineligible.code, message: res.ineligible.message, manualUri: res.ineligible.manualUri || null }, res.ineligible.category ? { category: res.ineligible.category } : {}), res.ineligible.manualUri) : null };
+      // m9 §20.7: an item-list plan shows its items and the left-out ones (also when ineligible); Try again names its operation.
+      if (res.itemList) plan.itemList = clone(res.itemList);
+      if (p.retryOf) plan.retryOf = p.retryOf;
       bindCard(plan, p._card || null, plan.requestedBy);   // m9 §17.3: cardId, attemptId (null when none)
-      return ctx.sha256({ planId: plan.planId, actionId: plan.actionId, handlerVersion: plan.handlerVersion, target: plan.target, before: plan.before,
+      var hashed = { planId: plan.planId, actionId: plan.actionId, handlerVersion: plan.handlerVersion, target: plan.target, before: plan.before,
         after: plan.after, parameters: plan.parameters, privilege: plan.privilege, findingId: plan.findingId, expiresAt: plan.expiresAt, what: plan.what,
-        flags: plan.flags, resources: plan.resources, kind: plan.kind, why: plan.why }).then(function (h) {
+        flags: plan.flags, resources: plan.resources, kind: plan.kind, why: plan.why };
+      if (plan.itemList) hashed.itemList = plan.itemList;
+      if (plan.retryOf) hashed.retryOf = plan.retryOf;
+      return ctx.sha256(hashed).then(function (h) {
         plan.planHash = h;
         X().plans[plan.planId] = plan;
         emitPlan(plan);
@@ -321,17 +357,290 @@
         if (card && card.actionId === q.actionId && card.actionParameters) params = clone(card.actionParameters);
       }
       var req = Object.assign({}, q, { parameters: params });
+      if (q.actionId === RECYCLE) return makePlan(req, null, recycleResolve(params, function (id) { return desktopEvidence(id, q.findingId || null, q.reportId || null); }));
       if (q.targetRef) req._evidence = desktopEvidence(q.targetRef.evidenceId, q.findingId || null, q.reportId || null);
       return makePlan(req);
     }
+    /* ---------- m9 §20.7, §20.11: files.recycle (the host's RecycleFilesHandler and ActionService.Items.cs) ----------
+       The fixture's "disk" is a small table of items (X().files, by path); nothing anywhere is moved. Items are named by
+       evidence of the check "Biggest folders and files" (collector user.folders, subject folders.item.…, value.path); fixture.storageItems adds
+       that evidence to a stored report. The shapes are the host's: plan.itemList {kind, items, leftOut, totalBytes}, the
+       target's pinned items, op.itemList {kind, items [{n, name, state}], leftOut, done, of}, "n of k" progress. */
+    var RECYCLE = 'files.recycle';
+    var RECYCLE_WORDS = { undo: 'You can put them back from the Recycle Bin.', done: 'Moved to the Recycle Bin.', partial: 'Some items couldn’t be moved.',
+      none: 'Nothing was moved.', putBack: 'Put back from the Recycle Bin.',
+      protected: 'Optimus only removes things inside your own folders and temporary files, never a whole folder like Downloads, Windows or other programs’ folders.',
+      cloud: 'It’s kept in OneDrive or another cloud folder, so removing it here would remove it everywhere.',
+      noRecycleBin: 'This drive has no Recycle Bin, and Optimus never deletes things for good.', unsafe: 'Optimus can’t move these safely.',
+      nameTaken: 'Couldn’t put back: something with the same name is there now. You can restore it from the Recycle Bin yourself.',
+      binEmptied: 'Couldn’t put back: it’s no longer in the Recycle Bin.', folderGone: 'Couldn’t put back: the folder it came from no longer exists.',
+      deleted: 'Windows deleted an item for good instead of moving it to the Recycle Bin, so Optimus stopped.' };
+    var RECYCLE_CODES = { protected: 'protected', cloud: 'cloud_synced', noRecycleBin: 'no_recycle_bin', unsafe: 'unsafe_item',
+      nameTaken: 'name_taken', binEmptied: 'bin_emptied', folderGone: 'folder_gone' };
+    var RECYCLE_ORDER = ['protected', 'cloud', 'noRecycleBin', 'binEmptied', 'folderGone', 'nameTaken', 'unsafe'];
+    function seedFiles() {
+      var d = 'C:\\Users\\you\\Downloads';
+      var t = {};
+      t[d + '\\Old phone backup 2023'] = { name: 'Old phone backup 2023', kind: 'folder', place: 'Downloads', known: 'downloads', size: 10307921510, files: 1204, changed: '2024-03-14T10:00:00.0000000Z', used: '2024-04-02T00:00:00Z' };
+      t[d + '\\setup-installer.exe'] = { name: 'setup-installer.exe', kind: 'file', place: 'Downloads', known: 'downloads', size: 1288490188, files: null, changed: '2025-01-03T10:00:00.0000000Z', used: '2025-01-03T00:00:00Z' };
+      t[d + '\\Videos to sort\\holiday-video-final-final.mp4'] = { name: 'holiday-video-final-final.mp4', kind: 'file', place: 'Downloads › Videos to sort', known: 'downloads', size: 901775360, files: null, changed: '2024-08-22T10:00:00.0000000Z', used: null, inUse: true };
+      t[d + '\\invoice-scan.pdf'] = { name: 'invoice-scan.pdf', kind: 'file', place: 'Downloads', known: 'downloads', size: 2202010, files: null, changed: '2025-02-01T10:00:00.0000000Z', used: null };
+      t['C:\\Users\\you\\OneDrive\\Pictures\\Camera roll'] = { name: 'Camera roll', kind: 'folder', block: 'cloud' };
+      t[d + '\\Shortcut to Projects'] = { name: 'Shortcut to Projects', kind: 'file', block: 'unsafe' };
+      t['C:\\Windows\\Temp'] = { name: 'Temp', kind: 'folder', block: 'protected' };
+      // A place deep in a known folder (the host's PlaceText: the first folder, "…", the last) and a drive with no Recycle Bin.
+      t['C:\\Users\\you\\Documents\\Projects\\2021\\Phone\\Old backups'] = { name: 'Old backups', kind: 'folder', place: 'Documents › Projects › … › Phone', known: 'documents',
+        size: 3435973837, files: 3120, changed: '2023-11-05T10:00:00.0000000Z', used: null };
+      t['E:\\render-cache'] = { name: 'render-cache', kind: 'folder', block: 'noRecycleBin' };
+      return t;
+    }
+    function files() { var x = X(); if (!x.files) x.files = seedFiles(); return x.files; }
+    function mostCommon(leftOut) {
+      var n = {};
+      leftOut.forEach(function (l) { n[l.reason] = (n[l.reason] || 0) + 1; });
+      return Object.keys(n).sort(function (a, b) { return (n[b] - n[a]) || (RECYCLE_ORDER.indexOf(a) - RECYCLE_ORDER.indexOf(b)); })[0] || 'unsafe';
+    }
+    function viewItem(i) { return { n: i.n, name: i.name, kind: i.kind, place: i.place, size: i.size, files: i.files, changed: i.changed, used: i.used }; }
+    function itemList(kind, items, leftOut) {
+      return { kind: kind, items: items.map(viewItem), leftOut: clone(leftOut), totalBytes: items.reduce(function (s, i) { return s + i.size; }, 0) };
+    }
+    function recycleResolution(items, leftOut, putBack) {
+      var at = function (where) { return { items: items.map(function (i) { return { n: i.n, at: where }; }) }; };
+      var bytes = items.reduce(function (s, i) { return s + i.size; }, 0);
+      return { target: { type: putBack ? 'files_put_back' : 'files', id: ctx.randomHex(16), label: items.length === 1 ? '1 item' : items.length + ' items', items: clone(items) },
+        before: at(putBack ? 'bin' : 'place'), after: at(putBack ? 'place' : 'bin'),
+        rows: [{ label: 'Items', before: (items.length === 1 ? '1 item' : items.length + ' items') + ' · ' + Math.round(bytes / 1048576) + ' MB', after: putBack ? 'Put back' : 'In the Recycle Bin' }],
+        context: [], tradeoffs: [], privilege: 'none', undo: putBack ? { supported: false, conditions: null } : { supported: true, conditions: RECYCLE_WORDS.undo },
+        resources: items.map(function (i) { return 'file:' + i.path.toLowerCase(); }).concat(['recycle_bin:user']),
+        itemList: itemList(putBack ? 'putBack' : 'recycle', items, leftOut) };
+    }
+    function blockedResolution(leftOut, kind) {
+      var why = mostCommon(leftOut);
+      var r = bad(RECYCLE_CODES[why] || 'unsafe_item', RECYCLE_WORDS[why] || RECYCLE_WORDS.unsafe);
+      r.itemList = { kind: kind, items: [], leftOut: clone(leftOut), totalBytes: 0 };
+      return r;
+    }
+    // The handler's Resolve from evidence: 1–20 items, each from Biggest folders and files; refused items left out.
+    function recycleResolve(params, evidenceOf) {
+      var list = params && params.items;
+      if (!params || Object.keys(params).length !== 1 || !Array.isArray(list) || !list.length) return bad('invalid_arguments', 'This change takes items: [{targetRef}].');
+      if (list.some(function (x) { return !x || !x.targetRef || typeof x.targetRef.evidenceId !== 'string'; })) return bad('invalid_arguments', 'This change takes items: [{targetRef}].');
+      if (list.length > 20) return bad('too_large', 'At most 20 items can be moved in one change.');
+      var ev = list.map(function (x) { return evidenceOf(x.targetRef.evidenceId); });
+      if (ev.some(function (e) { return !e; })) return bad('unknown_target', NO_TARGET);
+      if (ev.some(function (e) { return e.collectorId !== 'user.folders' || String(e.subject).indexOf('folders.item.') !== 0 || !e.value || typeof e.value.path !== 'string'; })) return bad('unknown_target', 'That isn\'t a file or folder from Biggest folders and files.');
+      var items = [], leftOut = [];
+      ev.forEach(function (e, k) {
+        var f = files()[e.value.path];
+        if (!f || f.block || f.state === 'moved') { leftOut.push({ name: f ? f.name : fileName(e.value.path), reason: f && f.block ? f.block : 'unsafe' }); return; }
+        items.push(Object.assign({ n: items.length + 1, path: e.value.path, ref: list[k].targetRef.evidenceId }, clone(f)));
+      });
+      items.forEach(function (i) { delete i.inUse; delete i.block; delete i.state; delete i.bin; });
+      return items.length ? recycleResolution(items, leftOut, false) : blockedResolution(leftOut, 'recycle');
+    }
+    function startList(plan) {
+      var l = plan.itemList || { kind: 'recycle', items: [], leftOut: [] };
+      return { kind: l.kind, items: l.items.map(function (i) { return { n: i.n, name: i.name, state: 'pending' }; }), leftOut: clone(l.leftOut), done: 0, of: l.items.length };
+    }
+    function setState(list, n, state) {
+      list.items.forEach(function (i) { if (i.n === n) i.state = state; });
+      list.done = list.items.filter(function (i) { return i.state !== 'pending'; }).length;
+    }
+    function emitItems(op) {
+      var ev = { operationId: op.operationId, planId: op.planId, state: op.state, itemList: clone(op.itemList) };
+      if (op.receipt) ev.receipt = clone(op.receipt);
+      if (op.progress) ev.progress = op.progress;
+      ctx.emit('user', 'operation.state', ev);
+    }
+    // One item per step, as the host's handler (one operation per item, in order), with each item's event and "n of k".
+    function approveRecycle(plan) {
+      plan.status = 'approved'; emitPlan(plan);
+      var t = now(), putBack = plan.target.type === 'files_put_back';
+      var op = { operationId: 'op-' + ctx.randomHex(16), planId: plan.planId, actionId: plan.actionId, state: 'prepared', receipt: null, undo: null, error: null,
+        progress: null, findingId: plan.findingId, requestedBy: clone(plan.requestedBy), createdAt: t, updatedAt: t, steps: [], itemList: startList(plan), _records: [] };
+      journal(op, 'prepared', null);
+      X().ops[op.operationId] = op;
+      plan.status = 'running'; emitPlan(plan);
+      emitOp(op, null);
+      var job = 'op:' + op.operationId, items = plan.target.items, stopped = false;
+      items.forEach(function (item, k) {
+        ctx.later(job, function () {
+          var f = files()[item.path], state;
+          if (putBack) {
+            state = !f ? 'failed' : f.taken ? 'nameTaken' : f.binEmptied ? 'binEmptied' : f.folderGone ? 'folderGone' : 'restored';
+            if (state === 'restored') { f.state = 'place'; delete f.bin; }
+          } else if (stopped) state = 'notRun';   // after an item Windows deleted for good nothing runs
+          else {
+            // fixture.recycleState: refused at run time (leftOut, its reason), deleted for good, or a failed move.
+            state = !f ? 'gone' : f.leftOutAtRun ? 'leftOut' : f.deleted ? 'deleted' : f.fail ? 'failed' : f.inUse ? 'inuse' : 'moved';
+            if (state === 'leftOut') op.itemList.leftOut.push({ name: item.name, reason: f.leftOutAtRun });
+            if (state === 'deleted') { stopped = true; f.state = 'deleted'; }
+            if (state === 'moved') { f.state = 'moved'; f.bin = 'C:\\$Recycle.Bin\\S-1-5-21\\$R' + ctx.randomHex(6).toUpperCase(); op._records.push({ n: item.n, path: item.path, bin: f.bin }); }
+          }
+          setState(op.itemList, item.n, state);
+          op.progress = op.itemList.done + ' of ' + op.itemList.of;
+          if (k === items.length - 1) return;
+          ctx.save(); emitItems(op);
+        }, 300 * (k + 1));
+      });
+      ctx.later(job, function () {
+        var states = op.itemList.items.map(function (i) { return i.state; }), good = putBack ? 'restored' : 'moved';
+        var ok = states.filter(function (s) { return s === good; }).length;
+        var deleted = states.indexOf('deleted') >= 0;
+        op.state = deleted ? 'indeterminate' : ok === states.length ? 'verified' : ok > 0 ? 'partial' : 'failed';
+        op.progress = op.itemList.done + ' of ' + op.itemList.of;
+        var observed = { items: op.itemList.items.map(function (i) { return { n: i.n, state: i.state }; }), leftOut: [] };
+        if (deleted) { op.observed = observed; op.error = { code: 'deleted_permanently', message: RECYCLE_WORDS.deleted }; }
+        else if (op.state === 'verified') op.receipt = { receiptId: 'rcpt-' + ctx.randomHex(16), verifiedAt: now(), observed: observed, text: putBack ? RECYCLE_WORDS.putBack : RECYCLE_WORDS.done, benefit: 'unmeasured' };
+        else {
+          op.observed = observed;
+          var first = states.filter(function (s) { return s === 'nameTaken' || s === 'binEmptied' || s === 'folderGone'; })[0];
+          op.error = { code: op.state === 'partial' ? 'partial' : putBack ? (RECYCLE_CODES[first] || 'not_put_back') : states.every(function (s) { return s === 'gone' || s === 'leftOut'; }) ? 'stale_plan' : states.indexOf('inuse') >= 0 ? 'in_use' : 'not_moved',
+            message: op.state === 'partial' ? RECYCLE_WORDS.partial : RECYCLE_WORDS.none };
+        }
+        op.undo = !putBack && ok > 0 && !deleted ? { available: true, reason: null } : { available: false, reason: ok > 0 && !deleted ? 'not_supported' : 'not_verified' };
+        journal(op, op.state, op.error ? op.error.code : null);
+        plan.status = op.state;
+        if (putBack && plan.undoOf) {
+          var original = X().ops[plan.undoOf];
+          if (original && original.itemList) {
+            op.itemList.items.forEach(function (i) { if (['restored', 'nameTaken', 'binEmptied', 'folderGone'].indexOf(i.state) >= 0) setState(original.itemList, i.n, i.state); });
+            refreshUndo(original);
+            emitItems(original);
+          }
+        }
+        emitPlan(plan); emitItems(op); ctx.save();
+      }, 300 * items.length);
+      return { status: 'approved', operationId: op.operationId };
+    }
+    function refreshUndo(op) {
+      if (!op.undo || !op.undo.available) return;
+      if (op.itemList.items.some(function (i) { return ['moved', 'nameTaken', 'folderGone'].indexOf(i.state) >= 0; })) return;
+      op.undo = { available: false, reason: 'undone' };
+    }
+    // action.undo {operationId, items?}: a put-back plan with its own approval; refusals show on the original items at once.
+    function undoRecycle(op, plan, p) {
+      var wanted = null;
+      if (p.items != null) {
+        if (!Array.isArray(p.items) || !p.items.length || p.items.length > 20 || p.items.some(function (n) { return !Number.isInteger(n) || n < 1 || n > 20; }))
+          throw E(-32602, 'invalid params', { field: 'items' });
+        wanted = p.items.filter(function (n, k) { return p.items.indexOf(n) === k; });
+      }
+      var params = { actionId: RECYCLE, findingId: plan.findingId, reportId: plan.reportId, undoOf: op.operationId };
+      if (op.state !== 'verified' && op.state !== 'partial') return makePlan(params, null, bad('not_verified', 'Only a confirmed change can be undone.'));
+      var all = op.itemList.items.filter(function (i) { return ['moved', 'nameTaken', 'folderGone'].indexOf(i.state) >= 0; }).map(function (i) { return i.n; });
+      var can = op.itemList.items.filter(function (i) { return ['moved', 'nameTaken', 'folderGone', 'binEmptied'].indexOf(i.state) >= 0; }).map(function (i) { return i.n; });
+      var want = wanted || all;
+      if (!want.length) throw E(-32013, 'invalid_state', { reason: 'not_undoable' });
+      want.forEach(function (n) { if (can.indexOf(n) < 0) throw E(-32013, 'invalid_state', { reason: 'not_undoable', n: n }); });
+      var items = [], leftOut = [];
+      plan.target.items.filter(function (i) { return want.indexOf(i.n) >= 0; }).forEach(function (i) {
+        var f = files()[i.path], why = !f || !f.bin ? 'binEmptied' : f.binEmptied ? 'binEmptied' : f.taken ? 'nameTaken' : f.folderGone ? 'folderGone' : null;
+        if (why) leftOut.push({ n: i.n, name: i.name, reason: why });
+        else items.push(Object.assign(clone(i), { bin: f.bin }));
+      });
+      leftOut.forEach(function (l) { setState(op.itemList, l.n, l.reason); });
+      if (leftOut.length) emitItems(op);
+      return makePlan(params, null, items.length ? recycleResolution(items, leftOut, true) : blockedResolution(leftOut, 'putBack'));
+    }
+    // action.preview {retryOf}: a new user plan for the items not moved (in use, failed, not reached, left out at run time).
+    // Or (program.uninstall still installed, not confirmed or not started): a new user plan for the same evidence, resolved
+    // again (the host's PlanEvidence: from the earlier plan's task or finding, never the page's report).
+    function retryRecycle(q) {
+      var op = getOp(q.retryOf), plan = getPlan(op.planId);
+      if (plan.kind !== 'fix' && plan.actionId === 'program.uninstall' && plan.targetRef && uninstall) {
+        if (q.actionId != null && q.actionId !== plan.actionId) throw E(-32602, 'invalid params', { field: 'actionId' });
+        if (plan.undoOf || ['completed', 'failed', 'indeterminate'].indexOf(op.state) < 0) throw E(-32013, 'invalid_state', { reason: 'not_retryable' });
+        var kept = (X().uninstallSamples || {})[plan.planId] || null, sample = kept && kept.sample || null;
+        var ev = kept && kept.evidence || desktopEvidence(plan.targetRef.evidenceId, plan.findingId || null, plan.reportId || null);
+        return makePlan({ actionId: plan.actionId, parameters: null, findingId: plan.findingId, reportId: plan.reportId, targetRef: clone(plan.targetRef),
+          retryOf: op.operationId, _sample: sample, _evidence: ev }, null).then(function (made) { keepSample(made.planId, sample, kept && kept.evidence); return made; });
+      }
+      if (plan.kind === 'fix' || plan.actionId !== RECYCLE) throw E(-32602, 'invalid params', { field: 'retryOf' });
+      if (q.actionId != null && q.actionId !== RECYCLE) throw E(-32602, 'invalid params', { field: 'actionId' });
+      if (plan.undoOf || ['partial', 'failed', 'indeterminate'].indexOf(op.state) < 0) throw E(-32013, 'invalid_state', { reason: 'not_retryable' });
+      var again = op.itemList.items.filter(function (i) { return ['inuse', 'failed', 'notRun', 'leftOut'].indexOf(i.state) >= 0; }).map(function (i) { return i.n; });
+      var picked = plan.target.items.filter(function (i) { return again.indexOf(i.n) >= 0; });
+      if (!picked.length) throw E(-32013, 'invalid_state', { reason: 'nothing_to_retry' });
+      var items = [], leftOut = [];
+      picked.forEach(function (i) {
+        var f = files()[i.path];
+        if (!f || f.block || f.state === 'moved') leftOut.push({ name: i.name, reason: 'unsafe' });
+        else items.push(Object.assign(clone(i), { n: items.length + 1 }));
+      });
+      var params = { items: picked.map(function (i) { return { targetRef: { evidenceId: i.ref } }; }) };
+      return makePlan({ actionId: RECYCLE, parameters: params, findingId: plan.findingId, reportId: plan.reportId, retryOf: op.operationId }, null,
+        items.length ? recycleResolution(items, leftOut, false) : blockedResolution(leftOut, 'recycle'));
+    }
+    // The uninstall sample a plan was made from and the task evidence it named (fixture only), so Try again resolves the same program.
+    function keepSample(planId, sample, evidence) {
+      if (!X().uninstallSamples) X().uninstallSamples = {};
+      X().uninstallSamples[planId] = { sample: sample || null, evidence: evidence || null }; ctx.save();
+    }
+    // shell.revealItem {planId, n, item}: the shell asks the host for the stored path (files.revealPath) and shows it.
+    function revealItem(p) {
+      if (!p || Object.keys(p).length !== 3 || typeof p.planId !== 'string' || !Number.isInteger(p.n) || p.n < 1 || p.n > 6 || !Number.isInteger(p.item) || p.item < 1 || p.item > 20)
+        throw E(-32602, 'invalid params', { field: 'params' });
+      var plan = X().plans[p.planId];
+      var target = !plan ? null : plan.kind === 'fix' ? ((plan.steps || []).filter(function (s) { return s.n === p.n; })[0] || {}).target : p.n === 1 && plan.actionId === RECYCLE ? plan.target : null;
+      var row = target && Array.isArray(target.items) ? target.items.filter(function (i) { return i.n === p.item; })[0] : null;
+      if (!row) return { status: 'unknown' };
+      X().revealed = row.path; // fixture only: what Explorer would have shown
+      return { status: 'opened' };
+    }
+    // fixture.storageItems {reportId}: the check "Biggest folders and files" ran: its evidence (one per item) joins that report.
+    function storageItems(p) {
+      var rep = (ctx.state().reports || {})[p && p.reportId];
+      if (!rep) throw E(-32602, 'invalid params', { field: 'reportId' });
+      var ids = {};
+      Object.keys(files()).forEach(function (path, k) {
+        var id = 'ev-' + ('fold' + ctx.randomHex(12));
+        rep.evidence.push({ id: id, subject: 'folders.item.' + (k < 9 ? '0' : '') + (k + 1), collectorId: 'user.folders', category: 'storage', value: { path: path, lastAccess: files()[path].used || null },
+          display: files()[path].name, observedAt: now() });
+        ids[files()[path].name] = id;
+      });
+      ctx.save();
+      return { evidenceIds: ids };
+    }
+    // m9 §20.7: the installed-apps evidence of a sample program (collector win.apps.installed, subject apps.installed.…, as
+    // src/Windows/Reliability/Apps.cs) joins a stored report, cited by the finding when one is named (so a Try again's
+    // action.preview {targetRef, findingId} resolves it, as on the host). Returns its evidence ID.
+    function appEvidence(p) {
+      var rep = (ctx.state().reports || {})[p && p.reportId];
+      if (!rep) throw E(-32602, 'invalid params', { field: 'reportId' });
+      var label = (p && p.name) || 'Contoso Studio', id = 'ev-app' + ctx.randomHex(12);
+      rep.evidence.push({ id: id, subject: 'apps.installed.' + ctx.randomHex(8), collectorId: 'win.apps.installed', category: 'apps',
+        value: { name: label, publisher: 'Contoso Ltd', version: '4.2.1', source: 'uninstall', scope: 'hklm64', kind: 'app', sizeBytes: 6442450944, sizeQuality: 'reported' },
+        display: label + ' reports about 6 GB.', observedAt: now() });
+      var found = p.findingId ? findFinding(p.findingId) : null;
+      if (found && found.reportId === p.reportId) found.finding.evidenceIds = (found.finding.evidenceIds || []).concat([id]);
+      ctx.save();
+      return id;
+    }
+    // fixture.recycleState {name, inUse?, taken?, binEmptied?, folderGone?, deleted?, fail?, leftOutAtRun?}: what the "disk" says
+    // about one item now. deleted: Windows deletes it for good when moved (the run stops); fail: the move fails; leftOutAtRun
+    // (protected | cloud | noRecycleBin | unsafe, or null): the run refuses it with that reason.
+    function recycleState(p) {
+      var all = files(), path = Object.keys(all).filter(function (k) { return all[k].name === (p && p.name); })[0];
+      if (!path) throw E(-32602, 'invalid params', { field: 'name' });
+      ['inUse', 'taken', 'binEmptied', 'folderGone', 'deleted', 'fail'].forEach(function (k) { if (p[k] != null) all[path][k] = !!p[k]; });
+      if (p.leftOutAtRun !== undefined) {
+        if (p.leftOutAtRun !== null && ['protected', 'cloud', 'noRecycleBin', 'unsafe'].indexOf(p.leftOutAtRun) < 0) throw E(-32602, 'invalid params', { field: 'leftOutAtRun' });
+        if (p.leftOutAtRun) all[path].leftOutAtRun = p.leftOutAtRun; else delete all[path].leftOutAtRun;
+      }
+      ctx.save();
+      return clone(all[path]);
+    }
     function getPlan(id) { var p = X().plans[id]; if (!p) throw E(-32001, 'not_found', { kind: 'plan', id: id }); return p; }
     function getOp(id) { var op = X().ops[id]; if (!op) throw E(-32001, 'not_found', { kind: 'operation', id: id }); return op; }
-    // M9 §5: approved scripts (adapter-fixture-scripts.js) keep their plans and operations in this module's state.
-    var makeScripts = (root && root.OptTool && root.OptTool.createFixtureScripts) || (typeof require === 'function' ? require('./adapter-fixture-scripts.js').createFixtureScripts : null);
-    var scripts = makeScripts ? makeScripts({ X: X, state: ctx.state, emitPlan: emitPlan, emitOp: emitOp, later: ctx.later, stop: ctx.stop || function () {}, H: ctx.H, sha256: ctx.sha256,
-      clone: clone, randomHex: ctx.randomHex, save: ctx.save, rpcError: E,
-      // m9 §17.3: the slot rule and the card binding, shared with every proposing path.
-      slotRefusal: slotRefusal, scriptSlotHolder: scriptSlotHolder, bindCard: bindCard, boundCard: boundCard }) : null;
+    // m9 §20.7: program.uninstall (adapter-fixture-uninstall.js) keeps its plans and operations in this module's state.
+    var makeUninstall = (root && root.OptTool && root.OptTool.createFixtureUninstall) || (typeof require === 'function' ? require('./adapter-fixture-uninstall.js').createFixtureUninstall : null);
+    var uninstall = makeUninstall ? makeUninstall({ X: X, emitPlan: emitPlan, emitOp: emitOp, journal: journal, later: ctx.later, now: now, randomHex: ctx.randomHex,
+      save: ctx.save, clone: clone, rpcError: E, opView: opView }) : null;
+    // m9 §21.3: command steps in plans (adapter-fixture-checklist.js) keep their plans and operations in this module's state.
+    var makeChecklist = (root && root.OptTool && root.OptTool.createFixtureChecklist) || (typeof require === 'function' ? require('./adapter-fixture-checklist.js').createFixtureChecklist : null);
+    var checklist = makeChecklist ? makeChecklist({ X: X, emitPlan: emitPlan, emitOp: emitOp, later: ctx.later, now: now, randomHex: ctx.randomHex,
+      save: ctx.save, clone: clone, rpcError: E, opView: opView, sha256: ctx.sha256, bindCard: bindCard, adminOn: function () { return adminOn(); } }) : null;
     function opOf(planId) { var ops = X().ops; for (var k in ops) if (ops[k].planId === planId) return ops[k]; return null; }
 
     // The native dialog's Approve, simulated: challenge, approve, then the executor journal.
@@ -347,7 +656,7 @@
       var running = Object.keys(ops).map(function (k) { return ops[k]; }).filter(function (o) { return o.state === 'prepared' || o.state === 'attempted' || o.state === 'running'; });
       var overlap = running.some(function (o) {
         var other = X().plans[o.planId];
-        return other && (other.kind === 'script' || (other.resources || []).some(function (r) { return mine.indexOf(r) >= 0; }));
+        return other && ((other.resources || []).some(function (r) { return mine.indexOf(r) >= 0; }));
       });
       if (overlap) return 'action_active';
       if (!takesLease(plan)) return null;
@@ -371,18 +680,24 @@
       // No dialog opens for a plan that no longer waits: expired, or unavailable with its status (PlanApproval, every kind).
       if (plan.status !== 'awaiting_user') return plan.status === 'expired' ? { status: 'expired' } : { status: 'unavailable', error: plan.status };
       if (Date.parse(plan.expiresAt) < Date.now()) { plan.status = 'expired'; emitPlan(plan); return { status: 'expired' }; }
+      // m9 §21.3: a checklist is approved by its ticked steps, with a window only for risky ones (the shell's PlanWindowPolicy).
+      if (plan.kind === 'checklist' && checklist) {
+        // The host's exclusive lock: nothing else may run beside a plan of commands (action_active; the plan keeps waiting).
+        var ops = X().ops;
+        if (Object.keys(ops).some(function (k) { return /^(prepared|attempted|running|paused)$/.test(ops[k].state); })) return { status: 'unavailable', error: 'action_active' };
+        return checklist.approve(plan, p);
+      }
+      if (p && Array.isArray(p.ticked)) return { status: 'error', error: 'not_checklist' };
       var forced = X().nextApproval; X().nextApproval = null;
       if (forced && forced.status === 'declined') { plan.status = 'declined'; emitPlan(plan); return { status: 'declined', error: forced.error || null }; }
       if (forced && forced.status && forced.status !== 'approved') return { status: forced.status, error: forced.error || null };
       // m9 §17.3: the slot rule in the approve transaction (not counting this plan); a loser is cancelled as the host's CancelLost.
       if (plan.requestedBy && plan.requestedBy.taskId && slotRefusal(plan.requestedBy.taskId, plan.cardId || null, plan.planId)) {
         plan.status = 'cancelled';
-        plan.ineligible = { code: 'task_ended', message: plan.kind === 'script' ? 'The task that asked for this script can\'t run it any more.' : 'The task that asked for this change ended.' };
+        plan.ineligible = { code: 'task_ended', message: 'The task that asked for this change ended.' };
         emitPlan(plan); ctx.save();
         return { status: 'unavailable', error: 'cancelled' };
       }
-      // m9 §5: a script plan is finished by its own dialog (tick, read to the end, restore point and output choices).
-      if (plan.kind === 'script') return scripts.approve(plan, p);
       // m9 §17.1, the approve recheck (the host's Bind): an AI's administrator plan needs its task's administrator rights; a
       // loser (a plan from before the upgrade, say) is cancelled with not_allowed and never runs.
       var adminOff = adminRefusalAt(plan);
@@ -399,6 +714,8 @@
       var busy = busyFor(plan);
       if (busy) return { status: 'unavailable', error: busy };
       if (plan.kind === 'fix') return approveFix(plan);
+      if (plan.actionId === 'program.uninstall' && uninstall) return uninstall.approve(plan);   // m9 §20.7: started as the user
+      if (plan.actionId === RECYCLE) return approveRecycle(plan);
       if (HANDLED[plan.actionId]) return approveSingle(plan);
       if (REPORTS[plan.actionId]) return approveReport(plan);
       plan.status = 'approved'; emitPlan(plan);
@@ -536,8 +853,11 @@
     function undo(p) {
       var op = getOp(p.operationId);
       var plan = getPlan(op.planId), pc = X().pc;
+      if (p.items != null && (plan.kind === 'fix' || plan.actionId !== RECYCLE)) throw E(-32602, 'invalid params', { field: 'items' });
+      if (plan.kind === 'checklist' && checklist) return checklist.undo(op, plan, p);
       if (plan.kind === 'fix') return undoFix(op, plan, p);
       if (p.steps != null) throw E(-32602, 'invalid params', { field: 'steps' });
+      if (plan.actionId === RECYCLE) return undoRecycle(op, plan, p);
       if (op.state !== 'verified' || !plan.undo || !plan.undo.supported || plan.kind === 'provider') throw E(-32013, 'invalid_state', { reason: 'not_undoable' });
       var params = { actionId: plan.actionId, findingId: plan.findingId, reportId: plan.reportId, undoOf: op.operationId };
       if (HANDLED[plan.actionId]) {
@@ -557,7 +877,11 @@
     }
 
     /* ---------- M9 §4: fix plans (several setting-kind steps, one approval), as src/Engine/Actions/ActionService.Fix.cs ---------- */
-    function adminOn() { return !!X().adminAvailable; }
+    // m9 §20.10: the host's release switch, mirrored (src/Engine/AdminRights.cs AdminRightsReleased; a parity test keeps them
+    // equal). Unset, available.admin follows it (or the adapter option adminReleased, which tests use to pin it, as the host's
+    // TestHost does); fixture.setAdminAvailable overrides both for demos and tests.
+    var ADMIN_RIGHTS_RELEASED = true;
+    function adminOn() { var v = X().adminAvailable; return v != null ? !!v : ctx.adminReleased != null ? !!ctx.adminReleased : ADMIN_RIGHTS_RELEASED; }
     var ADMIN_OFF = 'Administrator rights are switched off under Permissions.';
     var ADMIN_NA = 'Administrator steps aren\'t available in this version.';
     // The fixture's "PC" for the setting-kind handlers (single plans and fix steps). Targets are named by evidence: the
@@ -609,9 +933,10 @@
     function serviceByName(name) { for (var k in SERVICES) if (SERVICES[k].name === name) return SERVICES[k]; return null; }
     function fixPc() {
       var pc = X().pc;
-      if (!pc.settings || pc.fixPc !== 3) {
-        pc.fixPc = 3;
-        pc.settings = { 'privacy.advertising_id': 'on', 'privacy.app_launch_tracking': 'on', 'notifications.windows_tips': 'on', 'explorer.file_extensions': 'hidden' };
+      if (!pc.settings || pc.fixPc !== 4) {
+        pc.fixPc = 4;
+        pc.settings = { 'privacy.advertising_id': 'on', 'privacy.app_launch_tracking': 'on', 'notifications.windows_tips': 'on', 'explorer.file_extensions': 'hidden',
+          'start.recommendations': 'on', 'start.recent_items': 'on' };
         pc.startup = {};
         Object.keys(STARTUP).forEach(function (k) { pc.startup[STARTUP[k].id] = 'on'; });
         pc.startupChanged = {};
@@ -633,7 +958,12 @@
       'notifications.windows_tips': { label: 'Windows tips', key: 'HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\CONTENTDELIVERYMANAGER\\SUBSCRIBEDCONTENT-338389ENABLED',
         values: { on: 'On', off: 'Off' }, data: { on: 1, off: 0 }, tradeoffs: [] },
       'explorer.file_extensions': { label: 'File name extensions', key: 'HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\EXPLORER\\ADVANCED\\HIDEFILEEXT',
-        values: { hidden: 'Hidden', shown: 'Shown' }, data: { hidden: 1, shown: 0 }, tradeoffs: ['File names get longer: "report.pdf" instead of "report".'] }
+        values: { hidden: 'Hidden', shown: 'Shown' }, data: { hidden: 1, shown: 0 }, tradeoffs: ['File names get longer: "report.pdf" instead of "report".'] },
+      // m9 §20.2 / §20.12: the two Start rows (start.suggestions_on links start.recommendations as its own change).
+      'start.recommendations': { label: 'Start recommendations', key: 'HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\EXPLORER\\ADVANCED\\START_IRISRECOMMENDATIONS',
+        values: { on: 'On', off: 'Off' }, data: { on: 1, off: 0 }, tradeoffs: ['Off: Start no longer suggests tips and new apps'] },
+      'start.recent_items': { label: 'Recent items in Start', key: 'HKCU\\SOFTWARE\\MICROSOFT\\WINDOWS\\CURRENTVERSION\\EXPLORER\\ADVANCED\\START_TRACKDOCS',
+        values: { on: 'On', off: 'Off' }, data: { on: 1, off: 0 }, tradeoffs: ['Off: you lose quick access to the files you opened recently'] }
     };
     var FIX_CAPS = { steps: 6, rows: 4, text: 400, title: 80, stepWhy: 200 };
     // The host's PlainText: control and format characters removed, whitespace collapsed; never cut (callers compare with a cap).
@@ -1013,6 +1343,7 @@
           : title && title.length > FIX_CAPS.title ? 'The title is too long.'
             : why && why.length > FIX_CAPS.text ? 'The reason is too long.'
               : steps.some(function (s) { var w = plain(s.why); return w && w.length > FIX_CAPS.stepWhy; }) ? 'A step\'s reason is too long.' : null;
+      if (checklist && steps.some(checklist.isCommand)) return checklist.create(args, requestedBy, by, findingId, reportId, card || null, title, why ? { text: why, by: by || 'AI' } : null, grant);
       var cands = tooLarge ? [] : steps.map(function (q, i) { return candidate(i, q, resolveStep(q), null, grant); });
       return makeFix({ title: title, why: why ? { text: why, by: by || 'AI' } : null, findingId: findingId, reportId: reportId, card: card || null }, cands, tooLarge, requestedBy, !!grant);
     }
@@ -1035,8 +1366,11 @@
       for (var i = 0; i < a.steps.length; i++) {
         var s = a.steps[i];
         if (!s || typeof s !== 'object' || Array.isArray(s)) return 'Each step must be an object.';
-        var bad2 = Object.keys(s).filter(function (k) { return ['actionId', 'targetRef', 'parameters', 'why'].indexOf(k) < 0; })[0];
+        if (checklist && checklist.isCommand(s)) { var ce = checklist.stepError(s, i + 1); if (ce) return ce; continue; }
+        var bad2 = Object.keys(s).filter(function (k) { return ['kind', 'actionId', 'targetRef', 'parameters', 'why', 'needs'].indexOf(k) < 0; })[0];
+        if (s.kind != null && s.kind !== 'change') return 'A step\'s kind is change or command.';
         if (bad2) return 'Unknown step argument ' + bad2 + '.';
+        if (checklist && checklist.needsError(s, i + 1)) return checklist.needsError(s, i + 1);
         if (typeof s.actionId !== 'string' || s.actionId.length > 64 || !ACTION_ID.test(s.actionId)) return 'Each step needs an actionId from the catalog.';
         if (s.why != null && (typeof s.why !== 'string' || s.why.length > FIX_CAPS.stepWhy)) return 'A step\'s why must be text of at most ' + FIX_CAPS.stepWhy + ' characters.';
       }
@@ -1128,6 +1462,31 @@
     function runFix(plan, op) {
       var fail = X().nextFail; X().nextFail = null;
       var job = 'op:' + op.operationId, k = op.steps.length;
+      // fixture.failAdminSession: the next approved fix with an administrator step ends as the host's FinishFix(notRun) when
+      // its helper session never ran: nothing written, every step skipped, the session's code with its case once on the
+      // operation (error) and the plan (ineligible); the user's own cancel (uac_cancelled, broker_cancelled) leaves it declined.
+      var nr = X().nextAdminSession;
+      if (nr && plan.steps.some(function (s) { return s.privilege === 'admin'; })) {
+        X().nextAdminSession = null;
+        ctx.later(job, function () {
+          var cancelled = nr === 'uac_cancelled' || nr === 'broker_cancelled';
+          var why = { code: nr, message: cancelled ? 'Approval was cancelled in Windows.' : 'The administrator session did not run.' };
+          if (adminFailCase(nr)) why.adminCase = adminFailCase(nr);
+          // As the host's StepTransition: each step is skipped with its own event, then the final event has no step.
+          op.steps.forEach(function (s) {
+            s.state = 'skipped'; s.undo = { available: false, reason: 'not_verified' };
+            journal(op, 'skipped', 'step ' + s.n); emitOp(op, null, { n: s.n, state: s.state });
+          });
+          op.state = 'failed'; op.progress = null; op.receipt = null;
+          op.error = { code: nr, message: 'The administrator session did not run.' };
+          if (why.adminCase) op.error.adminCase = why.adminCase;
+          op.undo = { available: false, reason: 'not_verified' };
+          journal(op, 'failed', nr);
+          if (plan.status === 'running' || plan.status === 'approved') { plan.status = cancelled ? 'declined' : 'failed'; plan.ineligible = why; emitPlan(plan); }
+          emitOp(op, null); ctx.save();
+        }, 300);
+        return;
+      }
       function trans(s, change, opState) {
         change();
         if (opState) op.state = opState;
@@ -1225,8 +1584,9 @@
     // operation.stop: the step in flight finishes; no further step starts. A no-op on a finished operation or a setting.
     function stopOp(p) {
       var op = getOp(p.operationId);
-      // m9 §5.4: Stop ends a running script (every process in its job); what it already did stays.
-      if (op.kind === 'script') return scripts.stop(op);
+      if (op.kind === 'checklist' && checklist) return checklist.stop(op);
+      // m9 §20.7: Stop waiting ends only Optimus's wait (not confirmed); the uninstaller is never ended.
+      if (op._uninstall && uninstall) return uninstall.stop(op);
       if (op.kind === 'fix' && (op.state === 'prepared' || op.state === 'attempted')) { op._stop = true; ctx.save(); }
       // A single provider operation (a Defender scan or update, a repair, the DNS flush, Explorer's restart) can be stopped
       // from creation on. The answer is the operation as it is now (prepared or attempted); it ends stopped afterwards: a
@@ -1273,14 +1633,19 @@
     // For the agent: request_action builds a plan the user approves in the app (agents never approve). Resolves to the plan,
     // or to a tool error: m9 §17.3, the card (opts.cardFor) and then the one slot rule (not_allowed with its message). why:
     // request_action's optional reason.
-    function requestFromAgent(t, actionId, parameters, findingId, invocationId, origin, why, opts) {
+    // targetRef {evidenceId}: resolved to the task's own evidence (AgentService.Tools phase 1); none found → unknown_target.
+    function requestFromAgent(t, actionId, parameters, findingId, invocationId, origin, why, opts, targetRef) {
       var bound = boundCard(opts);
       if (bound.error) return Promise.resolve(toolError(bound.error.code, bound.error.message));
       var slot = slotRefusal(t.taskId, bound.card ? bound.card.cardId : null, null);
       if (slot) return Promise.resolve(toolError('not_allowed', slot));
       var kind = origin || (t.pairing ? t.pairing.client : 'in_app'), text = plain(why);
+      // m9 §20.7: files.recycle names its items by evidence of the task's report (Biggest folders and files).
+      var resolved = actionId === RECYCLE ? recycleResolve(parameters, function (id) { return desktopEvidence(id, findingId || null, t.scope.reportId || null); }) : undefined;
+      var ref = targetRef && typeof targetRef.evidenceId === 'string' ? { evidenceId: targetRef.evidenceId } : null;
       return makePlan({ actionId: actionId, parameters: parameters, findingId: findingId, reportId: findingId ? t.scope.reportId : null,
-        why: text ? { text: text, by: aiName(t.recipient.kind) } : null, _grant: t.grant || {}, _card: bound.card }, { kind: kind, taskId: t.taskId, invocationId: invocationId || null });
+        targetRef: ref, _evidence: ref ? desktopEvidence(ref.evidenceId, null, t.scope.reportId || null) : undefined,
+        why: text ? { text: text, by: aiName(t.recipient.kind) } : null, _grant: t.grant || {}, _card: bound.card }, { kind: kind, taskId: t.taskId, invocationId: invocationId || null }, resolved);
     }
     // request_action's tool result (the host's PlanSummary): what the model learns about a plan.
     function planSummary(plan) {
@@ -1349,14 +1714,6 @@
       if (!cardId && mine.some(function (p) { return !p.cardId; })) return NO_CARD_SLOT_TAKEN;
       return null;
     }
-    // propose_script (§17.6): this task's pending script plan holding the slot a new one would take (the same card, or the
-    // task's no-card slot), newest first, or null.
-    function scriptSlotHolder(taskId, cardId) {
-      expireDue();
-      return allPlans().reverse().filter(function (p) {
-        return p.status === 'awaiting_user' && p.kind === 'script' && p.requestedBy && p.requestedBy.taskId === taskId && (p.cardId || null) === (cardId || null);
-      })[0] || null;
-    }
 
     function fixCurrent(cardId) {
       var list = attempts().filter(function (a) { return a.cardId === cardId && (a.state === 'working' || a.state === 'ended'); });
@@ -1412,10 +1769,10 @@
       var plans = plansOf(a);
       function status(p) { return due(p) ? 'expired' : p.status; }
       function last(pred) { var l = plans.filter(pred); return l[l.length - 1] || null; }
-      function fix(state, plan, code, requestId) {
+      function fix(state, plan, code, requestId, adminCase) {
         var op = plan ? opOf(plan.planId) : null;
         return { state: state, by: a.by, attemptId: a.attemptId, taskId: a.taskId, planId: plan ? plan.planId : null, operationId: op ? op.operationId : null,
-          requestId: requestId || null, opinion: a.opinion ? clone(a.opinion) : null, code: code || null, updatedAt: a.updatedAt };
+          requestId: requestId || null, opinion: a.opinion ? clone(a.opinion) : null, code: code || null, adminCase: adminCase || null, updatedAt: a.updatedAt };
       }
       if (a.state === 'working') return fix('working', plans[plans.length - 1] || null);
       // m9 §17.2 (FixAttempts.CheckRequestOf): the attempt's open request of administrator checks (the agent fixture keeps them):
@@ -1425,21 +1782,26 @@
       if (continuationPending(a.attemptId)) return fix('working', plans[plans.length - 1] || null); // the checks ended; the AI goes on
       var ready = last(function (p) { return status(p) === 'awaiting_user'; });
       if (ready) return fix('plan_ready', ready);
-      var running = last(function (p) { var s = status(p); return s === 'approved' || s === 'running'; });
+      // m9 §21.3: a paused checklist (waiting for Run it anyway or Stop the plan) is still running for the card.
+      var running = last(function (p) { var s = status(p); return s === 'approved' || s === 'running' || s === 'paused'; });
       if (running) return fix('running', running);
       var lp = plans[plans.length - 1];
       if (lp) {
         var s = status(lp);
         if (s === 'verified') return fix(reduced(lp) ? 'done_reduced' : 'fixed', lp);
         if (s === 'partial') return fix('partly_fixed', lp);
-        if (s === 'completed') return fix('finished', lp);
+        if (s === 'completed' || s === 'done') return fix('finished', lp); // m9 §21.3: a done checklist is never verified: finished
+        // m9 §20.12 (the host's Failed): an administrator plan whose helper never ran keeps the card's fix: blocked with its
+        // code and case, never gone. The user's own cancel stays declined: back to normal.
+        var lw = lp.ineligible && lp.ineligible.adminCase ? lp.ineligible : null;
+        if (s === 'failed' && lw) return fix('blocked', lp, lw.code, null, lw.adminCase);
         if (s === 'failed' || s === 'not_run') return fix('failed', lp);
         if (s === 'stopped' || s === 'timed_out') return fix('stopped', lp); // as the host: a long tool stopped or out of time
         if (s === 'indeterminate') return fix('unclear', lp);
-        if (s === 'ineligible') return fix('blocked', lp, lp.ineligible ? lp.ineligible.code : null);
+        if (s === 'ineligible') return fix('blocked', lp, lp.ineligible ? lp.ineligible.code : null, null, lp.ineligible ? lp.ineligible.adminCase : null);
         return null;   // declined, expired, cancelled: the card is back to normal
       }
-      if (a.opinion) return fix(a.opinion.outcome === 'needs_user' ? 'needs_you' : 'nothing_to_fix');
+      if (a.opinion) return fix(a.opinion.outcome === 'needs_user' ? 'needs_you' : 'nothing_to_fix'); // needs_scripts retired (m9 §21 phase 4)
       return fix('no_fix');
     }
     function checksState() { var ag = ctx.state().agent; return (ag && ag.checks) || { requests: {}, continuations: {} }; }
@@ -1498,7 +1860,7 @@
         // The requester task and its grant rechecked as for a new proposal; the slot rule not counting the parent.
         var t = ((ctx.state().agent || {}).tasks || {})[taskId];
         if (!t || t.status !== 'active') throw E(-32013, 'invalid_state', { reason: 'task_inactive' });
-        if (!t.grant || t.grant.changes !== 'fix') throw E(-32013, 'invalid_state', { reason: 'plan_refused' });
+        if (!t.grant || !t.grant.change) throw E(-32013, 'invalid_state', { reason: 'plan_refused' }); // m9 §21.11 item 11
         if (slotRefusal(taskId, parent.cardId || null, parent.planId)) throw E(-32013, 'invalid_state', { reason: 'plan_refused' });
         if (privilege === 'admin' && !adminOn()) throw E(-32013, 'invalid_state', { reason: 'admin_unavailable' });
         if (privilege === 'admin' && !t.grant.admin) throw E(-32013, 'invalid_state', { reason: 'admin_not_allowed' });
@@ -1551,6 +1913,13 @@
       start: fixStart,
       endTurn: fixEndTurn,
       setOpinion: function (attemptId, outcome, by) { var a = fixGet(attemptId); if (a) fixSetOpinion(a, outcome, by); },
+      // Design v96 (as the host's ClearDisposition): a card back from resolved ends its attempt (as fix.dismiss); one in progress is kept.
+      dismissEnded: function (cardId) {
+        var a = fixCurrent(cardId);
+        if (!a || fixActive(cardId)) return;
+        a.state = 'dismissed'; a.updatedAt = now();
+        emitFix(a.cardId, a.reportId);
+      },
       derive: deriveFix,
       active: fixActive,
       livePlan: function (planId) { var p = livePlan(planId); return p ? clone(p) : null; },
@@ -1578,12 +1947,9 @@
       // m9 §17.1: the host's --enable-admin-actions flag (fixture.setAdminAvailable), for ai.getPermissions available.admin.
       adminAvailable: function () { return adminOn(); },
       cancelForTask: cancelForTask,
-      // M9 §5: propose_script for the agent fixture (its gates are checked there), samples, and the restart rule.
-      proposeScript: scripts ? scripts.propose : null,
-      scriptSamples: scripts ? scripts.SAMPLES : null,
-      validateScript: scripts ? scripts.validate : null,
-      scriptAiView: function (operationId) { var op = X().ops[operationId]; return op && op.kind === 'script' && scripts ? scripts.aiView(op) : null; },
-      __restart: function () { if (scripts) scripts.restart(); fixApi.recover(); },
+      // m9 §20.7: the check "Biggest folders and files" for a report (the agent fixture's recycle reply names its items).
+      storageItems: storageItems, appEvidence: appEvidence,
+      __restart: function () { fixApi.recover(); },
       // m9 §17.3: fix attempts and card.fix for the agent fixture and followup.get.
       fix: fixApi,
       methods: {
@@ -1614,8 +1980,13 @@
               /[\u0000-\u001f\u007f]/.test(r.evidenceId)) throw E(-32602, 'invalid params', { field: 'targetRef' });
             if (p.target != null) throw E(-32602, 'invalid params', { field: 'targetRef' });
           }
+          if (p.retryOf != null) return ctx.withIdem('action.preview', p, retryRecycle); // m9 §20.11 Try again
           return ctx.withIdem('action.preview', p, preview);
         },
+        // m9 §20.7 Show in File Explorer: the path stored in the plan (the host's files.revealPath), never one from the page.
+        'shell.revealItem': revealItem,
+        'fixture.storageItems': storageItems,
+        'fixture.recycleState': recycleState,
         'action.get': function (p) { var pl = getPlan(p.planId), op = opOf(p.planId); var v = clone(pl); v.operation = op ? opView(op) : null; return v; },
         'action.decline': function (p) {
           var pl = getPlan(p.planId);
@@ -1632,7 +2003,8 @@
         'manual.recheck': recheck,
         'operation.stop': stopOp,
         // tick:false — the simulated dialog's "I understand this can't be undone" was not ticked (Approve stays off).
-        'fixture.setApproval': function (p) { X().nextApproval = { status: p.status || null, error: p.error || null, tick: p.tick === false ? false : true }; return { ok: true }; },
+        'fixture.setApproval': function (p) { X().nextApproval = { status: p.status || null, error: p.error || null, tick: p.tick === false ? false : true,
+          n: typeof p.n === 'number' ? p.n : null, detail: p.detail || null }; return { ok: true }; },
         // M9 §4 dev hooks: an assistant's fix plan appears (sample: startup | risky | ineligible | conflict | admin, or your own args;
         // fixSteps: the task limit the arguments are checked against, 6 by default); the next approved fix fails at step n.
         'fixture.proposeFix': function (p) {
@@ -1655,6 +2027,12 @@
           return makePlan({ actionId: p.actionId, parameters: p.parameters || null, findingId: fid, reportId: rep, why: null },
             { kind: 'in_app', taskId: null, invocationId: null });
         },
+        // m9 §20.12 dev hook: the next approved fix with an administrator step fails before anything is written, with this
+        // helper code (broker_missing → helperMissing, bad_nonce → internal, uac_cancelled → the user's own No, …).
+        'fixture.failAdminSession': function (p) {
+          if (!p || typeof p.code !== 'string' || !p.code) throw E(-32602, 'invalid params', { field: 'code' });
+          X().nextAdminSession = p.code; return { code: p.code, adminCase: adminFailCase(p.code) };
+        },
         'fixture.failStep': function (p) { X().nextFail = { n: p.n, outcome: p.outcome === 'indeterminate' ? 'indeterminate' : 'failed' }; return { ok: true }; },
         'fixture.drift': function () { X().pc.power = 'Power saver'; ctx.save(); return { power: X().pc.power }; },
         // m9 §3.6 dev hooks: a policy manages a setting, a power setting or startup apps ({id: settingId | "startup", managed});
@@ -1667,11 +2045,38 @@
         }
       }
     };
-    if (scripts) Object.keys(scripts.methods).forEach(function (k) { api.methods[k] = scripts.methods[k]; });
+    if (checklist) Object.keys(checklist.methods).forEach(function (k) { api.methods[k] = checklist.methods[k]; });
+    if (uninstall) {
+      Object.keys(uninstall.methods).forEach(function (k) { api.methods[k] = uninstall.methods[k]; });
+      // m9 §20.7 dev hook: an assistant asks to uninstall a program (sample studio | msi | unsigned | driver | script), as request_action does.
+      api.methods['fixture.proposeUninstall'] = function (p) {
+        var fid = (p && p.findingId) || null;
+        // As request_action with a targetRef (installed-apps evidence) and no findingRef: the plan has no report.
+        var sample = (p && p.sample) || 'studio', ref = 'ev-' + ctx.randomHex(16);
+        var ev = { id: ref, collectorId: 'win.apps.installed', subject: 'apps.installed.' + ref.slice(3), value: {} };   // the task's own evidence
+        return makePlan({ actionId: 'program.uninstall', parameters: null, findingId: fid, reportId: fid ? reportOfFinding(fid) : null, why: (p && p.why) || null,
+          targetRef: { evidenceId: ref }, _sample: sample, _evidence: ev }, { kind: 'in_app', taskId: null, invocationId: null })
+          .then(function (made) { keepSample(made.planId, sample, ev); return made; });
+      };
+    }
+    // m9 §20.7 dev hook: an assistant asks to move items to the Recycle Bin, beside the chat (fixture.proposeRecycle {reportId,
+    // names?, why?}): the items by name from the fixture's table (default: the design's sample, with two left out).
+    api.methods['fixture.proposeRecycle'] = function (p) {
+      var rid = p && p.reportId;
+      if (!rid || !(ctx.state().reports || {})[rid]) throw E(-32602, 'invalid params', { field: 'reportId' });
+      var ids = storageItems({ reportId: rid }).evidenceIds;
+      var names = (p && p.names) || ['Old phone backup 2023', 'setup-installer.exe', 'holiday-video-final-final.mp4', 'Old backups', 'Camera roll', 'Temp'];
+      if (!Array.isArray(names) || names.some(function (n) { return !ids[n]; })) throw E(-32602, 'invalid params', { field: 'names' });
+      var params = { items: names.map(function (n) { return { targetRef: { evidenceId: ids[n] } }; }) };
+      return makePlan({ actionId: RECYCLE, parameters: params, findingId: null, reportId: rid, why: (p && p.why) || null },
+        { kind: 'in_app', taskId: null, invocationId: null }, recycleResolve(params, function (id) { return desktopEvidence(id, null, rid); }));
+    };
     return api;
   }
 
   createFixtureActions.CATALOG = CATALOG;
-  if (root) { root.OptTool = root.OptTool || {}; root.OptTool.createFixtureActions = createFixtureActions; }
-  if (typeof module !== 'undefined' && module.exports) module.exports = { createFixtureActions: createFixtureActions };
+  createFixtureActions.ADMIN_FAIL_CASES = ADMIN_FAIL_CASES;
+  createFixtureActions.adminFailCase = adminFailCase;
+  if (root) { root.OptTool = root.OptTool || {}; root.OptTool.createFixtureActions = createFixtureActions; root.OptTool.adminFailCase = adminFailCase; }
+  if (typeof module !== 'undefined' && module.exports) module.exports = { createFixtureActions: createFixtureActions, adminFailCase: adminFailCase, ADMIN_FAIL_CASES: ADMIN_FAIL_CASES };
 })(typeof window !== 'undefined' ? window : null);

@@ -12,6 +12,8 @@ internal sealed class SystemVolumeLowRule : IRule
     public const string ActionId = "cleanup.empty_recycle_bin";
 
     public string Id => "storage.system_low";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Linked(ActionId, "app.uninstall_store");
     public string Version => "1.0.0";
     public string Category => "storage";
     public IReadOnlyList<string> Inputs { get; } = ["win.system.volumes"];
@@ -50,6 +52,8 @@ internal sealed class SystemVolumeLowRule : IRule
 internal sealed class VolumeLowRule : IRule
 {
     public string Id => "storage.volume_low";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Suggesting(["cleanup.empty_recycle_bin", "app.uninstall_store"], missing: "moving files to the Recycle Bin and classic uninstall (§20.7 E) not built yet");
     public string Version => "1.0.0";
     public string Category => "storage";
     public IReadOnlyList<string> Inputs { get; } = ["win.system.volumes"];

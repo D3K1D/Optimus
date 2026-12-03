@@ -96,9 +96,19 @@ public sealed partial class HeadlessStream(Action? onBlocked = null)
     /// <summary>The model round trips the run reports in its result event (num_turns), or null when it reports none (m9 §17.6).</summary>
     public long? NumTurns { get; private set; }
 
+    /// <summary>The <c>--max-turns</c> this run was launched with, or null when it was not passed.</summary>
+    public int? MaxTurns { get; init; }
+
+    /// <summary>
+    /// m9 §21 follow-up: the CLI stopped at <c>--max-turns</c>. Its result event says so with subtype <c>error_max_turns</c>
+    /// (whatever is_error says, and with no result text); an error result whose num_turns reached <see cref="MaxTurns"/>
+    /// counts too. The run then has no answer (not even earlier assistant text) and ends as too_many_commands.
+    /// </summary>
+    public bool HitTurnLimit { get; private set; }
+
     /// <summary>
     /// Set by the runtime guard (m6 §0) when the run tried a tool it must not have: a loggable description (the item type,
-    /// plus the MCP server name when it is a plain identifier; never arguments or text). The run is to be killed; later
+    /// plus the MCP server name when it is ours, else "other"; never arguments or text: <see cref="StreamLogNames"/>). The run is to be killed; later
     /// lines are ignored and there is no answer.
     /// </summary>
     public string? Blocked { get; private set; }
@@ -128,8 +138,8 @@ public sealed partial class HeadlessStream(Action? onBlocked = null)
         onBlocked?.Invoke();
     }
 
-    /// <summary>A name safe to log (a plain identifier), else "other".</summary>
-    private static string LogName(string? name) => name is not null && LogNamePattern().IsMatch(name) ? name : "other";
+    /// <summary>A protocol word safe to log: one of <see cref="StreamLogNames.Words"/>, else "other" (never a name the stream chose).</summary>
+    private static string LogName(string? name) => StreamLogNames.Word(name);
 
     private void FeedClaude(JsonObject e, int length)
     {
@@ -148,8 +158,8 @@ public sealed partial class HeadlessStream(Action? onBlocked = null)
                 {
                     var name = Str(foreign["name"]) ?? "";
                     var server = name.StartsWith("mcp__", StringComparison.Ordinal) && name.IndexOf("__", 5, StringComparison.Ordinal) is var end and > 5
-                        ? LogName(name[5..end]) : null;
-                    Block(Str(foreign["type"]) + (server is null ? "" : " server " + server));
+                        ? StreamLogNames.Server(name[5..end]) : null;
+                    Block(LogName(Str(foreign["type"])) + (server is null ? "" : " server " + server));
                     return;
                 }
                 var texts = content.Where(b => Str(b?["type"]) == "text").Select(b => Str(b?["text"])).OfType<string>().ToList();
@@ -160,9 +170,19 @@ public sealed partial class HeadlessStream(Action? onBlocked = null)
                 var usage = e["usage"];
                 InputTokens += Num(usage?["input_tokens"]) + Num(usage?["cache_creation_input_tokens"]) + Num(usage?["cache_read_input_tokens"]);
                 OutputTokens += Num(usage?["output_tokens"]);
+                long? reported = null;
                 if (e["num_turns"] is JsonValue nt && Json.Number(nt) is double turns && turns >= 0 && turns == Math.Floor(turns) && turns < 1e6)
-                    NumTurns = (NumTurns ?? 0) + (long)turns;
-                if (e["is_error"] is JsonValue ie && ie.TryGetValue<bool>(out var isError) && isError)
+                    NumTurns = (NumTurns ?? 0) + (reported = (long)turns);
+                var subtype = Str(e["subtype"]);
+                var isError = e["is_error"] is JsonValue ie && ie.TryGetValue<bool>(out var flagged) && flagged;
+                if (subtype == "error_max_turns"
+                    || (MaxTurns is { } cap && reported >= cap && (isError || subtype?.StartsWith("error", StringComparison.Ordinal) == true)))
+                {
+                    HitTurnLimit = true;
+                    Failed = true;
+                    _errors.Add(subtype ?? "error");
+                }
+                else if (isError)
                 {
                     Failed = true;
                     _errors.Add(Str(e["result"]) ?? Str(e["subtype"]) ?? "error");
@@ -183,9 +203,6 @@ public sealed partial class HeadlessStream(Action? onBlocked = null)
                 break;
         }
     }
-
-    [GeneratedRegex("^[A-Za-z0-9_.-]{1,64}$")]
-    private static partial Regex LogNamePattern();
 
     /// <summary>Error text (stream errors plus stderr) that looks like a sign-in problem: login, not logged in, 401.</summary>
     public bool LooksLikeAuth(string stderr) => AuthPattern().IsMatch(string.Join("\n", _errors) + "\n" + stderr);

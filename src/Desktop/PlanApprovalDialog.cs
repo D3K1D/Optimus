@@ -45,14 +45,17 @@ internal sealed class PlanApprovalDialog : Form
     internal Panel Scroller => _scroller;
     internal string CountdownText => _countdown.Text;
     internal IEnumerable<string> LabelTexts => AllLabels(this).Select(l => l.Text);
+    /// <summary>m9 §20.7: the item list's Show in File Explorer buttons, in order.</summary>
+    internal IEnumerable<Button> ShowButtons => AllControls(this).OfType<Button>().Where(b => b.Tag is DialogLine { Kind: DialogLineKind.ItemShow });
 
-    public PlanApprovalDialog(PlanView view, Func<DateTimeOffset>? utcNow = null)
+    /// <param name="showItem">m9 §20.7: Show in File Explorer for an item of the list (its step and item number); null: no button.</param>
+    public PlanApprovalDialog(PlanView view, Func<DateTimeOffset>? utcNow = null, Action<int, int>? showItem = null)
     {
         _view = view;
         _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
         Decision = view.NeedsTick ? PlanDecision.NotTicked : PlanDecision.Decline;
 
-        Text = ApprovalDialogText.PlanTitleBar;
+        Text = view.Uninstall is null ? ApprovalDialogText.PlanTitleBar : ApprovalDialogText.UninstallTitleBar;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
@@ -87,7 +90,15 @@ internal sealed class PlanApprovalDialog : Form
             BackColor = Surface,
             Margin = Padding.Empty,
         };
-        foreach (var line in ApprovalDialogText.PlanBody(view)) stack.Controls.Add(Draw(line));
+        foreach (var line in ApprovalDialogText.PlanBody(view))
+        {
+            if (line.Kind == DialogLineKind.ItemShow)
+            {
+                if (showItem is not null) stack.Controls.Add(ShowButton(line, showItem));
+                continue;
+            }
+            stack.Controls.Add(Draw(line));
+        }
 
         _scroller = new Panel { AutoScroll = true, BackColor = Surface, Margin = Padding.Empty };
         _scroller.Controls.Add(stack);
@@ -231,16 +242,51 @@ internal sealed class PlanApprovalDialog : Form
             DialogLineKind.StepName => Text_(line.Text, width, Ink, 10.5f, bold: true),
             DialogLineKind.Row or DialogLineKind.Tradeoff => Text_(line.Text, width, Ink),
             DialogLineKind.LeftOut => Text_(line.Text, width, Ink), // m9 §17.3: the label plain, not bold (Design System v80)
+            DialogLineKind.ItemName => Text_(line.Text, width, Ink, bold: true), // m9 §20.7: an item of the list (name bold)
+            DialogLineKind.ItemTotal => Text_(line.Text, width, Ink, bold: true),
             DialogLineKind.Badges => Text_(line.Text, width, Exposure, bold: true),
             DialogLineKind.Why => Text_(line.Text, width, Muted, italic: true),
             DialogLineKind.UndoRed => Text_(line.Text, width, DangerInk, bold: true),
+            DialogLineKind.RowRed => Text_(line.Text, width, DangerInk), // m9 §20.7: "Not signed" / "Signature not valid" in red
             _ => Text_(line.Text, width, Muted),
         };
         if (line.Kind == DialogLineKind.StepName) l.Margin = new Padding(0, 12, 0, 2);
+        if (line.Kind == DialogLineKind.ItemName) l.Margin = new Padding(0, 8, 0, 0);
         // A list item sits in under its label; its top and bottom margins stay the ordinary line's (no extra space above).
         if (indent > 0) l.Margin = l.Margin with { Left = indent };
-        if (line.Kind is DialogLineKind.Row or DialogLineKind.Tradeoff) { l.BackColor = Field; l.Padding = new Padding(6, 2, 6, 2); }
+        if (line.Kind is DialogLineKind.Row or DialogLineKind.RowRed or DialogLineKind.Tradeoff) { l.BackColor = Field; l.Padding = new Padding(6, 2, 6, 2); }
         return l;
+    }
+
+    /// <summary>An item's Show in File Explorer (a plain button under its facts line); the page's own reveal does the rest.</summary>
+    private static Button ShowButton(DialogLine line, Action<int, int> showItem)
+    {
+        var b = new Button
+        {
+            Text = line.Text,
+            Tag = line,
+            UseMnemonic = false,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Field,
+            ForeColor = Ink,
+            UseVisualStyleBackColor = false,
+            Margin = new Padding(0, 2, 0, 4),
+            Padding = new Padding(4, 0, 4, 0),
+        };
+        b.FlatAppearance.BorderColor = Color.FromArgb(0x6b, 0x73, 0x83);
+        b.Click += (_, _) => showItem(line.Step, line.Item);
+        return b;
+    }
+
+    private static IEnumerable<Control> AllControls(Control root)
+    {
+        foreach (Control c in root.Controls)
+        {
+            yield return c;
+            foreach (var inner in AllControls(c)) yield return inner;
+        }
     }
 
     /// <summary>Plain label: no mnemonic processing, wraps at <paramref name="width"/>.</summary>
@@ -292,7 +338,8 @@ internal static class ApprovalKeys
 }
 
 /// <summary>Shows <see cref="PlanApprovalDialog"/> owned by the main window, posted outside the WebView2 event handler.</summary>
-internal sealed class WinFormsPlanPrompt(Form owner) : IPlanApprovalPrompt
+/// <param name="reveal">m9 §20.7: Show in File Explorer from the window (planId, step, item); null: the window has no such button.</param>
+internal sealed class WinFormsPlanPrompt(Form owner, Action<string, int, int>? reveal = null) : IPlanApprovalPrompt
 {
     public Task<PlanDecision> ConfirmAsync(PlanView view, CancellationToken ct)
     {
@@ -309,7 +356,7 @@ internal sealed class WinFormsPlanPrompt(Form owner) : IPlanApprovalPrompt
                 try
                 {
                     if (owner.IsDisposed || ct.IsCancellationRequested) { tcs.TrySetResult(PlanDecision.Decline); return; }
-                    using var dialog = new PlanApprovalDialog(view);
+                    using var dialog = new PlanApprovalDialog(view, showItem: reveal is null || view.PlanId.Length == 0 ? null : (n, item) => reveal(view.PlanId, n, item));
                     var result = dialog.ShowDialog(owner);
                     tcs.TrySetResult(result == DialogResult.OK && dialog.Decision == PlanDecision.Approve
                         ? PlanDecision.Approve
@@ -328,14 +375,13 @@ internal sealed class WinFormsPlanPrompt(Form owner) : IPlanApprovalPrompt
         return tcs.Task;
     }
 
-    /// <summary>m9 §5.2: a script's own dialog; its two choices come back with the decision (only an Approve carries them on).</summary>
-    public Task<ScriptDecision> ConfirmScriptAsync(PlanView view, CancellationToken ct)
+    /// <summary>m9 §21.11 item 11: "Confirm risky steps"; only an explicit Run is true.</summary>
+    public Task<bool> ConfirmRiskyAsync(RiskyStepsView view, CancellationToken ct)
     {
-        var tcs = new TaskCompletionSource<ScriptDecision>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var declined = new ScriptDecision(PlanDecision.Decline, false, false);
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (owner.IsDisposed || ct.IsCancellationRequested)
         {
-            tcs.SetResult(declined);
+            tcs.SetResult(false);
             return tcs.Task;
         }
         try
@@ -344,22 +390,51 @@ internal sealed class WinFormsPlanPrompt(Form owner) : IPlanApprovalPrompt
             {
                 try
                 {
-                    if (owner.IsDisposed || ct.IsCancellationRequested) { tcs.TrySetResult(declined); return; }
-                    using var dialog = new ScriptApprovalDialog(view);
-                    var result = dialog.ShowDialog(owner);
-                    var decision = result == DialogResult.OK && dialog.Decision == PlanDecision.Approve ? PlanDecision.Approve
-                        : dialog.Decision is PlanDecision.Expired or PlanDecision.NotTicked ? dialog.Decision : PlanDecision.Decline;
-                    tcs.TrySetResult(new ScriptDecision(decision, dialog.RestorePoint, dialog.ShareOutput));
+                    if (owner.IsDisposed || ct.IsCancellationRequested) { tcs.TrySetResult(false); return; }
+                    using var dialog = new RiskyStepsDialog(view);
+                    tcs.TrySetResult(dialog.ShowDialog(owner) == DialogResult.OK);
                 }
                 catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
                 {
-                    tcs.TrySetResult(declined);
+                    tcs.TrySetResult(false);
                 }
             });
         }
         catch (InvalidOperationException)
         {
-            tcs.TrySetResult(declined);
+            tcs.TrySetResult(false);
+        }
+        return tcs.Task;
+    }
+
+    /// <summary>§21 review D4: "Run this program anyway?"; only an explicit Run anyway is true.</summary>
+    public Task<bool> ConfirmRunAnywayAsync(RunAnywayView view, CancellationToken ct)
+    {
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (owner.IsDisposed || ct.IsCancellationRequested)
+        {
+            tcs.SetResult(false);
+            return tcs.Task;
+        }
+        try
+        {
+            owner.BeginInvoke(() =>
+            {
+                try
+                {
+                    if (owner.IsDisposed || ct.IsCancellationRequested) { tcs.TrySetResult(false); return; }
+                    using var dialog = new RunAnywayDialog(view);
+                    tcs.TrySetResult(dialog.ShowDialog(owner) == DialogResult.OK);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+                {
+                    tcs.TrySetResult(false);
+                }
+            });
+        }
+        catch (InvalidOperationException)
+        {
+            tcs.TrySetResult(false);
         }
         return tcs.Task;
     }

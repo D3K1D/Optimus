@@ -16,6 +16,7 @@ public sealed class TargetRefTests
     {
         public readonly List<ActionRequest> Requests = [];
         public volatile bool Undoable = true;
+        public volatile string Outcome = "verified";
         public int Writes;
         public string ActionId => "test.target";
         public string Version => "1.0.0";
@@ -46,7 +47,7 @@ public sealed class TargetRefTests
         public Task<ActionOutcome> ExecuteAsync(ActionExecution execution, IProgress<string>? progress, CancellationToken ct)
         {
             Interlocked.Increment(ref Writes);
-            return Task.FromResult(new ActionOutcome("verified", new JsonObject { ["on"] = Writes % 2 == 0 }, "Done, read back."));
+            return Task.FromResult(new ActionOutcome(Outcome, new JsonObject { ["on"] = Writes % 2 == 0 }, Outcome == "verified" ? "Done, read back." : "It didn't take."));
         }
 
         public ActionRequest? UndoRequest(JsonObject target, JsonObject before) => new(ActionId, target, null, null);
@@ -256,6 +257,70 @@ public sealed class TargetRefTests
         Assert.Equal(ActionService.UnknownTarget, raw["ineligible"].Str("code"));
         Assert.Null(h.Requests[^1].Evidence);
         Assert.False(h.Requests[^1].Recheck);
+    }
+
+    /// <summary>
+    /// Try again on an AI's single change named by evidence and no finding (program.uninstall "Still installed"): the plan has
+    /// no report, so action.preview {retryOf} alone finds the evidence where the earlier plan found it (the task's), and a
+    /// desktop plan's by its finding or report. Never from the page.
+    /// </summary>
+    [Fact]
+    public async Task Retry_OfAnAgentsTargetRefPlanWithoutAFinding_ResolvesTheSameEvidence_WithoutAReport()
+    {
+        var (host, c, h, report) = await Start();
+        await using var _ = host;
+        var agent = host.Server.Engine.Agent;
+        var (finding, cited, _) = Pick(report);
+        var taskId = (await AgentSetup.StartTask(c, report.Str("reportId"), grant: ChangesGrant())).Str("taskId");
+        await agent.CallToolAsync(taskId, "get_findings", new JsonObject(), "in_app", null, default); // releases the evidence
+        var asked = await Request(agent, taskId, Ask(cited));
+        Assert.Equal("awaiting_user", asked.Str("status"));
+        var plan = await c.Call("action.get", new JsonObject { ["planId"] = asked.Str("planId") });
+        Assert.Null(plan["reportId"]);
+        Assert.Null(plan["findingId"]);
+        h.Outcome = "failed";
+        var op = await Act.Approve(c, plan);
+        Assert.Equal("failed", op.Str("state"));
+        var before = h.Requests.Count;
+
+        // The UI's Try again: retryOf only.
+        var retry = await c.Call("action.preview", new JsonObject { ["idempotencyKey"] = Guid.NewGuid().ToString(), ["actionId"] = "test.target", ["retryOf"] = op.Str("operationId") });
+        SchemaTests.AssertValid("action-plan", retry);
+        Assert.Equal("awaiting_user", retry.Str("status"));
+        Assert.Equal((op.Str("operationId"), cited, "user"), (retry.Str("retryOf"), retry["targetRef"].Str("evidenceId"), retry["requestedBy"].Str("kind")));
+        Assert.Equal(cited, h.Requests[^1].Evidence!.EvidenceId);
+        Assert.False(h.Requests[^1].Recheck);
+        Assert.Equal(before + 1, h.Requests.Count);
+
+        // Before: the same targetRef with no finding or report could not be resolved (the bug the retry avoids).
+        var old = await c.Call("action.preview", new JsonObject
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(), ["actionId"] = "test.target", ["targetRef"] = new JsonObject { ["evidenceId"] = cited },
+        });
+        Assert.Equal(ActionService.UnknownTarget, old["ineligible"].Str("code"));
+
+        // A desktop plan by its finding: the retry finds it the same way.
+        var desk = await c.Call("action.preview", new JsonObject
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(), ["actionId"] = "test.target", ["targetRef"] = new JsonObject { ["evidenceId"] = cited },
+            ["findingId"] = finding.Str("id"),
+        });
+        await c.Call("action.decline", new JsonObject { ["planId"] = retry.Str("planId") });
+        var deskOp = await Act.Approve(c, desk);
+        Assert.Equal("failed", deskOp.Str("state"));
+        var again = await c.Call("action.preview", new JsonObject { ["idempotencyKey"] = Guid.NewGuid().ToString(), ["retryOf"] = deskOp.Str("operationId") });
+        Assert.Equal(("awaiting_user", cited), (again.Str("status"), h.Requests[^1].Evidence!.EvidenceId));
+
+        // Only an ended change that didn't take can be tried again; a verified one can't.
+        h.Outcome = "verified";
+        await c.Call("action.decline", new JsonObject { ["planId"] = again.Str("planId") });
+        var okOp = await Act.Approve(c, await c.Call("action.preview", new JsonObject
+        {
+            ["idempotencyKey"] = Guid.NewGuid().ToString(), ["actionId"] = "test.target", ["targetRef"] = new JsonObject { ["evidenceId"] = cited },
+            ["findingId"] = finding.Str("id"),
+        }));
+        Assert.Equal("verified", okOp.Str("state"));
+        Assert.Equal("not_retryable", (await c.Fails("action.preview", new JsonObject { ["idempotencyKey"] = Guid.NewGuid().ToString(), ["retryOf"] = okOp.Str("operationId") })).ErrorData.Str("reason"));
     }
 
     [Fact]

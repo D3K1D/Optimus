@@ -3,15 +3,13 @@ using System.Security.Principal;
 using System.Text.Json.Nodes;
 using OptimizationTool.Engine;
 using OptimizationTool.Engine.Actions;
-using OptimizationTool.Engine.Actions.Scripts;
 using OptimizationTool.Host.Elevation;
-using OptimizationTool.Tests.Scripts;
 using OptimizationTool.Windows.Actions.Broker;
 
 namespace OptimizationTool.Tests;
 
 /// <summary>
-/// m9 §13 R2 "Locks follow the writer": resource locks and the script lease stay held until the broker process (or a
+/// m9 §13 R2 "Locks follow the writer": resource locks and the lease stay held until the broker process (or a
 /// straggling handler) really ends, not until the pipe answers or breaks, and a failed finish transaction does not release
 /// them early. The real host-side BrokerElevation runs over a local unelevated pipe; the "broker" is a scripted client in
 /// this process and its process is a fake that exits when the test says so. Nothing is elevated, nothing touches this PC.
@@ -163,47 +161,6 @@ public class LocksFollowTheWriterTests
         await Task.Delay(500);
         Assert.Equal("action_active", await Refusal(c, second)); // held until the host restarts (restart reconcile classifies it)
         Assert.Equal(1, broker.Launches);
-    }
-
-    [Fact]
-    public async Task An_elevated_script_whose_pipe_breaks_keeps_the_lease_and_the_exclusion_until_the_broker_exits()
-    {
-        var broker = new ScriptedBroker();
-        var linger = broker.Linger;
-        broker.Script = async (p, n) =>
-        {
-            await BrokerProtocol.ReadAsync(p, CancellationToken.None);
-            await BrokerProtocol.WriteAsync(p, BrokerScriptFrames.Started(n, 1), CancellationToken.None);
-            p.Dispose(); // the pipe dies mid-run; the elevated script may still be running
-        };
-        var pc = new FakePc();
-        var scripts = new ScriptOptions
-        {
-            Runner = new FakeScriptRunner(), ElevatedRunner = new BrokerScriptRunner(new BrokerElevation(Self, broker, TimeSpan.FromSeconds(10), journalRoot: JournalRoot())),
-            EnableElevatedScripts = true, Parser = new FakeScriptParser(), Policy = new FakeScriptPolicy(),
-            ProgressInterval = TimeSpan.FromMilliseconds(40), Identity = () => new ScrubIdentity(["Sam"], ["DESKTOP-SAM7"], []),
-        };
-        var host = TestHost.StartActions([new FakeActionModule(new FakeSchemeHandler(pc))],
-            FakeAudit.Modules(new FakeWorld(), new CollectorOptions(), sampler: false),
-            agent: AgentSetup.Options(null, new FakeProvider("anthropic_api")), scripts: scripts, enableAdmin: true);
-        await using var r = new ScriptPlanTests.Rig(host, await host.ConnectAsync(minor: 3), (FakeScriptRunner)scripts.Runner, new FakeScriptParser(), new FakeScriptPolicy(), null, pc);
-
-        var plan = await ScriptPlanTests.Proposed(r, ScriptPlanTests.Args(elevated: true), ScriptPlanTests.Grant(admin: true));
-        var op = await ScriptPlanTests.Approve(r, plan.Str("planId"));
-        await ScriptPlanTests.Ended(r.C, plan.Str("planId"));
-        Assert.Equal("indeterminate", (await r.C.Call("operation.get", new JsonObject { ["operationId"] = op.Str("operationId") })).Str("state"));
-
-        await Task.Delay(300);
-        Assert.Equal(op.Str("operationId"), host.Server.Engine.Lease.Current?.Id); // still leased
-        Assert.Equal("action_active", await Refusal(r.C, await Act.Preview(r.C)));  // and every other action is excluded
-
-        linger.SetResult();
-        for (var i = 0; host.Server.Engine.Lease.Current is not null; i++)
-        {
-            Assert.True(i < 200, "the lease was never released");
-            await Task.Delay(25);
-        }
-        Assert.Equal("verified", (await ApproveWhenFree(r.C, await Act.Preview(r.C))).Str("state"));
     }
 
     /// <summary>

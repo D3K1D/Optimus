@@ -71,7 +71,7 @@ function loadApp(R, storage) {
   const ctx = vm.createContext({ window, document, navigator: {}, console, crypto, setTimeout, clearTimeout, setInterval, clearInterval,
     requestAnimationFrame: () => 0, cancelAnimationFrame() {} });
   window.window = window;
-  for (const f of ['components.js', 'connection-state.js', 'bench.js', 'report-problem.js', 'fix-plan.js', 'app-flow.js']) vm.runInContext(src(f), ctx, { filename: f });
+  for (const f of ['components.js', 'checklist.js', 'commands-ui.js', 'connection-state.js', 'bench.js', 'report-problem.js', 'fix-plan.js', 'removal.js', 'app-flow.js']) vm.runInContext(src(f), ctx, { filename: f });
   return window.OptTool;
 }
 
@@ -170,13 +170,14 @@ test('harness: the app boots to the main page on the fixture', async () => {
   assert.equal(app.stage(), 'main');
 });
 
-const SCAN = /^Look over my latest report/;
+// m9 §20.5: the first look is the host intent first_look (the host writes its request).
+const SCAN = { test: (c) => c === 'first_look' };
 const CLAUDE = 'claude_code_mcp', GPT = 'chatgpt_plan', API = 'anthropic_api';
 const PICK = { [CLAUDE]: ['claude', 'Claude'], [GPT]: ['chatgpt', 'ChatGPT'], [API]: ['api-key', 'Claude (API)', 'anthropic'] };
 // The agent.* calls from index i on, each with the AI it went to.
 function agentCalls(app, i) {
   return app.calls.slice(i).filter((c) => /^agent\./.test(c.method)).map((c) => ({
-    method: c.method, kind: c.method === 'agent.start' ? c.params.recipientKind : app.kindOfTask(c.params.taskId), taskId: c.params.taskId || (c.result && c.result.taskId), text: c.params.text
+    method: c.method, kind: c.method === 'agent.start' ? c.params.recipientKind : app.kindOfTask(c.params.taskId), taskId: c.params.taskId || (c.result && c.result.taskId), text: c.params.text, intent: c.params.intent
   }));
 }
 // Connect `from`, then switch to `to` in the picker; the agent.* calls since the switch.
@@ -205,7 +206,7 @@ function assertSwitched({ app, oldTask, after, logMark }, from, to) {
   assert.deepEqual(starts.map((c) => c.kind), [to], 'exactly one task is started, for the new AI');
   const asks = after.filter((c) => c.method === 'agent.ask');
   assert.ok(asks.length >= 1 && asks.every((c) => c.kind === to && c.taskId === starts[0].taskId), 'every question goes to the new AI: ' + JSON.stringify(asks));
-  assert.ok(asks.some((c) => SCAN.test(c.text)), 'the first scan is asked of the new AI');
+  assert.ok(asks.some((c) => SCAN.test(c.intent)), 'the first scan is asked of the new AI');
   // Nothing of the old AI's after the switch but its stop.
   assert.deepEqual(after.filter((c) => c.kind === from).map((c) => c.method + ':' + c.taskId), ['agent.stop:' + oldTask]);
   // (b) the old task is stopped before the new AI's scan starts.
@@ -311,7 +312,7 @@ test('not_chosen: the app reads the saved choice again and starts once more; not
     .map((c) => c.method === 'agent.start' ? 'start:' + c.params.recipientKind + ':' + (c.error ? c.error.data.reason : 'ok') : 'get');
   assert.deepEqual(seq, ['start:' + GPT + ':not_chosen', 'get', 'start:' + GPT + ':ok']);
   assert.deepEqual(await app.activeKinds(), [GPT]);
-  assert.ok(agentCalls(app, mark).some((c) => c.method === 'agent.ask' && c.kind === GPT && SCAN.test(c.text)), 'the first look goes on');
+  assert.ok(agentCalls(app, mark).some((c) => c.method === 'agent.ask' && c.kind === GPT && SCAN.test(c.intent)), 'the first look goes on');
   assert.deepEqual(app.toasts.filter((t) => t === 'Not started'), []);
 });
 

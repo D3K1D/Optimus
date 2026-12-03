@@ -1,4 +1,4 @@
-/* Fix plans (contracts/m9-ai-powers.md §4) and approved scripts (§5): pure helpers that turn a plan manifest and its operation into what the
+/* Fix plans (contracts/m9-ai-powers.md §4): pure helpers that turn a plan manifest and its operation into what the
    approval card shows. No React, no DOM: shared by components.js, app-flow.js and the node tests. */
 (function (root) {
   'use strict';
@@ -15,7 +15,7 @@
   function needsTick(flags) { var f = flags || []; return f.indexOf('irreversible') >= 0 || f.indexOf('data_loss') >= 0; }
 
   // A step's trade-offs (the host's step or plan `tradeoffs`) → the design's step.tradeoff (v66 OneStepCards, after the rows, on every
-  // step that has one, in multi-step fixes too): one → a string ("Trade-off: <text>"), several → an array ("Trade-offs:" and a short
+  // step that has one): one → a string ("Trade-off: <text>"), several → an array ("Trade-offs:" and a short
   // list), none (blank entries count as none) → null.
   function stepTradeoff(list) {
     var t = (Array.isArray(list) ? list : []).filter(function (x) { return typeof x === 'string' && x.trim(); }).map(function (x) { return x.trim(); });
@@ -236,8 +236,8 @@
   }
   // The running step's progress line (design step.progress {text?, pct?}, v54) from the host's operation progress text, as
   // the host words it (v57): "Quick scan · running for 4 min" → {text} (no percent: the card shows the indeterminate bar);
-  // "Repairing the Windows image · 40%" → {text: 'Repairing the Windows image', pct: 40}. A fix's "Step n of k" and a script's "Running · 0:42" have
-  // their own lines on their cards: null.
+  // "Repairing the Windows image · 40%" → {text: 'Repairing the Windows image', pct: 40}. A fix's "Step n of k" has
+  // its own line on its card: null.
   function stepProgress(text) {
     var t = String(text == null ? '' : text).trim();
     if (!t || /^Step \d+ of \d+$/.test(t) || /^Running · \d+:\d{2}$/.test(t)) return null;
@@ -254,6 +254,12 @@
   function planView(plan, op, manualUri, opts) {
     if (plan && plan.kind !== 'fix' && isGuided(plan)) return guidedView(plan, op, opts);
     var v = plan && plan.kind === 'fix' ? fixView(plan, op) : singleView(plan, op, manualUri);
+    // m9 §20.12 / design v93: the administrator helper failed before anything was written: the plan can't run, its one
+    // sentence once in the banner (adminFail key; the page words it), the steps keep their lock with no note of their own.
+    var ak = op && isTerminal(op.state) && op.state !== 'verified' ? adminCaseOf(op.error) || adminCaseOf(plan && plan.ineligible) : null;
+    if (ak && !(v.steps || []).some(function (s) { return s.state === 'done' || s.state === 'undone' || s.state === 'unclear'; }))
+      return { state: 'cantrun', steps: (v.steps || []).map(function (s) { return Object.assign({}, s, { state: 'blocked', note: null, receipt: null, progress: null }); }),
+        settingsUri: null, blockedWhy: null, planSettingsUri: null, adminFail: ak };
     var pr = opts && opts.progress != null && v.steps.length === 1 && v.steps[0].state === 'running' ? stepProgress(opts.progress) : null;
     if (pr) v.steps[0].progress = pr;
     return v;
@@ -285,84 +291,19 @@
   //   'close'      anything else: drop the card
   function afterStale(plan, inCard) {
     var p = plan || {};
-    if (p.kind === 'fix' && !p.undoOf) return 'expire';
+    // m9 §21: a checklist is the AI's plan too.
+    if ((p.kind === 'fix' || p.kind === 'checklist') && !p.undoOf) return 'expire';
     if (p.undoOf) return 'undo';
     if (inCard && p.actionId) return 'repreview';
     return 'close';
   }
 
-  /* ---------- M9 §5: approved scripts ---------- */
-  // Operation state (§5.4) → the design ScriptApproval state.
-  var SCRIPT_STATE = { completed: 'finished', failed: 'failed', stopped: 'stopped', timed_out: 'timeout', not_run: 'notrun', indeterminate: 'interrupted' };
-  function scriptEnded(state) { return !!SCRIPT_STATE[state]; }
-  // §5.8: the run never started (nothing was changed). failed + not_started, or not_run because the app stopped first.
-  function scriptNotStarted(op) {
-    var e = op && op.error;
-    return !!(e && ((op.state === 'failed' && /^not_started(:|$)/.test(e.code || '')) || (op.state === 'not_run' && e.code === 'interrupted')));
-  }
-  // Why it never started, as the design's notStartedCause (RebuildCases, v53); the banner never carries the host's text.
-  // The host sends code not_started (or not_run + interrupted when it stopped first) and its own sentence, so the reason
-  // is told apart by a more specific code when there is one, else by that sentence. Anything else: 'failed'.
-  var NOT_STARTED_CODE = { hash_mismatch: 'changed', policy_changed: 'policy', interpreter_untrusted: 'powershell', launch_failed: 'failed',
-    scripts_unavailable: 'version', admin_unavailable: 'version', app_stopped: 'appstopped',
-    // design v54: the user closed the Windows prompt; the administrator helper refused it.
-    uac_cancelled: 'declined', broker_cancelled: 'declined', broker_refused: 'helper' };
-  var NOT_STARTED_TEXT = [
-    [/cancelled in Windows|closed the Windows/i, 'declined'],
-    [/administrator helper/i, 'helper'],
-    [/hash|did not match|no longer matches|changed after/i, 'changed'],
-    [/polic/i, 'policy'],
-    [/interpreter|powershell[^.]*(check|trust|verif)/i, 'powershell'],
-    [/this version/i, 'version'],
-    [/stopped before|closed before|shut down before/i, 'appstopped']];
-  function notStartedCause(op) {
-    if (!scriptNotStarted(op)) return null;
-    var e = op.error || {}, sub = String(e.code || '').replace(/^not_started:?/, '') || String(e.detail || '');
-    if (op.state === 'not_run') return 'appstopped';
-    if (NOT_STARTED_CODE[sub]) return NOT_STARTED_CODE[sub];
-    if (/^guard_/.test(sub)) return 'helper';
-    var m = String(e.message || ''), hit = NOT_STARTED_TEXT.filter(function (r) { return r[0].test(m); })[0];
-    return hit ? hit[1] : 'failed';
-  }
-  function scriptState(plan, op) {
-    if (scriptNotStarted(op)) return 'notstarted';
-    if (op && SCRIPT_STATE[op.state]) return SCRIPT_STATE[op.state];
-    if (op) return 'running';
-    if (SCRIPT_STATE[plan.status]) return SCRIPT_STATE[plan.status];
-    return plan.status === 'approved' || plan.status === 'running' ? 'running' : 'awaiting';
-  }
-  function lowerFirst(t) { t = String(t || ''); return t.charAt(0).toLowerCase() + t.slice(1); }
-  // The restore-point line under the unticked box, by the plan's reason (§5.7: flag_off until the broker batch).
-  var SCRIPT_RP_LINE = { unsupported: 'Not available in this version', off: 'Restore points are off on this PC' };
-  // The card's props from the plan manifest and its operation. progress: the last operation.state progress ("Running · 0:42").
-  function scriptView(plan, op, progress) {
-    var s = plan.script || {}, rp = s.restorePoint || {}, rc = (op && op.receipt) || {};
-    var m =/(\d+:\d{2})\s*$/.exec(progress || '');
-    var rpView = rp.available ? 'available' : rp.reason === 'flag_off' ? 'unsupported' : 'off';
-    return { state: scriptState(plan, op), script: s.text || '', parts: s.parts || [], admin: !!s.elevated || plan.privilege === 'admin',
-      // "Line 12: turns off a Windows security feature"
-      warnings: ((s.guard && s.guard.warnings) || []).map(function (w) { return 'Line ' + w.line + ': ' + lowerFirst(w.text); }),
-      restorePoint: rpView, restorePointNote: SCRIPT_RP_LINE[rpView] || null,
-      policyNote: !!s.bypassesPolicy, elapsed: m ? m[1] : '0:00', exitCode: rc.exitCode == null ? null : rc.exitCode,
-      // §5.8: why a run never started (design 'notstarted').
-      notStartedCause: notStartedCause(op),
-      sentExcerpt: op && op.sharedOutput ? op.sharedOutput.excerpt : null, contentKey: plan.planHash || s.sha256 || plan.planId };
-  }
-  // Activity's detail for a run, in the script card's own badge words: "Finished · exit 0", "Failed · exit 1", "Not started", …
-  function scriptRunWords(op) {
-    var rc = (op && op.receipt) || {}, st = op && op.state;
-    if (scriptNotStarted(op)) return 'Not started';
-    if (st === 'completed') return 'Finished · exit ' + (rc.exitCode == null ? 0 : rc.exitCode);
-    if (st === 'failed') return rc.exitCode == null ? 'Failed' : 'Failed · exit ' + rc.exitCode;
-    return { stopped: 'Stopped', timed_out: 'Timed out after 10 min', not_run: 'Not run', indeterminate: 'Interrupted' }[st] || null;
-  }
   /* design AgentActivity wording rule (v53): the title is verb + object in plain words, never a tool name (the tool id is
      the mono line). Running: the -ing form with "…"; done: the past tense. Every tool and diagnostic the app has, in one
      table: [running, done]. The designer's own examples are marked (D); the rest follow the rule. */
   var ACT_TOOL = {
     get_findings: ['Reading the report', 'Read the report'],                       // (D)
     propose_fix: ['Proposing a fix', 'Proposed a fix'],                             // (D)
-    propose_script: ['Proposing a script', 'Proposed a script'],                    // (D, M9 wording)
     list_capabilities: ['Listing the checks', 'Listed the checks'],
     get_operation: ['Checking progress', 'Checked progress'],
     request_action: ['Proposing a change', 'Proposed a change'],
@@ -373,7 +314,7 @@
     add_card: ['Adding a suggestion', 'Added a suggestion'],
     get_benchmarks: ['Reading benchmark results', 'Read benchmark results'],
     get_fan_guidance: ['Reading fan advice', 'Read fan advice'],
-    get_app_guide: ['Reading the app guide', 'Read the app guide'] };
+    get_app_guide: ['Reading Optimus’s guide', 'Read Optimus’s guide'] };              // (D v95)
   var ACT_DIAG = {
     'process.sample': ['Measuring CPU use', 'Measured CPU use'],                    // (D)
     'startup.list': ['Checking startup apps', 'Checked startup apps'],              // (D)
@@ -385,7 +326,6 @@
     'devices.problems': ['Checking devices', 'Checked devices'],
     'security.status': ['Checking security', 'Checked security'],
     'sensors.snapshot': ['Reading sensors', 'Read sensors'] };
-  var ACT_SCRIPT_RUN = ['Running a script', 'Ran a script'];                        // (D)
   var ACT_OTHER = ['Running a check', 'Ran a check'];
   var DIAGNOSTICS = Object.keys(ACT_DIAG);
   function form(w, done) { return done ? w[1] : w[0] + '…'; }
@@ -398,13 +338,9 @@
         detail: what && rest ? rest.charAt(0).toUpperCase() + rest.slice(1) : null, tool: tool };
     }
     if (tool === 'run_diagnostic') return { title: form(ACT_DIAG[diagnosticId] || ACT_OTHER, done), detail: null, tool: diagnosticId || tool };
-    if (tool === 'script.run') return { title: form(ACT_SCRIPT_RUN, done), detail: null, tool: tool };
     var detail = tool === 'propose_fix' && done && steps ? steps + (steps === 1 ? ' step' : ' steps') : null;
     return { title: form(ACT_TOOL[tool] || ACT_OTHER, done), detail: detail, tool: tool || null };
   }
-  // Activity offers the transcript only for a run that started (one that never did has none).
-  function scriptHasTranscript(op) { return !!(op && scriptEnded(op.state) && op.startedAt); }
-
   // m9 §3.1/§3.6/§12 target refs. action.catalog rows carry targetKind (what a targetRef must name; null when the action
   // takes no target); the handlers resolve it from evidence the finding cites. The UI keeps which evidence each kind can
   // name (its collector, and the local key the handler finds it by). TARGET_BY_ACTION is the fallback for an older host
@@ -457,16 +393,15 @@
   }
 
   /* ---------- m9 §17 Fix for me and administrator checks (design v75–v83): the host's state → the design's props ---------- */
-  // card.fix.state (contracts/schemas/fix.schema.json) → FixPanel state. A script plan waiting on the card is 'script'
-  // (the app decides that from the plan's kind).
+  // card.fix.state (contracts/schemas/fix.schema.json) → FixPanel state.
   var FIX_PANEL = { working: 'working', waiting_checks: 'checks', checking: 'checksRunning', plan_ready: 'plan', blocked: 'blocked',
     running: 'applying', fixed: 'verified', done_reduced: 'doneLeftOut', partly_fixed: 'partial', finished: 'finished', failed: 'failed',
-    unclear: 'unclear', stopped: 'scriptOnly', needs_you: 'needsYou', nothing_to_fix: 'nothing', no_fix: 'noFix' };
-  // stopped (contract, the designer's cleanup round): no Stopped panel on a card. scriptOnly: a card-bound script shows its
-  // pointer as ended; anything else shows no panel (the card's normal state, no words).
-  // The FixPanel states that show the plan (ApprovalCard props from the plan and its operation); scriptOnly reads the plan
-  // only to know whether it is a script.
-  var FIX_WITH_PLAN = { plan: 1, applying: 1, verified: 1, doneLeftOut: 1, partial: 1, finished: 1, failed: 1, unclear: 1, scriptOnly: 1 };
+    unclear: 'unclear', stopped: 'stopped', needs_you: 'needsYou', nothing_to_fix: 'nothing', no_fix: 'noFix' };
+  // stopped (contract, the designer's cleanup round): no Stopped panel on a card. A card-bound checklist still shows itself;
+  // anything else shows no panel (the card's normal state, no words).
+  // The FixPanel states that show the plan (ApprovalCard props from the plan and its operation); stopped reads the plan
+  // only to know whether it is a checklist.
+  var FIX_WITH_PLAN = { plan: 1, applying: 1, verified: 1, doneLeftOut: 1, partial: 1, finished: 1, failed: 1, unclear: 1, stopped: 1 };
   // → {state, withPlan} or null (no fix on the card: its normal state).
   function fixPanelState(fix) {
     var st = fix && FIX_PANEL[fix.state];
@@ -499,8 +434,8 @@
     return s.busy ? 'busy' : 'yes';
   }
   // An administrator-checks request (contracts/schemas/checks.schema.json; agent.checks) → AdminChecks {state, cause,
-  // secondsLeft, checks, unread} (design v83). nowMs: the clock.
-  //   awaiting_user → ask, or wait while retryAt is ahead (seconds left, rounded up; back to ask at 0) · running → running
+  // checks, unread} (design v83). nowMs: unused (kept for callers).
+  //   awaiting_user → ask · running → running
   //   complete → done, with unread = the checks whose own state isn't complete (the head line says some or none were read)
   //   declined (user_declined | uac_cancelled | broker_cancelled) → declined · expired → expired
   //   failed timeout → failed/timeout · failed admin_unavailable (not started) → unavailable · failed (else) → failed/failed
@@ -508,19 +443,19 @@
   //   chose another AI (q.switchedAi: §16 stops the old AI's task before the host sees the change) · stopped → stopped ·
   //   exhausted → limit · admin_unavailable → unavailable. unfit: a code the design has no words for (failed is shown).
   var CANCEL_CAUSE = { permissions: 'permissions', ai: 'ai', stopped: 'stopped', task_ended: 'ended', exhausted: 'limit' };
-  function checksView(q, nowMs) {
+  function checksView(q, nowMs, released) {
     if (!q) return null;
     var list = q.checks || [];
-    var out = { state: 'ask', cause: null, secondsLeft: null, checks: list.map(function (c) { return c.label; }), unread: [], unfit: false };
-    if (q.state === 'awaiting_user') {
-      var left = q.retryAt ? Date.parse(q.retryAt) - (nowMs == null ? Date.now() : nowMs) : 0;
-      if (left > 0) { out.state = 'wait'; out.secondsLeft = Math.ceil(left / 1000); }
-    } else if (q.state === 'running') out.state = 'running';
+    var out = { state: 'ask', cause: null, checks: list.map(function (c) { return c.label; }), unread: [], unfit: false };
+    if (q.state === 'awaiting_user') out.state = 'ask';
+    else if (q.state === 'running') out.state = 'running';
     else if (q.state === 'complete') {
       out.state = 'done';
       list.forEach(function (c, i) { if (c.state !== 'complete') out.unread.push(i); });
     }
     else if (q.state === 'declined') out.state = 'declined';
+    // design v93: an administrator-helper failure is failed with its case key (one sentence everywhere).
+    else if ((q.state === 'failed' || q.state === 'cancelled') && adminCaseOf(q)) { out.state = 'failed'; out.cause = adminCaseOf(q); }
     else if (q.state === 'expired') out.state = 'expired';
     else if (q.state === 'failed' && q.code === 'admin_unavailable') out.state = 'unavailable';
     else if (q.state === 'failed') { out.state = 'failed'; out.cause = q.code === 'timeout' ? 'timeout' : 'failed'; }
@@ -532,28 +467,28 @@
   }
   // FixPanel working's checksResult (design v82/v83) for a request that ended: how it ended, as the line under the working
   // line says it; null while it is open.
-  function checksResult(q) {
-    var v = checksView(q, 0);
-    if (!v || v.state === 'ask' || v.state === 'wait' || v.state === 'running') return null;
+  function checksResult(q, released) {
+    var v = checksView(q, 0, released);
+    if (!v || v.state === 'ask' || v.state === 'running') return null;
     if (v.state === 'done') return { result: !v.unread.length ? 'done' : v.unread.length >= v.checks.length ? 'noneRead' : 'partial', cause: null };
     if (v.state === 'failed') return { result: v.cause === 'timeout' ? 'timeout' : 'failed', cause: v.cause };
     return { result: v.state, cause: v.cause };
   }
-  // Design v84: a card-bound script's pointer (FixPanel script, scriptState): awaiting → waiting; approved / running → running;
-  // any end state → ended.
-  function scriptPointer(plan, op) {
-    if (op && scriptEnded(op.state)) return 'ended';
-    if (op || (plan && (plan.status === 'approved' || plan.status === 'running'))) return 'running';
-    return plan && plan.status === 'awaiting_user' ? 'waiting' : 'ended';
-  }
+  /* m9 §20.12 / design v93: an administrator-helper failure's case. The host keeps the ONE table code → case
+     (AdminFailCases) and sends the case beside the code as adminCase (on op.error, plan.ineligible, the checks request and
+     card.fix); the page only reads it. → one of the ten keys, or null (not a helper failure: the path keeps its own words). */
+  var ADMIN_CASES = { helperMissing: 1, windowsBlocked: 1, promptDeclined: 1, cancelled: 1, otherAccount: 1, noStart: 1, tooLong: 1, busy: 1, internal: 1, managed: 1 };
+  function adminCaseOf(x) { var k = x && x.adminCase; return typeof k === 'string' && ADMIN_CASES[k] ? k : null; }
+  // The user's own No at Windows' prompt or Cancel in the helper's window: in a card the card returns to normal and flashes.
+  var ADMIN_SELF_CANCEL = { promptDeclined: 1, cancelled: 1 };
+  function adminSelfCancel(key) { return !!ADMIN_SELF_CANCEL[key]; }
   var CHECKS_OPEN = { awaiting_user: 1, running: 1 };
   function checksOpen(q) { return !!q && !!CHECKS_OPEN[q.state]; }
 
-  var api = { fixPanelState: fixPanelState, blockedCause: blockedCause, checksResult: checksResult, scriptPointer: scriptPointer, leftOutView: leftOutView, removedLabels: removedLabels, narrowKeep: narrowKeep,
+  var api = { adminCaseOf: adminCaseOf, adminSelfCancel: adminSelfCancel, fixPanelState: fixPanelState, blockedCause: blockedCause, checksResult: checksResult, leftOutView: leftOutView, removedLabels: removedLabels, narrowKeep: narrowKeep,
     fixAvailability: fixAvailability, checksView: checksView, checksOpen: checksOpen,
     badgeKeys: badgeKeys, stepTradeoff: stepTradeoff, needsTick: needsTick, fixView: fixView, isTerminal: isTerminal, FLAG_BADGE: FLAG_BADGE, afterStale: afterStale,
-    scriptView: scriptView, scriptState: scriptState, scriptEnded: scriptEnded, scriptRunWords: scriptRunWords, scriptHasTranscript: scriptHasTranscript,
-    notStartedCause: notStartedCause, activityWords: activityWords, DIAGNOSTICS: DIAGNOSTICS,
+    activityWords: activityWords, DIAGNOSTICS: DIAGNOSTICS,
     singleView: singleView, planView: planView, approvalError: approvalError, stepProgress: stepProgress, isGuided: isGuided, guidedView: guidedView,
     reportResult: reportResult, isReported: isReported, failKey: failKey, recheckWord: recheckWord, planSettingsPath: planSettingsPath,
     needsTarget: needsTarget, targetKindOf: targetKindOf, targetChoices: targetChoices, previewParams: previewParams, requesterName: requesterName,

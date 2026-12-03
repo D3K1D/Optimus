@@ -29,6 +29,33 @@ public class PlanApprovalDialogTests
         ["expiresAt"] = expires.ToString("O"),
     })!;
 
+    /// <summary>m9 §20.7 (RemovalWords "Native window list"): a Show in File Explorer per item, naming its step and item; none without a reveal.</summary>
+    [Fact]
+    public void Each_listed_item_has_a_Show_in_File_Explorer_button_only_when_the_window_can_reveal() => RunSta(() =>
+    {
+        var plan = JsonNode.Parse("""
+            {"planId":"plan-1","actionId":"files.recycle","label":"Move to the Recycle Bin","kind":"provider","what":"",
+             "expiresAt":"2099-01-01T00:00:00Z","privilege":"none","flags":[],"rows":[],"context":[],"tradeoffs":[],
+             "undo":{"supported":true,"conditions":"You can put them back from the Recycle Bin."},"requestedBy":{"kind":"user"},
+             "itemList":{"kind":"recycle","totalBytes":3,"items":[
+               {"n":1,"name":"a.bin","kind":"file","place":"Downloads","size":1,"files":null,"changed":null,"used":null},
+               {"n":2,"name":"b.bin","kind":"file","place":"Downloads","size":2,"files":null,"changed":null,"used":null}],"leftOut":[]}}
+            """)!.AsObject();
+        var now = DateTimeOffset.UtcNow;
+        var shown = new List<(int, int)>();
+        using (var d = new PlanApprovalDialog(PlanView.From(plan)!, () => now, (n, item) => shown.Add((n, item))))
+        {
+            var buttons = d.ShowButtons.ToList();
+            Assert.Equal(2, buttons.Count);
+            Assert.All(buttons, b => Assert.Equal("Show in File Explorer", b.Text));
+            // The window is never shown here, so PerformClick does nothing: raise the button's Click as a click would.
+            typeof(Button).GetMethod("OnClick", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(buttons[1], [EventArgs.Empty]);
+        }
+        Assert.Equal([(1, 2)], shown);
+        using var none = new PlanApprovalDialog(PlanView.From(plan)!, () => now);
+        Assert.Empty(none.ShowButtons);
+    });
+
     [Fact]
     public void Decline_is_the_default_and_approve_starts_disabled() => RunSta(() =>
     {

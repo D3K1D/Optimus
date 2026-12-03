@@ -12,6 +12,8 @@ public sealed class DeviceProblemRule : IRule
     public const int NoDriver = 28;
 
     public string Id => "devices.problem_code";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Manual("a driver or the hardware: Windows Update or the maker's driver, outside what Optimus changes");
     public string Version => "1.0.0";
     public string Category => "diagnostics";
     public IReadOnlyList<string> Inputs { get; } = ["win.devices.pnp"];

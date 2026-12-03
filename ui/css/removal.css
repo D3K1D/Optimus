@@ -1,0 +1,49 @@
+/* Removing files, folders and programs, and What's inside (js/removal.js). Copied from the design bundle (Design System
+   Version 106, components/bundle.css: "Recycle Bin, uninstall, folder tree"), plus the few lines the port needs. */
+.ot-recycle-sum { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.ot-recycle-list { list-style: none; margin: 0; padding: 0; max-height: 420px; overflow-y: auto; display: flex; flex-direction: column; border-radius: var(--radius-md); background: var(--ground); box-shadow: var(--shadow-neu-inset-sm); }
+.ot-recycle-item { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 4px 10px; padding: 10px 12px; border-bottom: 1px solid var(--control-stroke); }
+.ot-recycle-item:last-child { border-bottom: 0; }
+.ot-recycle-icon { flex: none; margin-top: 2px; color: var(--ink-muted); }
+.ot-recycle-text { flex: 1 1 180px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ot-recycle-name { font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.ot-recycle-where { overflow-wrap: anywhere; }
+.ot-recycle-end { margin-left: auto; flex: none; }
+.ot-recycle-item.is-restored .ot-recycle-name, .ot-recycle-item.is-gone .ot-recycle-name { color: var(--ink-muted); }
+.ot-recycle-state { display: block; }
+.ot-plan-warn.is-ok { color: var(--ink); }
+.ot-plan-warn.is-ok > .ot-icon { color: var(--verified); }
+.ot-uninstall > p { margin: 0; }
+.ot-approval.ot-recycle.is-incard, .ot-approval.ot-uninstall.is-incard { box-shadow: none; background: transparent; padding: 0; border-radius: 0; }
+.ot-approval.ot-recycle.is-incard.is-awaiting > .ot-approval-head, .ot-approval.ot-uninstall.is-incard.is-awaiting > .ot-approval-head { display: none; }
+.ot-cl-dangerline { display: flex; align-items: flex-start; gap: 6px; margin: 0; color: var(--threat); font-weight: 600; }
+.ot-cl-dangerline .ot-icon { flex: none; margin-top: 3px; }
+.ot-plan-detail { display: block; margin-top: 2px; }
+/* Long values (a maker's name, a signer) wrap instead of running past the card. */
+.ot-uninstall .ot-approval-details dd { min-width: 0; overflow-wrap: anywhere; }
+/* Checking… (no icon) keeps Check again's width: an invisible, zero-height copy of the icon space and the longer label. */
+.ot-btn-hold { display: inline-flex; flex-direction: column; align-items: center; }
+.ot-btn-hold::after { content: attr(data-hold); height: 0; overflow: hidden; visibility: hidden; padding-left: calc(18px + var(--space-2)); }
+
+.ot-tree { border-radius: var(--radius-md); background: var(--ground); box-shadow: var(--shadow-neu-inset-sm); padding: 6px 4px; max-height: 420px; overflow-y: auto; }
+.ot-tree-level { list-style: none; margin: 0; padding: 0; }
+.ot-tree-level .ot-tree-level { padding-left: 16px; }
+.ot-tree-row { width: 100%; display: flex; align-items: center; gap: 6px; min-height: 36px; padding: 4px 8px; border: 0; border-radius: var(--radius-sm); background: none; color: var(--ink); font: inherit; text-align: left; }
+button.ot-tree-row { cursor: pointer; }
+button.ot-tree-row:hover { background: color-mix(in srgb, var(--ink) 6%, transparent); }
+button.ot-tree-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.ot-tree-chev { flex: none; width: 12px; color: var(--ink-muted); transition: transform .15s ease; }
+.ot-tree-chev.is-open { transform: rotate(90deg); }
+.ot-tree-icon { flex: none; color: var(--ink-muted); }
+.ot-tree-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ot-tree-size { flex: none; margin-left: auto; color: var(--ink-muted); font-variant-numeric: tabular-nums; }
+.ot-tree-remove { flex: none; display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 999px; color: var(--threat); background: color-mix(in srgb, var(--threat) 10%, transparent); }
+.ot-tree-item.is-remove > .ot-tree-row .ot-tree-name { color: var(--threat); }
+.ot-tree-tag { display: inline-flex; align-items: center; gap: 3px; flex: none; color: var(--ink-muted); }
+.ot-tree-more { padding: 6px 8px 6px 26px; }
+.ot-tree-wait { display: flex; align-items: center; gap: 6px; margin: 0; padding: 6px 8px 6px 26px; }
+.ot-contents-body { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; }
+.ot-contents-body > p { margin: 0; }
+@media (max-width: 420px) { .ot-tree-files { display: none; } .ot-tree-tag > :not(.ot-icon) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); } }
+@media (max-width: 400px) { .ot-tree-remove { font-size: 0; padding: 3px; gap: 0; } .ot-tree-remove .ot-icon { font-size: initial; } }
+@media (prefers-reduced-motion: reduce) { .ot-tree-chev { transition: none; } }

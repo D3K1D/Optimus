@@ -48,18 +48,6 @@ public sealed partial class ActionService
     }
 
     /// <summary>
-    /// propose_script (§17.6): the pending script plan of this task that holds the slot a new one would take (the same card,
-    /// or the task's one no-card slot), or null.
-    /// </summary>
-    internal string? ScriptSlotHolder(Db db, string taskId, string? cardId)
-    {
-        ExpireDue(db);
-        return db.Query("SELECT plan_id, body FROM action_plans WHERE status = 'awaiting_user' AND task_id = $t AND (card_id = $c OR ($c IS NULL AND card_id IS NULL)) ORDER BY rowid DESC",
-                r => (Plan: r.GetString(0), Body: Json.Parse(r.GetString(1)) as JsonObject), ("$t", taskId), ("$c", cardId))
-            .FirstOrDefault(p => p.Body is { } b && IsScript(b)).Plan;
-    }
-
-    /// <summary>
     /// m9 §17.3 review: whether a task's turn is still running (set by the agent service). Null: no turn is ever alive.
     /// </summary>
     internal Func<string, string, bool>? TurnAlive { get; set; }

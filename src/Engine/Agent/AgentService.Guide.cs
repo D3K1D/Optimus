@@ -51,7 +51,7 @@ public sealed partial class AgentService
     }
 
     /// <summary>list_capabilities.actions: the changes this task may request now (empty when changes are off).</summary>
-    private JsonArray CapabilityActions(Grant grant) => !grant.CanRequestChanges ? [] : new JsonArray(GuideActions()
+    private JsonArray CapabilityActions(Grant grant) => !grant.Change ? [] : new JsonArray(GuideActions()
         .Where(a => a.Requestable && a.Enabled)
         .Select(a => (JsonNode?)new JsonObject
         {

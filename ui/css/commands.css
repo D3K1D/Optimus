@@ -1,0 +1,129 @@
+/* M9 §21 phase 4 (U1): commands, the checklist, the trail and command output. Copied from Design System Version 106,
+   components/bundle.css ("Commands: checklist, trail, command and output", AdminChecks with commands, the danger line,
+   the signed and paused lines). The design's demo-flow rules are left out. */
+
+/* The exact command: monospace on the inset ground, selectable, wraps anywhere. */
+.ot-cmd { position: relative; }
+.ot-cmd-code { padding: 8px 64px 8px 12px; border-radius: var(--radius-sm); background: var(--ground); box-shadow: var(--shadow-neu-inset-sm); font-family: var(--font-mono, ui-monospace, monospace); line-height: 1.55; color: var(--ink); user-select: text; max-height: 240px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.ot-cmd-code:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.ot-cmd-line { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 10px; }
+.ot-cmd-line:only-child { grid-template-columns: minmax(0, 1fr); }
+.ot-cmd-n { color: var(--ink-muted); user-select: none; text-align: right; min-width: 1ch; }
+.ot-cmd-src { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.ot-cmd-copy { position: absolute; top: 4px; right: 4px; display: inline-flex; align-items: center; gap: 4px; min-height: 32px; padding: 0 8px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--ink-muted); cursor: pointer; }
+.ot-cmd-copy:hover { color: var(--ink); background: var(--surface); }
+.ot-cmd-copy:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+
+/* What a command printed. */
+.ot-out { display: flex; flex-direction: column; gap: 4px; }
+.ot-out-text { margin: 0; padding: 8px 12px; border-radius: var(--radius-sm); background: color-mix(in srgb, var(--ground) 60%, var(--surface)); box-shadow: inset 0 0 0 1px var(--grid-major); font-family: var(--font-mono, ui-monospace, monospace); line-height: 1.5; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.ot-out.is-all .ot-out-text { max-height: 280px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.ot-out-text:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.ot-out-more { align-self: flex-start; display: inline-flex; align-items: center; gap: 4px; min-height: 32px; padding: 0 6px; border: 0; background: none; color: var(--accent); cursor: pointer; border-radius: var(--radius-sm); }
+.ot-out-more:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.ot-out-chev { transform: rotate(90deg); transition: transform .2s; }
+.ot-out.is-all .ot-out-chev { transform: rotate(-90deg); }
+.ot-out-empty { margin: 0; }
+
+/* Small disclosure (Command, Command and output). */
+.ot-disc { display: flex; flex-direction: column; }
+.ot-disc-btn { align-self: flex-start; display: inline-flex; align-items: center; gap: 4px; min-height: 32px; padding: 0 6px 0 2px; margin-left: -2px; border: 0; background: none; color: var(--ink-muted); cursor: pointer; border-radius: var(--radius-sm); }
+.ot-disc-btn:hover { color: var(--ink); }
+.ot-disc-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.ot-disc-chev { transition: transform .2s; }
+.ot-disc.is-open .ot-disc-chev, .ot-trail.is-open .ot-trail-chev { transform: rotate(90deg); }
+.ot-disc .ot-expand { margin-top: 0; }
+.ot-disc .ot-expand-content { padding-top: 4px; }
+.ot-disc-body { display: flex; flex-direction: column; gap: 8px; padding-bottom: 2px; }
+
+/* The checklist: a checkbox where the number was. */
+.ot-cl .ot-cl-step { display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; align-items: start; gap: var(--space-3); padding: 12px 0; }
+.ot-cl .ot-cl-step + .ot-cl-step { border-top: 1px solid var(--grid-major); }
+.ot-cl-check { width: 26px; height: 26px; display: grid; place-items: center; }
+.ot-cl-check input { width: 20px; height: 20px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.ot-cl-check input:disabled { cursor: default; }
+.ot-cl-check input:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.ot-cl label.ot-plan-title { cursor: pointer; }
+.ot-cl-step.is-off .ot-plan-title, .ot-cl-step.is-never .ot-plan-title { color: var(--ink-muted); }
+.ot-cl-step.is-off .ot-plan-badges, .ot-cl-step.is-off .ot-plan-rows { opacity: .6; }
+.ot-cl-step.is-never .ot-plan-title { text-decoration: line-through; text-decoration-color: var(--ink-faint); }
+.ot-cl-never { display: flex; align-items: flex-start; gap: 6px; margin: 0; color: var(--ink); }
+.ot-cl-never .ot-icon { flex: none; margin-top: 3px; color: var(--ink-muted); }
+.ot-cl-dep { display: flex; align-items: center; gap: 4px; margin: 0; }
+.ot-cl-step.is-rp .ot-plan-num { color: var(--ink-muted); }
+.ot-cl-step.is-verified .ot-plan-num, .ot-cl-step.is-done .ot-plan-num { background: var(--verified); color: var(--ground); box-shadow: none; }
+.ot-cl-step.is-running .ot-plan-num { color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+.ot-cl-step.is-failed .ot-plan-num { background: var(--threat); color: var(--ground); box-shadow: none; }
+.ot-cl-step.is-skipped .ot-plan-title, .ot-cl-step.is-notTicked .ot-plan-title, .ot-cl-step.is-queued .ot-plan-title, .ot-cl-step.is-undone .ot-plan-title { color: var(--ink-muted); }
+.ot-cl-step.is-undone .ot-plan-title { text-decoration: line-through; text-decoration-color: var(--ink-faint); }
+.ot-plan-state.is-verified { color: var(--verified); }
+.ot-plan-state.is-done { color: var(--ink); }
+.ot-step-badge.is-admin { color: var(--ink); border-color: var(--ink-muted); }
+.ot-cl-donenote { margin: 0; }
+
+/* The trail of read-only commands. */
+.ot-trail { display: flex; flex-direction: column; border-radius: var(--radius-md); background: var(--surface); box-shadow: inset 0 0 0 1px var(--grid-major); }
+.ot-trail-head { display: flex; align-items: center; gap: var(--space-2); padding: 4px 8px 4px 4px; }
+.ot-trail-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 4px 8px; border: 0; background: none; color: var(--ink); text-align: left; cursor: pointer; border-radius: var(--radius-sm); }
+.ot-trail-toggle:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.ot-trail-toggle > .ot-icon:first-child, .ot-trail-toggle > .is-spin { flex: none; color: var(--ink-muted); }
+.ot-trail.is-running .ot-trail-toggle > .is-spin { color: var(--accent); }
+.ot-trail-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.ot-trail-title { font-weight: 600; }
+/* The count keeps to the title's last word (no lone "· 1" line at 320 px); the title itself still wraps. */
+.ot-trail-n { white-space: nowrap; }
+.ot-trail-last { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ot-trail-chev { flex: none; color: var(--ink-muted); transition: transform .2s; }
+.ot-trail .ot-expand { margin-top: 0; }
+.ot-trail .ot-expand-content { padding-top: 0; }
+.ot-trail-body { padding: 0 8px 8px; }
+.ot-trail-list { list-style: none; margin: 0; padding: 0; }
+.ot-trail-row + .ot-trail-row { border-top: 1px solid var(--grid-major); }
+.ot-trail-cmd { width: 100%; display: grid; grid-template-columns: 18px minmax(0, 1fr) auto auto; align-items: start; gap: 8px; min-height: 40px; padding: 8px 4px; border: 0; background: none; color: var(--ink); text-align: left; cursor: pointer; border-radius: var(--radius-sm); }
+.ot-trail-cmd:disabled { cursor: default; }
+.ot-trail-cmd:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.ot-trail-mark { width: 18px; height: 18px; margin-top: 1px; border-radius: 50%; display: grid; place-items: center; color: var(--verified); }
+.ot-trail-row.is-failed .ot-trail-mark, .ot-trail-fail { color: var(--threat); }
+.ot-trail-row.is-stopped .ot-trail-mark { color: var(--ink-muted); }
+.ot-trail-row.is-running .ot-trail-mark { color: var(--accent); }
+.ot-trail-cmdtext { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
+.ot-trail-src { color: var(--ink); overflow-wrap: anywhere; font-family: var(--font-mono, ui-monospace, monospace); }
+.ot-trail-rowchev { margin-top: 2px; color: var(--ink-muted); transition: transform .2s; }
+.ot-trail-cmd[aria-expanded="true"] .ot-trail-rowchev { transform: rotate(90deg); }
+.ot-trail-fail { padding-top: 1px; }
+.ot-trail-out { padding: 0 4px 10px 30px; }
+.ot-trail-note { margin: 8px 4px 0; }
+.ot-trail.is-compact .ot-trail-out { padding-left: 4px; }
+
+@media (max-width: 420px) {
+  .ot-cl .ot-cl-step { grid-template-columns: 26px minmax(0, 1fr); }
+  .ot-cl .ot-cl-step > .ot-plan-end { grid-column: 2; justify-content: flex-start; }
+  .ot-trail-cmd { grid-template-columns: 18px minmax(0, 1fr) auto; }
+  .ot-trail-cmd > .ot-step-badge { grid-column: 2; justify-self: start; }
+  .ot-trail-out { padding-left: 4px; }
+  /* Looking around on a phone: Stop on its own row, the latest command wraps (two lines at most). */
+  .ot-trail-head { flex-wrap: wrap; }
+  .ot-trail-head > .ot-trail-toggle { flex-basis: 100%; }
+  .ot-trail-head > .ot-btn { margin: 0 0 6px auto; }
+  .ot-trail-last { white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+  /* Copy keeps only its icon on a phone, so the command gets the width. */
+  .ot-cmd-code { padding-right: 44px; }
+  .ot-cmd-copy { min-width: 40px; justify-content: center; padding: 0; }
+  .ot-cmd-copy span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ot-disc-chev, .ot-trail-chev, .ot-trail-rowchev, .ot-out-chev { transition: none; }
+}
+.ot-adminchecks-cmd { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.ot-adminchecks-src { font-family: var(--font-mono, ui-monospace, monospace); overflow-wrap: anywhere; color: var(--ink); }
+.ot-adminchecks-why { overflow-wrap: anywhere; }
+.ot-activity-trail { margin-top: var(--space-2); }
+
+.ot-cl-dangerline { display: flex; align-items: flex-start; gap: 6px; margin: 0; color: var(--threat); font-weight: 600; }
+.ot-cl-dangerline .ot-icon { flex: none; margin-top: 3px; }
+.ot-cl-signed { display: flex; align-items: center; gap: 4px; margin: 0; }
+.ot-cl-paused { padding: 10px 12px; }
+.ot-cl-paused-actions { justify-content: flex-start; }
+.ot-cl-step.is-paused .ot-plan-num { color: var(--exposure); box-shadow: 0 0 0 2px var(--exposure); }
+.ot-plan-state.is-paused { color: var(--exposure); }
+.ot-approval.ot-checklist.is-paused { box-shadow: var(--shadow-neu), 0 0 0 2px var(--exposure); }

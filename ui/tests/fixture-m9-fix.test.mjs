@@ -13,7 +13,7 @@ function memStore() { const m = {}; return { getItem: (k) => (k in m ? m[k] : nu
 const key = () => crypto.randomUUID();
 const until = (be, pred) => new Promise((r) => { const off = be.onEvent((e) => { if (pred(e)) { off(); r(e); } }); });
 const ended = (be, planId) => until(be, (e) => e.type === 'operation.state' && e.payload.planId === planId && !e.payload.step && FIX.isTerminal(e.payload.state));
-const setup = () => createFixtureAdapter({ fixture, extras, storage: memStore(), timeScale: 0.01 });
+const setup = () => createFixtureAdapter({ fixture, extras, storage: memStore(), timeScale: 0.01, adminReleased: false });
 const STEP_KEYS = ['n', 'actionId', 'handlerVersion', 'label', 'what', 'target', 'before', 'after', 'parameters', 'rows', 'context', 'tradeoffs',
   'privilege', 'flags', 'undo', 'resources', 'contentHash', 'why'];
 
@@ -252,7 +252,7 @@ test('badge keys from flags and privilege (pure)', () => {
   assert.equal(FIX.needsTick(['restart', 'network']), false);
 });
 
-test('the in-app assistant proposes a fix (propose_fix) only with "multi-step fixes" allowed', async () => {
+test('the in-app assistant proposes a fix (propose_fix) only with changes allowed (one switch, m9 §21.11 item 11)', async () => {
   const be = setup();
   const o = await be.call('onboarding.get');
   await be.call('onboarding.save', { expectedRevision: o.revision, patch: { inventoryConsent: 'skipped', step: 'complete' } });
@@ -278,7 +278,7 @@ test('the in-app assistant proposes a fix (propose_fix) only with "multi-step fi
   assert.equal(plan.kind, 'fix');
   assert.equal(plan.requestedBy.kind, 'in_app');
   assert.equal(plan.steps.length, 3);
-  const askOnly = await ask('ask');
+  const askOnly = await ask('off');
   assert.equal(askOnly.some((x) => x.tool === 'propose_fix'), false);
 });
 

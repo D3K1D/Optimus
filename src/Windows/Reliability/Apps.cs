@@ -5,9 +5,15 @@ using OptimizationTool.Engine;
 
 namespace OptimizationTool.Windows.Reliability;
 
-/// <summary>An Uninstall-key registration (only the fields we keep; UninstallString is never read).</summary>
+/// <summary>
+/// An Uninstall-key registration (only the fields we keep). m9 §20.7: the uninstall command (as stored, never expanded
+/// here; <see cref="UninstallExpand"/> says it is REG_EXPAND_SZ), the install folder, WindowsInstaller=1 and NoRemove=1 are
+/// LOCAL-ONLY: the facts carry them under <see cref="AppsNormalizer.LocalField"/>, which no projection releases and which
+/// is removed wherever evidence leaves the engine (ScanInventory.WithoutLocalFields). QuietUninstallString is never read.
+/// </summary>
 internal sealed record RawUninstallEntry(string Scope, string KeyName, string? DisplayName, string? Publisher, string? Version,
-    long? EstimatedSizeKb, bool SystemComponent, bool HasParent, string? ReleaseType);
+    long? EstimatedSizeKb, bool SystemComponent, bool HasParent, string? ReleaseType,
+    string? UninstallString = null, bool UninstallExpand = false, string? InstallLocation = null, bool WindowsInstaller = false, bool NoRemove = false);
 
 internal sealed record RawPackage(string FamilyName, string? DisplayName, string? Publisher, string? Version);
 
@@ -28,7 +34,7 @@ internal sealed class InstalledAppsCollector(CollectorOptions options) : Reliabi
 
 internal static class AppsReader
 {
-    private const string UninstallPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+    internal const string UninstallPath =@"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
 
     public static RawApps Read(CancellationToken ct)
     {
@@ -64,14 +70,7 @@ internal static class AppsReader
                 {
                     using var sub = key.OpenSubKey(name, writable: false);
                     if (sub is null) continue;
-                    entries.Add(new RawUninstallEntry(scope, name,
-                        sub.GetValue("DisplayName") as string,
-                        sub.GetValue("Publisher") as string,
-                        sub.GetValue("DisplayVersion") as string,
-                        sub.GetValue("EstimatedSize") is int kb && kb > 0 ? kb : null,
-                        sub.GetValue("SystemComponent") is int sc && sc == 1,
-                        sub.GetValue("ParentKeyName") is string pk && pk.Length > 0,
-                        sub.GetValue("ReleaseType") as string));
+                    entries.Add(Entry(sub, scope, name));
                 }
                 catch (System.Security.SecurityException) { }
                 catch (UnauthorizedAccessException) { }
@@ -82,6 +81,35 @@ internal static class AppsReader
         catch (System.Security.SecurityException) { status[scope] = "denied"; }
         catch (UnauthorizedAccessException) { status[scope] = "denied"; }
         catch (Exception e) { status[scope] = e.GetType().Name; }
+    }
+
+    /// <summary>
+    /// One Uninstall subkey as stored. The uninstall command is read without expansion (.NET expands REG_EXPAND_SZ by default)
+    /// and its kind kept, so only program.uninstall's parser expands it, and only for REG_EXPAND_SZ (m9 §20.12).
+    /// </summary>
+    internal static RawUninstallEntry Entry(RegistryKey sub, string scope, string name)
+    {
+        string? command = null, folder = null;
+        var expand = false;
+        try
+        {
+            command = sub.GetValue("UninstallString", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string;
+            expand = command is not null && sub.GetValueKind("UninstallString") == RegistryValueKind.ExpandString;
+        }
+        catch (IOException) { command = null; }
+        try { folder = sub.GetValue("InstallLocation", null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string; }
+        catch (IOException) { folder = null; }
+        return new RawUninstallEntry(scope, name,
+            sub.GetValue("DisplayName") as string,
+            sub.GetValue("Publisher") as string,
+            sub.GetValue("DisplayVersion") as string,
+            sub.GetValue("EstimatedSize") is int kb && kb > 0 ? kb : null,
+            sub.GetValue("SystemComponent") is int sc && sc == 1,
+            sub.GetValue("ParentKeyName") is string pk && pk.Length > 0,
+            sub.GetValue("ReleaseType") as string,
+            command, expand, folder,
+            sub.GetValue("WindowsInstaller") is int wi && wi == 1,
+            sub.GetValue("NoRemove") is int nr && nr == 1);
     }
 
     private static List<RawPackage> ReadPackages(CancellationToken ct)
@@ -111,6 +139,18 @@ internal static class AppsReader
 
 internal static class AppsNormalizer
 {
+    /// <summary>
+    /// m9 §20.7: the local-only object on an <c>apps.installed.*</c> fact, {keyName, command, expand, installFolder,
+    /// productCode, windowsInstaller, noRemove}: what program.uninstall needs to find the registration again. No projector
+    /// reads it, and ScanInventory.WithoutLocalFields removes it from report.get, evidence.get and finding.get.
+    /// </summary>
+    public const string LocalField = ScanInventory.InstalledAppLocalField;
+
+    private static readonly Regex ProductCodeShape = new(@"^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$", RegexOptions.CultureInvariant);
+
+    /// <summary>The Windows Installer product code: the key name of a WindowsInstaller=1 registration when it is a GUID, else null.</summary>
+    internal static string? ProductCodeOf(RawUninstallEntry e) => e.WindowsInstaller && ProductCodeShape.IsMatch(e.KeyName) ? e.KeyName.ToUpperInvariant() : null;
+
     private static readonly Regex KbName = new(@"\bKB\d{6,8}\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex RuntimeName = new(
         @"\b(redistributable|runtime|redist|\.net|sdk|targeting pack|desktop runtime|vc\+\+|visual c\+\+|webview2|directx|driver|shared framework)\b",
@@ -146,7 +186,15 @@ internal static class AppsNormalizer
                 ["kind"] = kind,
                 ["sizeBytes"] = bytes,
                 ["sizeQuality"] = bytes is null ? "unknown" : "reported",
-            }, bytes is { } b ? $"{name} reports about {Size(b)}." : $"{name} is installed; size unknown.", null));
+                [LocalField] = new JsonObject
+                {
+                    ["keyName"] = e.KeyName, ["command"] = e.UninstallString, ["expand"] = e.UninstallExpand, ["installFolder"] = e.InstallLocation,
+                    ["productCode"] = ProductCodeOf(e), ["windowsInstaller"] = e.WindowsInstaller, ["noRemove"] = e.NoRemove,
+                },
+            }, bytes is { } b ? $"{name} reports about {Size(b)}." : $"{name} is installed; size unknown.", null,
+                // Declared: the shared fields are names, versions and sizes. The local-only paths would make the engine infer
+                // "local" and withhold the whole item from the AI; they never leave the engine.
+                Sensitivity: "public"));
         }
 
         var packages = 0;

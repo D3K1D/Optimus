@@ -9,6 +9,8 @@ namespace OptimizationTool.Windows.Security.Rules;
 internal sealed class UacDisabledRule : IRule
 {
     public string Id => "uac.disabled";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Manual("no catalog change turns UAC back on (a machine setting and a restart); an approved administrator script can");
     public string Version => "1.0.0";
     public string Category => "security";
     public IReadOnlyList<string> Inputs { get; } = [UacCollector.CollectorId];
@@ -40,6 +42,8 @@ internal sealed class UacDisabledRule : IRule
 internal sealed class SecureBootOffRule : IRule
 {
     public string Id => "secureboot.off";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Manual("a firmware (UEFI) setting");
     public string Version => "1.0.0";
     public string Category => "security";
     public IReadOnlyList<string> Inputs { get; } = [SecureBootCollector.CollectorId];
@@ -78,6 +82,8 @@ internal sealed class WildcardListenerPublicRule : IRule
 {
     private const int FindingCap = 5;
     public string Id => "net.wildcard_listener_public";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Suggesting(["firewall.block_app", "service.disable", "process.end"]);
     public string Version => "1.0.0";
     public string Category => "security";
     /// <summary>m9 §6.1: game launchers, sync and remote-play tools commonly listen on all networks; research says what the port is for.</summary>
@@ -126,6 +132,8 @@ internal sealed class StartupManyEntriesRule : IRule
 {
     public const int Threshold = 10;
     public string Id => "startup.many_entries";
+    /// <summary>m9 §20.2: how this card usually ends.</summary>
+    public CardWay Way => CardWay.Suggesting(["startup.disable"]);
     public string Version => "1.0.0";
     public string Category => "performance";
     public IReadOnlyList<string> Inputs { get; } = [StartupCollector.CollectorId];
