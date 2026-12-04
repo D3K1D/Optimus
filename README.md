@@ -1,66 +1,146 @@
-# Optimus
+<p align="center">
+  <img src="ui/favicon.svg" width="88" alt="Optimus logo">
+</p>
 
-A Windows PC audit and optimization app. It checks security, performance, storage, privacy and startup on your PC, explains what it finds in plain words, and can make approved, reversible changes. Connect an AI (Claude, ChatGPT or an API key) to ask questions about your PC right inside the app, or use it without one.
+<h1 align="center">Optimus</h1>
 
-> **This is the `dev` branch: work in progress toward 0.9.** The latest release is on [`main`](../../tree/main) and under [Releases](../../releases/latest). The screenshots below are from 0.8.
+<p align="center">
+  <b>An IT person for your Windows PC.</b><br>
+  Optimus checks your PC, explains what it finds in plain words, and fixes things only after you approve them.
+</p>
 
-## New on this branch
+<p align="center">
+  <a href="../../releases"><img src="https://img.shields.io/github/v/release/D3K1D/Optimus?include_prereleases&label=release" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4" alt="Windows 10 and 11">
+  <img src="https://img.shields.io/badge/.NET-10-512BD4" alt=".NET 10">
+</p>
 
-- **AI permissions.** After you pick an AI, one page sets what it may see and do: your PC specs, past reports, real app names, read-only checks, single changes, multi-step fixes, approved scripts, online lookups and administrator rights. Every tool the AI calls is checked against it, the same way for every provider.
-- **Fix for me.** Any suggestion card can ask the connected AI for a fix. The AI investigates, then the card shows its plan in plain words, step by step, each with its trade-off and how to undo it. You can switch steps off, or ask for a change, before you approve. The plan runs as one change with a journal, a check that each step worked, and **Undo all**.
-- **Many more safe actions.** Windows settings, power plans, startup apps and services, scheduled tasks, firewall blocks, a restore point, and Windows' file repair tools. Each is a reviewed action with read-back and undo, not an AI-written command. Actions that need administrator rights go through a separate helper with its own confirmation window and a signed journal.
-- **Approved scripts.** When no action fits, the AI can propose a PowerShell script. You read the exact script before it runs, a guard rejects risky patterns, and a transcript is kept.
-- **AI-researched reports.** The AI looks up what it found online, for example whether a listening port belongs to a known app. Findings it confirms as normal are labelled "AI researched: considered safe". A weekly check-up looks for known problems with your apps, drivers and hardware, using names, makers and versions only.
-- **App guide for the AI.** The AI reads a guide generated from the app's own features and permissions, so it knows what Optimus can and can't do.
-- **Report a problem.** One click builds a scrubbed report (no names, paths, accounts or findings), shows you exactly what will be sent, and opens a prefilled GitHub issue. An optional developer log ties every error to a code location.
-- **Privacy filters.** Your user name, PC name, serial numbers and network addresses are removed before anything is stored or sent to an AI, even when they're hidden inside other words.
+<p align="center">
+  <a href="#try-it">Try it</a> ·
+  <a href="#what-you-can-do">What you can do</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#safety-and-privacy">Safety and privacy</a> ·
+  <a href="#build-from-source">Build from source</a>
+</p>
 
-Administrator actions and elevated scripts are built but switched off by default until they've been tested on real PCs.
+<p align="center">
+  <img src="docs/media/scan.gif" width="800" alt="Optimus asks how you use your PC, scans it, and shows its first suggestions">
+</p>
 
-![Running a scan](docs/media/scan.gif)
+## What is Optimus?
 
-## Install
+Optimus is a free Windows app for anyone whose PC is slow, noisy or confusing, and who doesn't have an IT person to ask. It scans your PC's security, performance, storage, privacy and startup apps, then turns what it found into a short list of suggestions, ordered by what you use your PC for.
 
-Download the `.msi` from [Releases](../../releases/latest) and open it. Windows 10 or 11, 64-bit.
+You can connect an AI that you already pay for (Claude or ChatGPT) or an API key. The AI then works like a careful technician: it looks around your PC, answers your questions inside the app, and prepares fixes as a checklist you can read and approve. Without an AI, Optimus still scans, explains and fixes from its own list of safe changes.
 
-- **Nothing else to install.** The app includes its own .NET runtime, and its screens use Microsoft Edge WebView2, which Windows already has. If it's missing, the installer links to it.
-- **"Windows protected your PC"?** The installer isn't signed yet: choose **More info → Run anyway**.
-- **Setup:** follow the setup screens and approve the one administrator prompt. Leave **Launch Optimus** ticked on the last screen. Optimus is also in the Start menu and on the desktop.
+**Nothing changes on your PC until you approve it,** and most changes come with an **Undo** button.
+
+## Try it
+
+1. Download the newest `.msi` from [Releases](../../releases) and open it. You need Windows 10 or 11, 64-bit.
+2. If Windows shows "Windows protected your PC", choose **More info → Run anyway**. The installer isn't signed yet.
+3. Follow the setup screens and approve the one administrator prompt. Leave **Launch Optimus** ticked on the last screen.
+4. In Optimus, pick your AI (or **Local only**), answer three short questions, and let the first scan run. Your suggestions appear when it finishes.
+
+Optimus includes everything it needs. Its screens use Microsoft Edge WebView2, which Windows already has; if it's missing, the installer links to it.
+
+> [!IMPORTANT]
+> **This branch holds test builds.** The newest releases are marked *Pre-release* and haven't changed a real PC before. Make a Windows restore point before you try them: open Start, type **Create a restore point**, and choose **Create**. The last stable build is [0.8.0](../../releases/tag/v0.8.0).
+
+## What you can do
+
+**Fix a suggestion for you.** Each suggestion card has **Fix for me**. The AI investigates with read-only commands, which you can watch on the card, and then shows its fix as a checklist. Each step says what it does, whether it can be undone, and what it touches, such as the registry. Untick anything you don't want, then run it. When it's done you can undo single steps or **Undo all**.
+
+<p align="center">
+  <img src="docs/media/fix.gif" width="800" alt="Fix for me: the AI looks around with two read-only commands, proposes a three-step checklist, and runs it after approval">
+</p>
+
+**Ask about your PC.** Type a question in your own words, such as "My laptop fan gets really loud on battery". The AI checks your report, takes fresh measurements, and answers with links to the evidence. If a change would help, it appears below the answer for you to approve. Afterwards Optimus reads the setting back from Windows to confirm it worked.
+
+<p align="center">
+  <img src="docs/media/ask.gif" width="800" alt="Asking about a loud fan: the AI measures CPU use, suggests the Balanced power plan, and the change is verified after approval">
+</p>
+
+**And more:**
+
+- **Clean up space.** See the biggest folders and files, send them to the Recycle Bin with a way to put them back, or run a program's own uninstaller.
+- **Cards the AI makes.** For problems Optimus has no card for, the AI can make one that explains the problem or guides you through the fix, with buttons that open the right Windows tool.
+- **Benchmark.** From the **Scan** button, a 2-minute test of your CPU, GPU, memory and disk, compared with your last run.
+- **Full report.** Every finding with its evidence, plus anything that couldn't be checked.
+
+<p align="center">
+  <img src="docs/media/report.png" width="800" alt="The report: findings grouped by category, each with its evidence source and time">
+</p>
 
 ## How it works
 
-**1. Pick your AI, or none.** Optimus finds Claude Code wherever it's installed and checks you're signed in. It can also sign in to ChatGPT in your browser or use an API key. It uses your existing plan, and "Local only" works fine too.
+### 1. Choose an AI, and what it may do
 
-![Choose your AI](docs/media/choose-ai.png)
+The first screen asks which AI to use. Optimus works with the plan you already have:
 
-**2. Scan.** One click checks security, performance, storage, privacy, diagnostics and startup. What it finds becomes a short list of suggestions, ordered by what you use your PC for.
+- **Claude:** Optimus finds Claude Code on your PC and checks that you're signed in.
+- **ChatGPT:** you sign in to your ChatGPT plan in your browser.
+- **API key:** an Anthropic or OpenAI key, stored encrypted for your Windows account.
+- **Local only:** no AI. Scans, suggestions and safe changes still work.
 
-![Suggestions](docs/media/cards.png)
+The next screen sets what the AI may see and do. Read-only commands and changes you approve are on by default. Administrator rights, online lookups and real app names are off until you switch them on. You can change these later from the AI button at the top right.
 
-**3. Ask about your PC.** Type a question. The AI runs the read-only checks it needs, answers inside the app with links to the evidence, and suggests follow-up questions.
+<p align="center">
+  <img src="docs/media/choose-ai.png" width="49%" alt="Choose your AI: Claude, ChatGPT, API key or Local only">
+  <img src="docs/media/permissions.png" width="49%" alt="What can Claude do: switches for what the AI may see and do">
+</p>
 
-![Asking the AI](docs/media/ask.gif)
+With Claude Code, **Also use in Claude Code's window** lets you use Optimus from a Claude Code session too, with the same permissions.
 
-**4. Approve changes, and undo them.** Nothing changes without you. You see the exact change first. Afterwards Optimus checks it worked, keeps a receipt, and offers Undo where it can.
+### 2. Scan
 
-![Approving a change](docs/media/approve.png)
+One click checks security, performance, storage, privacy, diagnostics and startup. Optimus compares the results with your last scan and turns them into suggestion cards. If you connected an AI, it reads the report and adds a short first look.
 
-**5. Read the full report**, with every finding, its evidence and anything that couldn't be checked.
+### 3. Fix, check, undo
 
-![The report](docs/media/report.png)
+Every change goes through the same steps:
 
-## Why not just ask Claude or ChatGPT to fix my PC?
+1. **You see the plan first:** the exact steps, their trade-offs, and whether each can be undone.
+2. **You approve it.** Steps that need administrator rights trigger one Windows prompt for the whole plan, then Optimus's own window lists every step again. Optimus can make a restore point first.
+3. **Optimus runs it and checks it.** Changes from Optimus's own list are read back from Windows. For command steps, Optimus reports whether each command finished, and the AI can run a read-only check afterwards.
+4. **You can undo it.** Undo is offered where Windows allows it. A journal keeps a record of what ran.
 
-AI coding tools can already search your PC and change settings if you give them permission. The difference is how they do it.
+## Safety and privacy
 
-- **Safe actions, not made-up commands.** In a chat, the AI writes its own commands, and you approve ones you may not fully understand. In Optimus, the AI can only run read-only checks and suggest changes from a fixed list of safe actions.
-- **Every change is checked and recorded.** You see exactly what will change before you approve it. Optimus then confirms the change worked and keeps a record, with Undo where Windows allows it.
-- **Private details stay on your PC.** The AI sees labels like "App A" instead of app names, and never sees file paths, account names or network addresses.
-- **The same full check every time.** A chat only looks where you point it. Optimus runs the same full scan every time and compares it with the last one.
+- **Read-only means read-only.** Commands the AI runs on its own must pass a read-only check first. Anything that changes your PC becomes a checklist step that you approve.
+- **Risky steps get an extra question.** Permanently deleting files, restarting and switching off protection (like the firewall or antivirus) are marked in red and need a separate confirmation.
+- **Hardware tuning stays blocked.** Optimus never changes voltages, clock speeds or fan curves. It can explain them, nothing more.
+- **Your details stay on your PC.** Before anything is stored or sent to an AI, Optimus replaces your user name, PC name, serial numbers and network addresses with placeholders, and removes passwords and keys. Unless you allow app names, the AI sees labels like "App A".
+- **You can stop at any time.** A running plan has **Stop after this step**, and the AI's work on a card has **Stop**.
+
+## More detail
+
+### Test builds and reporting problems
+
+Pre-release builds come with a test checklist (`Test-checklist-<version>.md` on the release page) that lists what to try, riskiest first. To report a problem, click the Optimus logo at the top left and choose **Report a problem**. It builds a report without your names, paths or findings, shows you exactly what will be sent, and opens a prefilled GitHub issue.
+
+For more detail, the release also includes `Optimus-test-mode.cmd`. It switches on a developer log at `%LOCALAPPDATA%\OptimizationTool\logs\dev.log`. The normal logs are in the same folder: `host.log` for the part that runs scans and changes (with your user name, folder and PC name replaced by placeholders) and `desktop.log` for the app window.
+
+### How Optimus is built
+
+Optimus is a C# (.NET 10) app with a web-style interface. The parts, in the order a click travels through them:
+
+| Part | Folder | What it does |
+| --- | --- | --- |
+| Interface | `ui/` | The screens, written in plain JavaScript with React. The same files run in the app and in a browser demo. |
+| Desktop window | `src/Desktop` | The app window (WinForms with WebView2). It shows `ui/` and starts the backend. |
+| Backend | `src/Host`, `src/Engine` | A process that runs as you, without administrator rights. The window talks to it over a local named pipe. It runs scans, rules, reports, AI tasks and changes, and stores them in a local database. |
+| Windows access | `src/Windows` | Reads Windows (security, storage, sensors, reliability) and carries out approved changes and commands. |
+| Administrator helper | `src/Broker` | A separate program that starts only after the Windows administrator prompt. It shows its own window with every step before it runs them. |
+| AI connections | `src/Providers`, `src/Mcp` | Connections to Claude, ChatGPT and API keys, and the bridge that lets Claude Code use Optimus's tools. |
+| Benchmark | `src/Bench` | The CPU, GPU, memory and disk tests. |
+
+Your data stays in `%LOCALAPPDATA%\OptimizationTool`, readable only by your account and Windows itself.
 
 ## Build from source
 
-Only needed for developers: the .NET 10 SDK (see `global.json`), and Node.js for the UI tests.
+You only need this if you want to change Optimus. Install the .NET 10 SDK (the version is in `global.json`) and Node.js for the interface tests, then run:
 
 ```
 dotnet build OptimizationTool.slnx
@@ -68,9 +148,11 @@ dotnet test OptimizationTool.slnx --filter "Category!=Live"
 node --test ui/tests/
 ```
 
-- **Installer:** `powershell -ExecutionPolicy Bypass -File packaging\build-installer.ps1`. It uses WiX; accepting WiX's license is up to you.
-- **Browser demo:** the UI also runs in a browser with a simulated backend. Run `node ui/tools/serve.mjs` and open the printed address. The screenshots above come from this demo and use made-up data.
+`Category!=Live` skips the tests that read your real PC.
+
+- **Browser demo:** run `node ui/tools/serve.mjs` and open the address it prints. The full interface runs with a simulated PC and AI, so nothing on your PC is read or changed. The screenshots and GIFs in this README come from it.
+- **Installer:** run `powershell -ExecutionPolicy Bypass -File packaging\build-installer.ps1`. It uses the WiX toolset; accepting the WiX license is up to you.
 
 ## License
 
-MIT. Third-party notices for the bundled React and Geist fonts are in `ui/vendor/`.
+MIT. Notices for the bundled React and Geist fonts are in `ui/vendor/`.
