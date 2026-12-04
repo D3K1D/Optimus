@@ -30,9 +30,11 @@
 
 ## What is Optimus?
 
-Optimus is a free Windows app for anyone whose PC is slow, noisy or confusing, and who doesn't have an IT person to ask. It scans your PC's security, performance, storage, privacy and startup apps, then turns what it found into a short list of suggestions, ordered by what you use your PC for.
+Optimus is a free Windows app for anyone who has problems with their PC and wants them fixed safely and reliably, the way a professional IT consultant would. If you'd rather not change things on your PC yourself, Optimus can guide you through the fix step by step, or do it for you.
 
-You can connect an AI that you already pay for (Claude or ChatGPT) or an API key. The AI then works like a careful technician: it looks around your PC, answers your questions inside the app, and prepares fixes as a checklist you can read and approve. Without an AI, Optimus still scans, explains and fixes from its own list of safe changes.
+It checks your PC's security, performance, storage, privacy and startup apps, and gives you a short list of suggestions based on what you use your PC for.
+
+You can connect an AI you already pay for (Claude or ChatGPT) or use an API key. The AI looks into your problem, answers your questions in the app, and lays out each fix as a checklist you can read before anything runs. Without an AI, Optimus still scans your PC and fixes things from its own list of safe changes.
 
 **Nothing changes on your PC until you approve it,** and most changes come with an **Undo** button.
 
