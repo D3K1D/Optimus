@@ -351,6 +351,9 @@ internal static class EventNormalizer
             return ($"{baseSubject}.{code}", (g, ev) =>
             {
                 g.Extra["errorCode"] = code;
+                // What the code means: a stable key from a small table (the page words it) and Windows' own message, as data.
+                g.Extra["errorMeaning"] = ErrorMeanings.Of(code);
+                g.Extra["errorText"] = ErrorText(code);
                 var id = ev.Field("updateGuid", 2);
                 if (!string.IsNullOrEmpty(id)) g.Distinct.Add(id);
                 var title = R.Clean(ev.Field("updateTitle", 1), 100);
@@ -415,6 +418,20 @@ internal static class EventNormalizer
         var t = s.Trim();
         var i = t.LastIndexOfAny(['\\', '/']);
         return R.Clean(i >= 0 ? t[(i + 1)..] : t, 80);
+    }
+
+    /// <summary>Windows' own message for an error code (FormatMessage from the system table, in the user's Windows language), or
+    /// null when Windows has none. Data only: the page words the meaning key; this text is what Windows itself says.</summary>
+    internal static string? ErrorText(string code)
+    {
+        if (ErrorMeanings.Parse(code) is not { } value || value == 0) return null;
+        // An HRESULT in the Win32 facility (0x8007xxxx) carries a Win32 code, which is what the system table holds.
+        var id = (value & 0xFFFF0000) == 0x80070000 ? value & 0xFFFF : value;
+        var buf = new char[512];
+        var n = Native.FormatMessageW(Native.FORMAT_MESSAGE_FROM_SYSTEM | Native.FORMAT_MESSAGE_IGNORE_INSERTS, IntPtr.Zero, id, 0, buf, buf.Length, IntPtr.Zero);
+        if (n <= 0) return null;
+        var text = R.Clean(new string(buf, 0, n), 200);
+        return text.Length > 0 ? text : null;
     }
 
     /// <summary>Leading hex code normalized to "0x…" without leading zeros (e.g. "0x0000009f (..)" → "0x9f").</summary>

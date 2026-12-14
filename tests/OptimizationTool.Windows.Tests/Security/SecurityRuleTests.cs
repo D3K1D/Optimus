@@ -161,6 +161,26 @@ public sealed class SecurityRuleTests
     }
 
     [Fact]
+    public void Signatures_observation_is_the_last_quick_scan_age()
+    {
+        static JsonObject Status(string? quickScanEndAt) => new()
+        {
+            ["mode"] = "primary", ["realTimeProtection"] = true, ["signatureUpdatedAt"] = "2026-06-03T00:00:00Z", ["quickScanEndAt"] = quickScanEndAt,
+        };
+        string? Obs(string? at) => Single(new AvSignaturesStaleRule().Evaluate(new Ctx().Cover(Def)
+            .Add(Def, "security.defender.status", Status(at)).Build())).Card.Observation;
+        Assert.Equal("Last quick scan: 6 days ago.", Obs("2026-06-09T08:00:00Z"));
+        Assert.Equal("Last quick scan: 1 day ago.", Obs("2026-06-14T06:00:00Z"));
+        Assert.Null(Obs("2026-06-15T09:00:00Z"));   // today: no body
+        Assert.Null(Obs("2026-06-16T09:00:00Z"));   // after the observation time: not trusted
+        Assert.Null(Obs(null));
+        // A third-party product: Windows names no quick scan, so no body.
+        var c = DefCtx("passive").Cover(Wsc).Add(Wsc, "security.av.product.0000000a",
+            new JsonObject { ["name"] = "Contoso AV", ["state"] = "on", ["isDefault"] = true, ["signatures"] = "out_of_date" });
+        Assert.Null(Single(new AvSignaturesStaleRule().Evaluate(c.Build())).Card.Observation);
+    }
+
+    [Fact]
     public void Signatures_seven_days_is_clear() =>
         Assert.Equal("clear", new AvSignaturesStaleRule().Evaluate(DefCtx(updated: "2026-06-08T12:00:00Z").Build()).Status);
 
@@ -283,6 +303,18 @@ public sealed class SecurityRuleTests
         Assert.DoesNotContain("malware", f.Card.Text, StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>Design v114 (card bodies): "<app> on <protocol> port <port>." when the app listens on one port; none for several.</summary>
+    [Fact]
+    public void Listener_observation_names_the_one_port()
+    {
+        Assert.Equal("server.exe on TCP port 5000.", Single(new WildcardListenerPublicRule().Evaluate(ListenerCtx(true, "wildcard", false).Build())).Card.Observation);
+        var ctx = PortCtx(Steam, 27015).Add(Lst, "net.listener.tcp.27036.0000000c", new JsonObject
+        {
+            ["protocol"] = "tcp", ["port"] = 27036, ["scope"] = "wildcard", ["isSystem"] = false, ["image"] = Steam,
+        });
+        Assert.Null(Single(new WildcardListenerPublicRule().Evaluate(ctx.Build())).Card.Observation);
+    }
+
     [Fact]
     public void Listener_loopback_dev_server_is_clear() =>
         Assert.Equal("clear", new WildcardListenerPublicRule().Evaluate(ListenerCtx(true, "loopback", false).Build()).Status);
@@ -338,6 +370,53 @@ public sealed class SecurityRuleTests
         Assert.Equal("rd.exe accepts connections on port 3389 from other devices while you’re on a public network. Would you like to review it?", f.Card.Text);
     }
 
+    /// <summary>
+    /// UI review K: the text said "4 ports" while the card body showed one listener. The listener facts are one per port and
+    /// address family, so the same port appears twice; the text's count and details.ports come from one de-duplicated list.
+    /// </summary>
+    [Fact]
+    public void Listener_port_count_and_details_ports_come_from_one_list()
+    {
+        var ctx = new Ctx().Cover(Lst).Cover(Fw)
+            .Add(Fw, "firewall.active_profiles", new JsonObject { ["public"] = true, ["private"] = false, ["domain"] = false })
+            .Add(Lst, "net.listeners.summary", new JsonObject { ["tcpCount"] = 7 });
+        var i = 0;
+        foreach (var (port, family) in new[] { (47990, "ipv4"), (47984, "ipv4"), (47984, "ipv6"), (47989, "ipv4"), (47989, "ipv6"), (48010, "ipv4"), (48010, "ipv6") })
+            ctx.Add(Lst, $"net.listener.tcp.{port}.{i++:x8}", new JsonObject
+            {
+                ["protocol"] = "tcp", ["family"] = family, ["port"] = port, ["scope"] = "wildcard", ["isSystem"] = false, ["image"] = "%ProgramFiles%\\Stream\\host.exe",
+            });
+        var f = Single(new WildcardListenerPublicRule().Evaluate(ctx.Build()));
+        Assert.Equal(7, f.EvidenceIds.Count - 1); // every listener fact is cited, the same port twice
+        Assert.Contains("on 4 ports", f.Card.Text, StringComparison.Ordinal);
+        var ports = f.Card.Details!["ports"]!.AsObject();
+        Assert.Equal(4, (int)ports["total"]!);
+        Assert.Equal([47984L, 47989L, 47990L, 48010L], ports["shown"]!.AsArray().Select(p => (long)p!));
+        Assert.Equal("tcp", (string)ports["protocol"]!);
+
+        // One port: the text names it and details.ports holds it.
+        var one = Single(new WildcardListenerPublicRule().Evaluate(PortCtx(Steam, 27015).Build()));
+        Assert.Equal(1, (int)one.Card.Details!["ports"]!["total"]!);
+        Assert.Equal([27015L], one.Card.Details!["ports"]!["shown"]!.AsArray().Select(p => (long)p!));
+    }
+
+    [Fact]
+    public void Listener_details_list_at_most_ten_ports_but_count_them_all()
+    {
+        var ctx = new Ctx().Cover(Lst).Cover(Fw)
+            .Add(Fw, "firewall.active_profiles", new JsonObject { ["public"] = true, ["private"] = false, ["domain"] = false })
+            .Add(Lst, "net.listeners.summary", new JsonObject { ["tcpCount"] = 12 });
+        for (var p = 50000; p < 50012; p++)
+            ctx.Add(Lst, $"net.listener.tcp.{p}.0000000c", new JsonObject
+            {
+                ["protocol"] = "tcp", ["port"] = p, ["scope"] = "wildcard", ["isSystem"] = false, ["image"] = "%ProgramFiles%\\Many\\many.exe",
+            });
+        var f = Single(new WildcardListenerPublicRule().Evaluate(ctx.Build()));
+        Assert.Contains("on 12 ports", f.Card.Text, StringComparison.Ordinal);
+        Assert.Equal(12, (int)f.Card.Details!["ports"]!["total"]!);
+        Assert.Equal(WildcardListenerPublicRule.ShownPorts, f.Card.Details!["ports"]!["shown"]!.AsArray().Count);
+    }
+
     [Fact]
     public void Listener_missing_is_insufficient() =>
         Assert.Equal("insufficient", new WildcardListenerPublicRule().Evaluate(new Ctx().Cover(Lst).Build()).Status);
@@ -355,6 +434,26 @@ public sealed class SecurityRuleTests
         Assert.Equal("14 apps start when you sign in. Would you like to review them?", f.Card.Text);
         Assert.Equal("ms-settings:startupapps", f.Card.SettingsUri);
         Assert.DoesNotContain("unused", f.Card.Text + f.Title, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Startup_observation_names_up_to_three_enabled_sign_in_apps()
+    {
+        static JsonObject Entry(string name, bool signIn = true, bool? enabled = true) =>
+            new() { ["source"] = "run", ["name"] = name, ["signIn"] = signIn, ["enabled"] = enabled };
+        string? Obs(Ctx c) => Single(new StartupManyEntriesRule().Evaluate(c.Build())).Card.Observation;
+
+        Assert.Null(Obs(StartupCtx(14)));   // no names known: no body
+        Assert.Equal("Led by Contoso Chat.", Obs(StartupCtx(14).Add(Su, "startup.run.hkcu.00000001", Entry("Contoso Chat"))));
+        Assert.Equal("Led by Contoso Chat, Fabrikam Sync and Tailspin Updater.", Obs(StartupCtx(14)
+            .Add(Su, "startup.run.hkcu.00000001", Entry("Contoso Chat"))
+            .Add(Su, "startup.run.hkcu.00000002", Entry("Unnamed entry"))
+            .Add(Su, "startup.run.hkcu.00000003", Entry("Off App", enabled: false))
+            .Add(Su, "startup.service.00000004", Entry("Some Service", signIn: false))
+            .Add(Su, "startup.run.hklm.00000005", Entry("Fabrikam Sync"))
+            .Add(Su, "startup.run.hklm.00000006", Entry("contoso chat"))
+            .Add(Su, "startup.folder.startup.00000007", Entry("Tailspin Updater"))
+            .Add(Su, "startup.task.00000008", Entry("Fourth App"))));
     }
 
     [Fact]

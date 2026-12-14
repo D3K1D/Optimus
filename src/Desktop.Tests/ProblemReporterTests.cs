@@ -130,6 +130,17 @@ public sealed class ProblemReporterTests : IDisposable
         Assert.Equal("unknown", (await Call("shell.openIssue", $$"""{"reportId":"{{first}}"}"""))["result"]!["status"]!.GetValue<string>());
     }
 
+    /// <summary>R2-3 (design v114): the logo menu's version is the running build's own (Directory.Build.props), never a made-up one.</summary>
+    [Fact]
+    public async Task CrashStatus_reports_the_running_builds_version_by_default()
+    {
+        var d = new BridgeDispatcher(new BridgeRouter(), _backend, AppLog.Disabled, problems: new ProblemReporter(_data));
+        var r = JsonNode.Parse((await d.HandleAsync("""{"type":"rpc","id":1,"method":"shell.crashStatus","params":{}}""", Doc, true, default))!)!["result"]!;
+        var built = typeof(ProblemReporter).Assembly.GetName().Version!.ToString(3);
+        Assert.Equal(built, r["version"]!.GetValue<string>());
+        Assert.NotEqual("0.0.0", built);
+    }
+
     [Fact]
     public async Task CrashStatus_and_dismiss()
     {

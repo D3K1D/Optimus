@@ -723,6 +723,79 @@ public sealed partial class AgentService
             (IReadOnlyList<string>)(o.Status == "complete" ? Json.Strings(o.Result?["evidenceIds"]) : []),
             o.Result?["code"]?.GetValue<string>() is { } code ? SafeCode(code, "other") : null)), cardId);
 
+    // ---------------------------------------------------------------- what the model sees of its requests (UI review item 12)
+
+    /// <summary>How many of the task's latest requests the per-ask line names.</summary>
+    internal const int RequestLineLimit = 6;
+
+    /// <summary>A request's state as the model reads it (fixed host words, never shown to the user).</summary>
+    internal static string RequestStateWords(string state, string? code) => state switch
+    {
+        "awaiting_user" => "still waiting for the user's approval",
+        "running" => "approved and running now",
+        "complete" => "complete",
+        "declined" => code == "user_declined" ? "declined by the user (Not now)" : "declined by the user",
+        "expired" => "expired: the user did not approve it within 10 minutes",
+        "cancelled" => code is null ? "cancelled" : $"cancelled ({code})",
+        "failed" => code is null ? "failed" : $"failed ({code})",
+        _ => state.Replace('_', ' '),
+    };
+
+    /// <summary>
+    /// UI review item 12: every ask names the task's latest administrator requests with their state NOW, so an answer never
+    /// calls a declined, expired or cancelled request pending. Null when the task has asked for none. Ids and states only,
+    /// never a command's text or a result.
+    /// </summary>
+    internal static string? RequestStatesLine(Db db, string taskId)
+    {
+        var requests = TaskRequests(db, taskId);
+        if (requests.Count == 0) return null;
+        var parts = requests.TakeLast(RequestLineLimit).Select(q =>
+        {
+            var ops = Ops(db, q.RequestId).Select(o => $"{o.CheckId} operation {o.OperationId}");
+            return $"{q.RequestId} ({string.Join(", ", ops)}): {RequestStateWords(q.State, q.Code)}";
+        });
+        return "Administrator requests in this conversation, as they stand now: " + string.Join("; ", parts) + ". "
+            + "Only a request still waiting or running is pending. A declined, expired, cancelled, failed or complete request is over: "
+            + "never call it pending or waiting for approval.";
+    }
+
+    /// <summary>
+    /// UI review item 12: tool results in the stored conversation that said an administrator request was waiting
+    /// (run_diagnostic's or run_command's awaiting_user) take the operation's state now, and their "next" says it ended.
+    /// Changes the transcript's own objects (they are saved with the next SaveTranscript).
+    /// </summary>
+    internal static void RefreshCheckResults(Db db, string taskId, IEnumerable<ProviderMessage> transcript)
+    {
+        static bool Open(string? s) => s is "awaiting_user" or "running";
+        string? Now(string operationId) => db.Scalar("SELECT status FROM agent_operations WHERE operation_id = $o AND task_id = $t AND request_id IS NOT NULL",
+            ("$o", operationId), ("$t", taskId)) as string;
+        foreach (var content in transcript.OfType<ToolResults>().SelectMany(m => m.Results).Select(r => r.Content).OfType<JsonObject>())
+        {
+            var ended = new List<string>();
+            if (content["operationId"] is JsonValue id && id.TryGetValue<string>(out var op) && Open(content["status"]?.GetValue<string>())
+                && Now(op) is { } status && !Open(status))
+            {
+                content["status"] = status;
+                ended.Add(status);
+            }
+            if (content["items"] is JsonArray items && Open(content["status"]?.GetValue<string>()))
+            {
+                foreach (var item in items.OfType<JsonObject>())
+                    if (item["operationId"] is JsonValue iv && iv.TryGetValue<string>(out var itemOp) && Open(item["state"]?.GetValue<string>())
+                        && Now(itemOp) is { } itemStatus && !Open(itemStatus))
+                    {
+                        item["state"] = itemStatus;
+                        ended.Add(itemStatus);
+                    }
+                if (ended.Count > 0 && items.OfType<JsonObject>().All(i => !Open(i["state"]?.GetValue<string>())))
+                    content["status"] = ended.Distinct().Count() == 1 ? ended[0] : "ended";
+            }
+            if (ended.Count > 0 && !Open(content["status"]?.GetValue<string>()))
+                content["next"] = $"This administrator request has ended ({string.Join(", ", ended.Distinct().Select(s => s.Replace('_', ' ')))}): it is no longer pending.";
+        }
+    }
+
     /// <summary>
     /// Startup: a session that was running died with the host: its request fails interrupted; its continuation is dropped.
     /// m9 §21.11 item 8: the cooldown's stored end from an older version is cleared.

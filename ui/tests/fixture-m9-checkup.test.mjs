@@ -302,7 +302,8 @@ test('check-up: after the labels, five calls (one per area); caps per area and i
     assert.ok(['security', 'diagnostics'].includes(c.category));
   }
   const gpu = cards[2];
-  assert.ok(gpu.title.endsWith('…') && gpu.title.length <= 100);          // capped on a word
+  // Design v114 (build question 7): the sample is reworded to fit, so it shows whole (the cut has its own unit tests).
+  assert.equal(gpu.title, 'This graphics driver can make games and videos freeze briefly after the PC wakes from sleep.');
   assert.equal(gpu.checkup.sources.length, 3);
   assert.equal(gpu.checkup.sources[0].domain, 'support.contoso.com');
   assert.equal(cards.find((c) => c.checkup.kind === 'end_of_life').category, 'security');
@@ -509,8 +510,8 @@ test('UI helpers: the toolbar chip (one at a time, the designer\'s priority); th
   assert.deepEqual(toolbarChip({ status: 'done', done: 3, total: 3, checkup: ck('running') }, { newCheckups: 2 }), { checking: true });
   assert.deepEqual(toolbarChip({ status: 'running', done: 0, total: 3, checkup: ck('running') }), { checking: true });
   assert.deepEqual(toolbarChip({ status: 'queued', done: 0, total: 3, trial: true, checkup: ck('failed') }, { newCheckups: 1 }), { checking: 'setup' });
-  // Then new cards, over any result.
-  assert.deepEqual(toolbarChip({ status: 'failed', checkup: ck('failed') }, { newCheckups: 3 }), { newCheckups: 3 });
+  // v113 (R1-4): new cards are no chip state (the deck line's "+N new" is the one notice), so the result shows.
+  assert.deepEqual(toolbarChip({ status: 'failed', checkup: ck('failed') }, { newCheckups: 3 }), { checkupStatus: 'failed' });
   // Then the check-up's result: done with no cards is "nothing new found"; done with cards shows none.
   assert.deepEqual(toolbarChip({ status: 'done', checkup: ck('done') }), { checkupStatus: 'none' });
   assert.equal(toolbarChip({ status: 'done', checkup: ck('done', { cards: ['card-1'] }) }), null);

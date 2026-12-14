@@ -110,7 +110,7 @@ internal sealed class FirewallCollector(CollectorOptions options) : SecurityColl
                 ["managedByPolicy"] = managed,
                 ["policyOwner"] = managed ? "group_policy" : "local",
             }, $"Windows reports that the {Title(name)} firewall profile is {(effective == true ? "on" : effective == false ? "off" : "unknown")}"
-               + (active == true ? " and in use now." : ".") + (managed ? " It is set by policy." : ""));
+               + (active == true ? " and in use now." : ".") + (managed ? " Your organisation’s settings control this." : ""));
         }
 
         var status = problems.Count == 0 ? "complete" : facts.Count == 0 ? "failed" : "partial";

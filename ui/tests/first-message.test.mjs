@@ -10,6 +10,8 @@ const SCAN_FIN = (e) => e.type === 'scan.finished';
 function box(app) { return byClass(app.tree, 'ot-promptbox')[0] || null; }
 function input(app) { return byClass(app.tree, 'ot-promptbox-input')[0]; }
 function line(app) { const l = byClass(app.tree, 'ot-promptbox-saved')[0]; return l ? text(l) : null; }
+// Design v111 A, 14: during a scan the AI's line is inside the scan panel, not under the box.
+function hint(app) { const l = byClass(app.tree, 'ot-scanstat-hint')[0]; return l ? text(l) : null; }
 function sendBtn(app) { return byClass(app.tree, 'ot-promptbox-send')[0]; }
 async function type(app, t) { input(app).props.onChange({ target: { value: t } }); await app.settle(); }
 async function enter(app) { box(app).props.onSubmit({ preventDefault() {} }); await app.settle(); }
@@ -28,20 +30,21 @@ const LOOK = (ask) => ({ intent: ask.params.intent, text: ask.params.text, cardI
 const answered = (app) => app.until(() => !!button(app.tree, 'Continue') && !button(app.tree, 'Continue').props.disabled, 'the first look answered');
 const fullScanItem = (app) => all(app.tree).find((n) => n.type === 'button' && n.props['data-menu-item'] && text(n).startsWith('Full scan'));
 
-test('first setup ends with no report: the scan starts by itself, once; the box waits under the scan line', async () => {
+test('first setup ends with no report: the scan starts by itself, once; the scan panel is under the box', async () => {
   const app = await startFullApp({ fresh: 'setup', hold: SCAN_FIN });
   await skipSetup(app);
   await app.settle(200);
   assert.equal(scans(app).length, 1);
   assert.equal(scans(app)[0].params.intent, 'audit.full');
-  // Design v89: the box under the scan line, the waiting placeholder and the grey line under it.
+  // Design v111 A: the scan is its own panel under the Ask box (the box is never pushed down); the AI's line is inside it.
   const main = all(app.tree).find((n) => hasClass(n, 'ot-flow-main'));
   const kids = main.children.filter((n) => n && typeof n === 'object');
   const iScan = kids.findIndex((n) => byClass(n, 'ot-scan').length || hasClass(n, 'ot-scan') || text(n).includes('Stop'));
   const iBox = kids.findIndex((n) => hasClass(n, 'ot-promptbox'));
-  assert.ok(iScan >= 0 && iBox > iScan, 'the box is under the scan line');
+  assert.ok(iBox >= 0 && iScan > iBox, 'the scan panel is under the box');
   assert.equal(input(app).props.placeholder, 'Ask anything');
-  assert.equal(line(app), 'Claude answers after the scan.');
+  assert.equal(line(app), null, 'no hint under the box during a scan');
+  assert.equal(hint(app), 'Claude answers after the scan.');
 });
 
 test('a scan the user stops is not started again, and a later start with no report shows the empty box', async () => {
@@ -99,7 +102,8 @@ test('words typed before the scan start it with their intent and are kept; a pur
   await say(b, 'begin scan');
   await b.until(() => scans(b).length === 1, 'the scan');
   assert.equal(input(b).props.value, '', 'not kept: the box is empty');
-  assert.equal(line(b), 'Claude answers after the scan.');
+  assert.equal(line(b), null);
+  assert.equal(hint(b), 'Claude answers after the scan.');
   await finishScan(b);
   await b.until(() => asks(b).length > 0, 'the plain first look');
   await b.settle(200);
@@ -116,12 +120,14 @@ test('× removes the kept words; editing and Enter replaces them (one kept messa
   assert.equal(x.props['aria-label'], 'Remove');
   await app.click(x);
   assert.equal(input(app).props.value, '');
-  assert.equal(line(app), 'Claude answers after the scan.');
+  assert.equal(line(app), null);
+  assert.equal(hint(app), 'Claude answers after the scan.');
   assert.equal(byClass(app.tree, 'ot-promptbox-clear').length, 0);
   await say(app, 'second words');
   await type(app, 'third words');
   assert.equal(sendBtn(app).props['aria-label'], 'Save', 'edited: the arrow again');
-  assert.equal(line(app), 'Claude answers after the scan.');
+  assert.equal(line(app), null);
+  assert.equal(hint(app), 'Claude answers after the scan.');
   await enter(app);
   assert.equal(line(app), 'Saved. Claude answers it with the first look.');
   await finishScan(app);

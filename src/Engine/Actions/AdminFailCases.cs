@@ -27,6 +27,8 @@ public static class AdminFailCases
         ["session_mismatch"] = HelperMissing,
         ["version_mismatch"] = HelperMissing,
         ["journal_failed"] = HelperMissing,
+        // S-12: the helper's file or folders are not administrator-only (a source or bin\ build), so it was never started.
+        ["untrusted_folder"] = HelperMissing,
         // 2. Windows did not let it start (ShellExecute failed with something other than a cancel).
         ["broker_not_started"] = WindowsBlocked,
         // 3. The user said no at Windows' prompt.

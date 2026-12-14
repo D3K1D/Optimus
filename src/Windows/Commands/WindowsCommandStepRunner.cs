@@ -1,4 +1,6 @@
+using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 using OptimizationTool.Engine.Commands;
 using OptimizationTool.Transport.Logging;
 using OptimizationTool.Windows.Actions.Scripts;
@@ -261,44 +263,88 @@ public sealed class WindowsCommandStepRunner : ICommandStepRunner
 }
 
 /// <summary>
-/// The downloaded-installer rule's real file seam (§21.11 item 12): the file is opened with read sharing only (nobody can
-/// write, rename or delete it while held), its times come from the held handle, and the Authenticode check is the offline
-/// WinVerifyTrust of the collectors and the uninstaller. Not run by the tests (they use fakes).
+/// The downloaded-installer rule's real file seam (§21.11 item 12), with S-3's protection against a swapped link.
+/// <para><b>Open.</b> Every folder on the program's path, from the drive down, is opened without following reparse points
+/// and held without delete sharing, so none of them can be renamed, removed or replaced by a junction while the step runs
+/// (F-3: opened to list, or to traverse, so the share mode counts; see <see cref="ProgramFiles.OpenNoFollow"/>).
+/// A folder that is a junction, a symbolic link or a mount point is refused (<see cref="HeldProgramResult.Locked"/>), and
+/// so is a program file that is any reparse point: what the user approved could otherwise lead somewhere else once the
+/// check is done. The file itself is opened the same way with read sharing only (nobody can write, rename or delete it),
+/// and its times come from that handle.</para>
+/// <para><b>Verify.</b> The path Windows resolves for the held handle must be the path asked for; then the offline
+/// Authenticode check reads the file through that handle (WinVerifyTrust's hFile, the catalog hash from the handle).</para>
+/// <para>Why this and not a copy into the helper's run folder: the step's command names the program by its path, and the
+/// approval binds that exact text, so running a copy would mean rewriting an approved command. Holding the path keeps
+/// what runs and what was checked the same file without changing the command.</para>
+/// <para>A path with no file there is <see cref="HeldProgramResult.Missing"/> before any of this (F-1), so a PATH folder
+/// that is a share, sits under a junction or can't be opened doesn't refuse a bare name it doesn't hold.</para>
+/// <para>Folders that hold cloud files (OneDrive placeholders) are reparse points that don't redirect names, so they are
+/// held like plain folders; only name-redirecting ones (junctions, symbolic links, mount points) are refused.</para>
 /// </summary>
 public sealed class WindowsProgramSignatures : IProgramSignatures
 {
     public HeldProgramResult Open(string path)
     {
+        var handles = new List<SafeFileHandle>();
         try
         {
-            if (!File.Exists(path)) return new HeldProgramResult(null, HeldProgramResult.Missing);
-            var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 12, FileOptions.None);
-            try
+            string full;
+            try { full = System.IO.Path.GetFullPath(path); }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return new HeldProgramResult(null, HeldProgramResult.Locked); }
+            // F-1: no file there is Missing, whatever the path is. A bare name is looked up in every PATH folder and the
+            // first answer that is not Missing wins, so a network folder, a folder under a junction or one that can't be
+            // opened must not refuse a name it doesn't hold (or a cmdlet). File.Exists follows links: a program that IS
+            // reached through a junction exists, and the walk below still refuses it.
+            if (!File.Exists(full)) return new HeldProgramResult(null, HeldProgramResult.Missing);
+            // A drive path only: no \\server\share, no \\?\ device path (nothing here could hold a network path's folders).
+            if (full.Length < 3 || !char.IsAsciiLetter(full[0]) || full[1] != ':' || full[2] != '\\') return Refuse(handles, HeldProgramResult.Locked);
+            var root = System.IO.Path.GetPathRoot(full)!;
+            var folders = new List<string>();
+            for (var d = System.IO.Path.GetDirectoryName(full); d is not null && d.Length > root.Length; d = System.IO.Path.GetDirectoryName(d)) folders.Add(d);
+            folders.Reverse();
+            foreach (var folder in folders)
             {
-                var info = new FileInfo(path);
-                var latest = new[] { info.CreationTimeUtc, info.LastWriteTimeUtc }.Max();
-                return new HeldProgramResult(new Held(path, stream, new DateTimeOffset(latest, TimeSpan.Zero)), null);
+                var h = ProgramFiles.OpenNoFollow(folder, directory: true, out var error);
+                if (h is null) return Refuse(handles, error is ProgramFiles.ErrorFileNotFound or ProgramFiles.ErrorPathNotFound ? HeldProgramResult.Missing : HeldProgramResult.Locked);
+                handles.Add(h);
+                var (attributes, tag) = ProgramFiles.AttributeTag(h);
+                if ((attributes & ProgramFiles.AttributeDirectory) == 0) return Refuse(handles, HeldProgramResult.Missing);
+                if ((attributes & ProgramFiles.AttributeReparsePoint) != 0 && ProgramFiles.NameSurrogate(tag)) return Refuse(handles, HeldProgramResult.Locked);
             }
-            catch
-            {
-                stream.Dispose();
-                throw;
-            }
+            var file = ProgramFiles.OpenNoFollow(full, directory: false, out var fileError);
+            // A folder of that name can't be opened as a file (access denied): no program is there.
+            if (file is null)
+                return Refuse(handles, fileError is ProgramFiles.ErrorFileNotFound or ProgramFiles.ErrorPathNotFound || Directory.Exists(full) ? HeldProgramResult.Missing : HeldProgramResult.Locked);
+            handles.Add(file);
+            var (fileAttributes, _) = ProgramFiles.AttributeTag(file);
+            if ((fileAttributes & ProgramFiles.AttributeDirectory) != 0) return Refuse(handles, HeldProgramResult.Missing);
+            if ((fileAttributes & ProgramFiles.AttributeReparsePoint) != 0) return Refuse(handles, HeldProgramResult.Locked);
+            var latest = new[] { File.GetCreationTimeUtc(file), File.GetLastWriteTimeUtc(file) }.Max();
+            return new HeldProgramResult(new Held(full, file, handles, new DateTimeOffset(latest, TimeSpan.Zero)), null);
         }
-        catch (FileNotFoundException) { return new HeldProgramResult(null, HeldProgramResult.Missing); }
-        catch (DirectoryNotFoundException) { return new HeldProgramResult(null, HeldProgramResult.Missing); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.ComponentModel.Win32Exception)
         {
-            return new HeldProgramResult(null, HeldProgramResult.Locked);
+            return Refuse(handles, HeldProgramResult.Locked);
         }
+    }
+
+    private static HeldProgramResult Refuse(List<SafeFileHandle> handles, string problem)
+    {
+        foreach (var h in handles) h.Dispose();
+        handles.Clear();
+        return new HeldProgramResult(null, problem);
     }
 
     public ProgramSignatureResult Verify(IHeldProgram held)
     {
         try
         {
+            if (held is not Held h) return new ProgramSignatureResult(ProgramSignatureResult.Invalid, null);
+            // The file Windows resolves for the held handle must be the one asked for (no link, no other volume path).
+            if (ProgramFiles.FinalPath(h.File) is not { } final || !string.Equals(final, h.Path, StringComparison.OrdinalIgnoreCase))
+                return new ProgramSignatureResult(ProgramSignatureResult.Invalid, null);
             using var checker = new OptimizationTool.Windows.Security.Common.SignatureChecker();
-            var s = checker.Check(held.Path);
+            var s = checker.CheckHandle(h.Path, h.File);
             return s.Status switch
             {
                 "valid" => new ProgramSignatureResult(ProgramSignatureResult.Signed, s.Signer),
@@ -309,12 +355,100 @@ public sealed class WindowsProgramSignatures : IProgramSignatures
         catch (Exception ex) when (ex is not OutOfMemoryException) { return new ProgramSignatureResult(ProgramSignatureResult.Invalid, null); }
     }
 
-    private sealed class Held(string path, FileStream stream, DateTimeOffset lastChanged) : IHeldProgram
+    private sealed class Held(string path, SafeFileHandle file, List<SafeFileHandle> handles, DateTimeOffset lastChanged) : IHeldProgram
     {
         public string Path => path;
+        public SafeFileHandle File => file;
         public DateTimeOffset LastChanged => lastChanged;
-        public void Dispose() => stream.Dispose();
+        public void Dispose()
+        {
+            foreach (var h in Enumerable.Reverse(handles)) h.Dispose();
+        }
     }
+}
+
+/// <summary>S-3's file calls: opens that never follow a reparse point, attributes and the final path read through a handle.</summary>
+internal static class ProgramFiles
+{
+    public const int ErrorFileNotFound = 2, ErrorPathNotFound = 3;
+    public const uint AttributeDirectory = 0x10, AttributeReparsePoint = 0x400;
+    private const uint GenericRead = 0x80000000, FileReadAttributes = 0x80, Synchronize = 0x00100000;
+    private const uint FileListDirectory = 0x1, FileTraverse = 0x20;
+    private const uint ShareRead = 1, ShareWrite = 2, OpenExisting = 3;
+    private const uint BackupSemantics = 0x02000000, OpenReparsePoint = 0x00200000;
+    private const int ErrorAccessDenied = 5;
+
+    /// <summary>
+    /// Opens without following a reparse point. A folder: shared for read and write but not delete, so nobody can open it
+    /// for delete (rename, remove, swap) while it is held. F-3: Windows records a handle's share mode only when it asks for
+    /// data access (read, write, execute or delete); an attributes-only handle denies nothing. So a folder is opened to list
+    /// its contents, or, where the user may only pass through it, to traverse it; a folder that allows neither (Windows
+    /// keeps the user out of it, so the user can't rename it either) is opened for its attributes only, as before. A file:
+    /// read, shared for read only. Null with the Win32 error when it can't be opened.
+    /// </summary>
+    public static SafeFileHandle? OpenNoFollow(string path, bool directory, out int error)
+    {
+        if (!directory) return Open(path, GenericRead | FileReadAttributes | Synchronize, ShareRead, OpenReparsePoint, out error);
+        SafeFileHandle? h = null;
+        error = ErrorAccessDenied;
+        foreach (var access in FolderAccess)
+        {
+            h = Open(path, access | FileReadAttributes | Synchronize, ShareRead | ShareWrite, BackupSemantics | OpenReparsePoint, out error);
+            if (h is not null || error != ErrorAccessDenied) break;
+        }
+        return h;
+    }
+
+    /// <summary>F-3: the folder access tried in turn; the last (none) only reads attributes and so blocks nothing.</summary>
+    internal static readonly uint[] FolderAccess = [FileListDirectory, FileTraverse, 0];
+
+    private static SafeFileHandle? Open(string path, uint access, uint share, uint flags, out int error)
+    {
+        var h = CreateFileW(path, access, share, IntPtr.Zero, OpenExisting, flags, IntPtr.Zero);
+        error = h.IsInvalid ? Marshal.GetLastWin32Error() : 0;
+        if (!h.IsInvalid) return h;
+        h.Dispose();
+        return null;
+    }
+
+    /// <summary>The attributes and reparse tag read through the handle (FileAttributeTagInfo).</summary>
+    public static (uint Attributes, uint Tag) AttributeTag(SafeFileHandle h)
+    {
+        if (!GetFileInformationByHandleEx(h, 9 /* FileAttributeTagInfo */, out var info, (uint)Marshal.SizeOf<FILE_ATTRIBUTE_TAG_INFO>()))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return (info.FileAttributes, info.ReparseTag);
+    }
+
+    /// <summary>A reparse tag that redirects names: a junction or mount point, a symbolic link, or any other name surrogate.</summary>
+    public static bool NameSurrogate(uint tag) => (tag & 0x20000000) != 0 || tag is 0xA0000003 or 0xA000000C;
+
+    /// <summary>The path Windows resolves for the handle, as a drive path; null when it can't be read or is not on a drive.</summary>
+    public static string? FinalPath(SafeFileHandle h)
+    {
+        var buffer = new char[1024];
+        var n = GetFinalPathNameByHandleW(h, buffer, (uint)buffer.Length, 0 /* FILE_NAME_NORMALIZED | VOLUME_NAME_DOS */);
+        if (n == 0 || n >= buffer.Length) return null;
+        var s = new string(buffer, 0, (int)n);
+        if (s.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) return null;
+        return s.StartsWith(@"\\?\", StringComparison.Ordinal) ? s[4..] : s;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILE_ATTRIBUTE_TAG_INFO
+    {
+        public uint FileAttributes;
+        public uint ReparseTag;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, out FILE_ATTRIBUTE_TAG_INFO info, uint size);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, [Out] char[] path, uint length, uint flags);
 }
 
 /// <summary>

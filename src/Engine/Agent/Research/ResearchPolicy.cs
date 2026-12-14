@@ -302,13 +302,29 @@ internal static class ResearchPolicy
         }
         catch (RegexMatchTimeoutException) { return null; }
         s = Sanitize.Fold(s.Replace('<', ' ').Replace('>', ' ').Replace('`', '\''));
-        if (s.Length > max)
-        {
-            var cut = s.LastIndexOf(' ', max - 1);
-            s = (cut > max / 2 ? s[..cut] : s[..(max - 1)]).TrimEnd() + "…";
-        }
+        if (s.Length > max) s = Shorten(s, max);
         return s.Length == 0 ? null : s;
     }
+
+    /// <summary>
+    /// Text over <paramref name="max"/> characters, shortened so it never stops mid-sentence: at the last sentence end
+    /// that fits (when that keeps at least a third of the room), else at the last whole word plus "…", else hard at the
+    /// cap plus "…". The result is at most <paramref name="max"/> characters. A sentence end is ".", "!" or "?" after a
+    /// letter or digit, followed by a space and a capital letter or digit, so "e.g. the" is not one.
+    /// </summary>
+    internal static string Shorten(string s, int max)
+    {
+        if (s.Length <= max) return s;
+        if (max < 2) return s[..Math.Max(0, max)];
+        for (var i = max - 1; i >= Math.Max(1, max / 3); i--)
+            if (SentenceEndAt(s, i)) return s[..(i + 1)];
+        var cut = s.LastIndexOf(' ', max - 1);
+        return (cut > max / 2 ? s[..cut] : s[..(max - 1)]).TrimEnd(' ', ',', ';', ':', '-', '–', '—') + "…";
+    }
+
+    /// <summary>A sentence end at <paramref name="i"/>: ".", "!" or "?" after a letter or digit, then a space and a capital letter or digit.</summary>
+    internal static bool SentenceEndAt(string s, int i) =>
+        i >= 1 && s[i] is '.' or '!' or '?' && char.IsLetterOrDigit(s[i - 1]) && i + 2 < s.Length && s[i + 1] == ' ' && (char.IsUpper(s[i + 2]) || char.IsDigit(s[i + 2]));
 
     // ---------------------------------------------------------------- sources (§6.3: observed, not claimed)
 
@@ -331,7 +347,13 @@ internal static class ResearchPolicy
         return picked.Take(MaxSources).ToList();
     }
 
-    public static string SourceTitle(ObservedSource s) => CleanText(s.Title, MaxTitle) ?? UrlHygiene.Domain(s.Url);
+    /// <summary>A source's title for display: plain text, forum and site noise removed (<see cref="SourceTitles"/>), cut at a whole word; the host name when nothing is left.</summary>
+    public static string SourceTitle(ObservedSource s) => DisplayTitle(s.Title, UrlHygiene.Domain(s.Url));
+
+    /// <summary><see cref="SourceTitle"/> for a stored title and its domain (a title stored before these rules is cleaned when read).
+    /// Design v113 6.6: cut at <see cref="SourceTitles.Max"/> characters at a whole word, with "…".</summary>
+    internal static string DisplayTitle(string? title, string domain) =>
+        SourceTitles.Cut(CleanText(SourceTitles.Clean(CleanText(title, 1024), domain), 1024) ?? domain, domain);
 
     // ---------------------------------------------------------------- host rules 1–7 (§6.2)
 

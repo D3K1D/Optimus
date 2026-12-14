@@ -54,13 +54,14 @@ public static class PlanSequence
         return new SequenceResult(null, raised);
     }
 
-    /// <summary>The step's raised tier and tags when <paramref name="inOrder"/> (not blocked) does more than it alone, else null.</summary>
+    /// <summary>The step's raised tier and tags when <paramref name="inOrder"/> (not blocked) does more than it alone, else null.
+    /// The added tags are the red ones, and S-31's "deletes": an overwrite of what an earlier step put at that path.</summary>
     public static SequenceRaise? Raise(StepAssessment inOrder, SequenceStep step)
     {
         var own = TierOf(step.Tier);
         var tier = inOrder.Tier == StepTier.Danger && StepGuardView.Rank(own) < StepGuardView.Rank(StepTier.Danger) ? StepTier.Danger : own;
         var added = StepGuardView.Combine(inOrder, null).Tags
-            .Where(t => StepTags.Red.Contains(t) && !step.Tags.Contains(t)).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
+            .Where(t => (StepTags.Red.Contains(t) || t == StepTags.Deletes) && !step.Tags.Contains(t)).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
         if (tier == own && added.Count == 0) return null;
         return new SequenceRaise(StepGuardView.Name(tier), [.. step.Tags, .. added]);
     }

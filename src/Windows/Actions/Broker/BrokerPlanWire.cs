@@ -49,6 +49,9 @@ public sealed record BrokerPlanRequest(string Nonce, string PlanId, string Opera
     DateTimeOffset ApprovedAt, string Folder, bool RestorePoint, IReadOnlyList<BrokerPlanStep> Steps)
 {
     public const int Version = 1;
+
+    /// <summary>S-36: the plan's AI, shown only in the window's undo words (<see cref="StepBadgeWords.AiName"/>); null: "AI".</summary>
+    public string? Ai { get; init; }
     /// <summary>A plan's steps (the fix cap, m9 §4); the step numbers a ticked set can name.</summary>
     public const int MaxSteps = 6, MaxN = 20;
     public const int MaxTitle = 120, MaxWhat = 400, MaxCommand = 4096, MaxPrograms = 64, MaxPath = 1024; // §21 final R: bare names and their folder copies are listed too
@@ -57,14 +60,17 @@ public sealed record BrokerPlanRequest(string Nonce, string PlanId, string Opera
     public static readonly IReadOnlySet<string> Undos = new HashSet<string>(StringComparer.Ordinal) { "yes", "no", "none" };
 
     public static BrokerPlanRequest From(string nonce, AdminPlanRequest r) =>
-        new(nonce, r.PlanId, r.OperationId, r.PlanHash, r.ApprovalHash, r.GuardVersion, r.ApprovedAt, r.Folder, r.RestorePoint, [.. r.Steps.Select(BrokerPlanStep.From)]);
+        new(nonce, r.PlanId, r.OperationId, r.PlanHash, r.ApprovalHash, r.GuardVersion, r.ApprovedAt, r.Folder, r.RestorePoint, [.. r.Steps.Select(BrokerPlanStep.From)])
+        {
+            Ai = StepBadgeWords.AiName(r.Ai),
+        };
 
     public JsonObject ToJson() => new()
     {
         ["type"] = "plan", ["version"] = Version, ["nonce"] = Nonce, ["planId"] = PlanId, ["operationId"] = OperationId, ["planHash"] = PlanHash,
         ["approvalHash"] = ApprovalHash, ["guardVersion"] = GuardVersion,
         ["approvedAt"] = ApprovedAt.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture),
-        ["folder"] = Folder, ["restorePoint"] = RestorePoint, ["steps"] = new JsonArray([.. Steps.Select(s => (JsonNode?)s.ToJson())]),
+        ["folder"] = Folder, ["restorePoint"] = RestorePoint, ["steps"] = new JsonArray([.. Steps.Select(s => (JsonNode?)s.ToJson())]), ["ai"] = Ai,
     };
 
     /// <summary>The approval hash recomputed from these steps (§21.11 item 5): what the helper compares with <see cref="ApprovalHash"/>.</summary>
@@ -74,7 +80,7 @@ public sealed record BrokerPlanRequest(string Nonce, string PlanId, string Opera
     public static bool IsPlan(JsonNode? node) => node is JsonObject o && BrokerWire.Str(o["type"]) == "plan";
 
     private static readonly HashSet<string> Keys =
-        ["type", "version", "nonce", "planId", "operationId", "planHash", "approvalHash", "guardVersion", "approvedAt", "folder", "restorePoint", "steps"];
+        ["type", "version", "nonce", "planId", "operationId", "planHash", "approvalHash", "guardVersion", "approvedAt", "folder", "restorePoint", "steps", "ai"];
 
     private static readonly HashSet<string> StepKeys = ["n", "kind", "admin", "title", "what", "command", "undoCommand", "contentHash", "tags", "tier", "undo", "programs"];
 
@@ -103,7 +109,13 @@ public sealed record BrokerPlanRequest(string Nonce, string PlanId, string Opera
             steps.Add(step);
         }
         if (!steps.Any(s => s.Admin)) return null;
-        return new BrokerPlanRequest(nonce, planId, operationId, planHash, approvalHash, guardVersion, approvedAt, folder, restorePoint, steps);
+        string? ai = null;
+        if (o["ai"] is not null)
+        {
+            if (BrokerWire.Str(o["ai"], 40) is not { } aiText || StepBadgeWords.AiName(aiText) is null) return null;
+            ai = aiText;
+        }
+        return new BrokerPlanRequest(nonce, planId, operationId, planHash, approvalHash, guardVersion, approvedAt, folder, restorePoint, steps) { Ai = ai };
     }
 
     private static BrokerPlanStep? ParseStep(JsonNode? node)

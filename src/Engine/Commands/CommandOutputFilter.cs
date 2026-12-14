@@ -47,7 +47,7 @@ namespace OptimizationTool.Engine.Commands;
 /// not NFKC-normal is folded first when its folded form contains a name (full-width look-alikes).</item>
 /// </list>
 /// <para><b>Kept on purpose:</b> IPv4 and IPv6 addresses (public ones too), this PC's adapter MAC addresses, GUIDs (adapter, driver,
-/// power-scheme and class ids), device instance paths, hashes and certificate thumbprints (hex is never a "long token"
+/// power-scheme and class ids), device instance paths (but a USB device's serial in one is masked, S-19), hashes and certificate thumbprints (hex is never a "long token"
 /// here), paths, URLs without credentials, and Wi-Fi network names (SSIDs): an SSID is what the AI needs to act on a profile
 /// (<c>netsh wlan show profile name=…</c>), a mask could not be written back, and it also appears as a profile name on
 /// other lines. What locates a home is the access point's BSSID (Wi-Fi location databases), so that is masked.</para>
@@ -343,6 +343,8 @@ public sealed partial class CommandOutputFilter : ICommandOutputFilter
             s = ReplaceValue(SerialLabel(), s, Secret, ref count);
             s = ReplaceValue(ProductKeyLabel(), s, Secret, ref count);
             s = ReplaceValue(BssidLabel(), s, Bssid, ref count);
+            s = ReplaceValue(UsbSerial(), s, Secret, ref count, v => v.Any(char.IsAsciiDigit)); // S-19
+            s = ReplaceValue(BluetoothAddress(), s, Secret, ref count); // S-37
             s = ReplaceValue(SecretAssignment(), s, Secret, ref count);
             s = ReplaceValue(BearerOrBasic(), s, Secret, ref count, v => v.Any(c => char.IsAsciiDigit(c) || c is '+' or '/' or '=' or '.' or '_' or '-' or '~'));
             s = ReplaceValue(UrlPassword(), s, Secret, ref count);
@@ -656,6 +658,22 @@ public sealed partial class CommandOutputFilter : ICommandOutputFilter
 
     [GeneratedRegex(@"(?<![a-z0-9])bssid(?:[ \t]*\d+)?[""']?[ \t]*:[ \t]*(?<v>\S.*)$", Opts, TimeoutMs)]
     private static partial Regex BssidLabel();
+
+    /// <summary>
+    /// S-19: the serial part of a USB device's instance ID (<c>USBSTOR\Disk&amp;Ven_…\4C5300…&amp;0</c>,
+    /// <c>USB\VID_…&amp;PID_…\0123ABC</c>, and the <c>#</c>-joined form inside a device path). A part with an <c>&amp;</c>
+    /// (<c>5&amp;2a3b4c&amp;0&amp;3</c>) is Windows' own port-based ID, not a serial, and is kept; so is the rest of the path.
+    /// </summary>
+    [GeneratedRegex(@"(?<![A-Za-z0-9])USB(?:STOR)?(?:\\[^\\\s#]+\\|#[^#\s\\]+#)(?<v>[A-Za-z0-9_.-]{5,})(?=&\d+\b|[#\s""',;)\]]|$)", Opts, TimeoutMs)]
+    private static partial Regex UsbSerial();
+
+    /// <summary>
+    /// S-37 (with S-19): a Bluetooth device's address inside its instance ID (<c>BTHENUM\{…}_VID&amp;…\7&amp;1a2b3c4d&amp;0&amp;3C22FB123456_C00000000</c>,
+    /// <c>BTHLE\Dev_3c22fb123456\…</c>, <c>BTHLEDevice\{…}_Dev_VID&amp;…_3c22fb123456\…</c>, and the <c>#</c>-joined form): the
+    /// 12 hex digits that name the user's phone or headphones. The service GUIDs and Windows' own parts stay.
+    /// </summary>
+    [GeneratedRegex(@"(?<=(?<![A-Za-z0-9])BTH(?:ENUM|LE|LEDEVICE)[\\#][^\s""',;)\]]*?[&_\\#])(?<v>[0-9A-Fa-f]{12})(?=[_&\\#\s""',;)\]]|$)", Opts, TimeoutMs)]
+    private static partial Regex BluetoothAddress();
 
     /// <summary><c>name=value</c>: the value only (quoted, or up to a space or separator).</summary>
     [GeneratedRegex(@"(?<![a-z0-9])(?:[a-z_-]*(?:pass(?:word|wd|phrase)|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|account[_-]?key|secret[_-]?key)|sig|passwort|kennwort)[ \t]*=[ \t]*(?<v>""[^""]*""|'[^']*'|[^\s;&,'""<>]+)", Opts, TimeoutMs)]

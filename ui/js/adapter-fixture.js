@@ -29,6 +29,8 @@
 
   var STORE_KEY = 'ot.fixture.v1';
   var REPORT_OPERATIONS = ['crash', 'scan', 'fix', 'benchmark', 'ai', 'action', 'bench', 'ai_task', 'checkup', 'research'];
+  // R2-3: the fixture's app version, clearly not a real release (the desktop shell reports the running build's own).
+  var FIXTURE_VERSION = '0.0.0-fixture';
   var SETTINGS_CATALOG = ['windowsdefender://threat', 'windowsdefender://network', 'ms-settings:windowsdefender', 'ms-settings:startupapps',
     'ms-settings:powersleep', 'ms-settings:storagesense', 'ms-settings:appsfeatures', 'ms-settings:privacy-feedback',
     'ms-settings:display-advanced', 'ms-settings:display-advancedgraphics', 'ms-settings:personalization-start', 'ms-settings:windowsupdate-history', 'ms-settings:troubleshoot'];
@@ -161,13 +163,14 @@
     var research = null;                            // M9 §6 research runs (set below)
     // The shell's backend state as the page sees it (protocol-v1 §7). Always ready unless a dev hook sets another.
     var BACKEND_STATES = ['connecting', 'ready', 'reconnecting', 'incompatible'];
-    var backendState = 'ready', backendDetail = null, recoverOnRetry = false;
+    var backendState = 'ready', backendDetail = null, backendReason = null, recoverOnRetry = false, asideAnswer = null;
     var problemReports = [], crashMarker = null;
-    function setBackendState(next, detail) {
-      var prev = backendState;
-      if (prev === next && JSON.stringify(backendDetail) === JSON.stringify(detail)) return;
-      backendState = next; backendDetail = detail;
-      var info = { previous: prev, detail: detail, resumed: prev === 'reconnecting' && next === 'ready' };
+    // reason (as the shell): only beside detail needs_update, e.g. {code: 'data_newer_than_app', fileVersion, appVersion}.
+    function setBackendState(next, detail, reason) {
+      var prev = backendState, why = detail === 'needs_update' && reason ? reason : null;
+      if (prev === next && JSON.stringify(backendDetail) === JSON.stringify(detail) && JSON.stringify(backendReason) === JSON.stringify(why)) return;
+      backendState = next; backendDetail = detail; backendReason = why;
+      var info = { previous: prev, detail: detail, reason: why, resumed: prev === 'reconnecting' && next === 'ready' };
       stateFns.slice().forEach(function (fn) { try { fn(next, info); } catch (e) { setTimeout(function () { throw e; }); } });
     }
 
@@ -266,6 +269,53 @@
       r.findings.forEach(function (f) { f.disposition = clone(dispositionFor(f)); if (research) research.overlay(r.reportId, f); });
       return r;
     }
+    // Design v112 CardDetails samples (host card.details: ports, errors, device). 'raw' is a device Windows names only by its id.
+    var CARD_DETAILS = {
+      ports: { ports: { protocol: 'tcp', shown: [3389, 5040, 7680], total: 7 } },
+      errors: { errors: [{ meaning: 'app_in_use', count: 2 }, { meaning: 'download_failed', count: 5 }, { text: 'The parameter is incorrect.', count: 1 }] },
+      device: { device: { name: 'Wintun network adapter', 'class': 'Network adapters', problem: 'driver_failed', nameFrom: 'friendly_name' } },
+      raw: { device: { name: 'ROOT\\NET\\0001', 'class': 'Network adapters', problem: 'disabled', nameFrom: 'device_id' } },
+      all: { ports: { protocol: 'udp', shown: [53, 5353], total: 2 }, errors: [{ meaning: 'disk_full', count: 1 }], device: { name: 'USB Composite Device', 'class': 'Universal Serial Bus controllers', problem: 'cannot_start', nameFrom: 'friendly_name' } }
+    };
+    // Design v113 (D, L): a card's body is the rule's own extra fact, never its title again. Startup apps: "Led by …",
+    // naming up to 3 apps when their names are known; Defender: "Last quick scan: 6 days ago." (lastQuickScanDays).
+    function observationOf(rule, sc) {
+      var ev = rule.evidence.map(function (k) { return sc.evidence.filter(function (e) { return e.key === k; })[0]; }).filter(Boolean);
+      if (rule.ruleId === 'startup.many_unused') {
+        var names = ev.filter(function (e) { return /^startup\.run\./.test(e.subject) && e.value && e.value.name; }).map(function (e) { return e.value.name; }).slice(0, 3);
+        return names.length ? 'Led by ' + (names.length < 2 ? names[0] : names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1]) + '.' : null;
+      }
+      if (rule.ruleId === 'av.signatures_stale') {
+        var d = ev.map(function (e) { return e.value && e.value.lastQuickScanDays; }).filter(function (n) { return typeof n === 'number' && n > 0; })[0];
+        return d ? 'Last quick scan: ' + d + (d === 1 ? ' day ago.' : ' days ago.') : null;
+      }
+      // Design v114 (card bodies), as the host's rules: each only when the evidence has the fact.
+      var v = ev[0] && ev[0].value || {};
+      if (rule.ruleId === 'display.below_max_refresh') return typeof v.currentHz === 'number' && typeof v.maxHz === 'number' ? v.currentHz + ' Hz of ' + v.maxHz + ' Hz.' : null;
+      if (rule.ruleId === 'storage.system_low' || rule.ruleId === 'storage.volume_low') {
+        var letter = typeof v.letter === 'string' ? v.letter : (/^volume\.([a-z])$/i.exec(ev[0] && ev[0].subject || '') || [])[1];
+        return letter && typeof v.freeGiB === 'number' && typeof v.capacityGiB === 'number' ? v.freeGiB + ' GiB free of ' + v.capacityGiB + ' GiB on ' + letter.toUpperCase() + ':.' : null;
+      }
+      if (rule.ruleId === 'net.wildcard_listener_public') {
+        var port = Array.isArray(v.ports) && v.ports.length === 1 ? /^(\d+)\/(tcp|udp)$/i.exec(v.ports[0]) : null;
+        return port && v.process ? v.process + ' on ' + port[2].toUpperCase() + ' port ' + port[1] + '.' : null;
+      }
+      if (rule.ruleId === 'perf.uptime_long') {
+        var at = ev[0] && Date.parse(ev[0].observedAt);
+        if (typeof v.uptimeSeconds !== 'number' || !isFinite(at)) return null;
+        var day = new Date(at - v.uptimeSeconds * 1000), loc = S && S.windowsLocale;
+        try { return 'Last restart: ' + day.toLocaleDateString(loc || undefined) + '.'; } catch (x) { return 'Last restart: ' + day.toLocaleDateString() + '.'; }
+      }
+      return null;
+    }
+    // Design v113 (D, L fixture bug): each sample is attached to one card only (by its fixture card key), never to every card.
+    var DETAILS_CARD = { ports: 'c11', errors: 'c10', device: 'c6' };
+    function cardDetailsFor(c) {
+      var sample = S.cardDetails && CARD_DETAILS[S.cardDetails], out = null;
+      if (!sample) return null;
+      Object.keys(sample).forEach(function (part) { if (DETAILS_CARD[part] === c.key) { out = out || {}; out[part] = clone(sample[part]); } });
+      return out;
+    }
     function cardView(fu, cid) {
       var c = cid ? fu.cards[cid] : null;
       var card = c ? Object.assign({}, c, { reply: fu.replies[cid] || null }) : null;
@@ -280,6 +330,9 @@
       card.noteBy = card.note ? card.noteBy || null : null;
       // m9 §17.3: the card's Fix for me state, derived on read (null: none, the card is in its normal state).
       card.fix = actions && actions.fix ? actions.fix.derive(cid) : null;
+      // Design v112 CardDetails (dev hook fixture.setCardDetails): while set, each part of the sample on its own card.
+      var det = cardDetailsFor(c);
+      if (det) card.details = det;
       card.question = S.plainCards ? false : isQuestion(card); // m9 §20.3: derived on read from the card's own text (fixture.setQuestions)
       card.resolvable = !resolveCheck(fu, cid).refusal; // m9 §20.4: the card offers Resolved
       // m9 §21 P6: what the AI found, its explanation and its guide (with the last Check again opinion), as the host's View.
@@ -310,10 +363,24 @@
       if (c.origin === 'ai' || !c.findingId) return { refusal: null, finding: null, by: op.by };
       return { refusal: null, finding: first, by: op.by };
     }
+    // UI review E/P (Followups.Counts): shown = the queue's first three; newFromCheckup = check-up cards queued behind them,
+    // never decided; waiting = the other queued cards behind them; snoozed = Later or a finding's Snooze; reviewed = decided
+    // in this report (not snoozed, not hidden when the deck was built); toReview (Design v113 6.2) = shown + waiting + snoozed.
+    function isSnoozed(d) { return !!d && (d.status === 'later' || d.status === 'snoozed'); }
+    function countsOf(fu) {
+      var decided = {}; fu.decisions.forEach(function (d) { decided[d.cardId] = d; });
+      var shown = Math.min(3, fu.queue.length);
+      var fresh = fu.queue.slice(3).filter(function (cid) { return fu.cards[cid] && fu.cards[cid].checkup && !decided[cid]; }).length;
+      var off = fu.decisions.filter(function (d) { return fu.queue.indexOf(d.cardId) < 0; });
+      var snoozed = off.filter(isSnoozed).length;
+      return { shown: shown, waiting: fu.queue.length - shown - fresh, newFromCheckup: fresh,
+        snoozed: snoozed, reviewed: off.filter(function (d) { return !isSnoozed(d) && !d.carried; }).length, toReview: fu.queue.length - fresh + snoozed };
+    }
     // v1.4: the visible card plus up to two upcoming ones.
     function followupView(fu) {
-      var card = cardView(fu, fu.queue[0]);
-      return clone({ reportId: fu.reportId, revision: fu.revision, total: fu.total, pendingCount: fu.queue.length, card: card,
+      var card = cardView(fu, fu.queue[0]), counts = countsOf(fu);
+      return clone({ reportId: fu.reportId, revision: fu.revision, total: fu.total, pendingCount: fu.queue.length, counts: counts,
+        position: { first: counts.reviewed + 1, total: counts.reviewed + counts.shown + counts.waiting }, card: card,
         upcoming: fu.queue.slice(1, 3).map(function (cid) { return cardView(fu, cid); }),
         // An AI card's decision has no finding (Restore goes through followup.respond), as the host's View.
         decisions: fu.decisions.map(function (d) { var c = fu.cards[d.cardId] || {}; return { cardId: d.cardId, findingId: c.origin === 'ai' ? null : d.findingId || c.findingId || null, status: d.status, title: d.title, done: d.done }; }) });
@@ -545,6 +612,9 @@
                 settingsUri: f.rule.settingsUri, key: c.key };
               var sp = settingsPath(f.rule.settingsUri);
               if (sp) cards[cid].settingsPath = sp;
+              // Design v113 (D, L): the rule's own extra fact under the title (card.observation); none: no body.
+              var obs = observationOf(f.rule, sc);
+              if (obs) cards[cid].observation = obs;
             });
             // A targeted scan puts its own categories first; typed text is matched by its words (prototype rules).
             var present = F.rules.map(function (r) { return r.card.key; }).filter(function (k) { return byKey[k]; });
@@ -556,7 +626,7 @@
             var decisions = [], queue = [];
             order.forEach(function (k) {
               var cid = byKey[k], f = findings.filter(function (x) { return x.id === cards[cid].findingId; })[0], d = dispositionFor(f);
-              if (d) decisions.push({ cardId: cid, findingId: f.id, status: d.status, title: f.title });
+              if (d) decisions.push({ cardId: cid, findingId: f.id, status: d.status, title: f.title, carried: true }); // carried: hidden when the deck was built (Counts)
               else queue.push(cid);
             });
             S.followups[reportId] = { reportId: reportId, revision: 1, total: queue.length, queue: queue, cards: cards, decisions: decisions, replies: {} };
@@ -781,6 +851,36 @@
         if (next.join(' ') !== fu.queue.join(' ')) { fu.queue = next; fu.revision += 1; save(); }
         return followupView(fu);
       },
+      // UI review E/P, as the host's Followups.Snoozed: the cards set aside with Later (until null) or by a finding's Snooze
+      // (until its end), in the order they were set aside.
+      'followup.snoozed': function (p) {
+        p = p || {};
+        if (typeof p.reportId !== 'string' || !p.reportId || p.reportId.length > 64) throw rpcError(-32602, 'invalid params', { field: 'reportId' });
+        var fu = getFollowup(p.reportId), rep = S.reports[p.reportId];
+        return clone({ reportId: fu.reportId, revision: fu.revision, cards: fu.decisions.filter(function (d) { return isSnoozed(d) && fu.queue.indexOf(d.cardId) < 0; }).map(function (d) {
+          var c = fu.cards[d.cardId] || {}, f = rep && c.findingId ? rep.findings.filter(function (x) { return x.id === c.findingId; })[0] : null;
+          var disp = d.status === 'snoozed' && f ? dispositionFor(f) : null;
+          return { cardId: d.cardId, findingId: c.origin === 'ai' ? null : c.findingId || null, title: c.title || d.title, category: c.category || '',
+            status: d.status, until: disp && disp.status === 'snoozed' ? disp.expiresAt || null : null };
+        }) });
+      },
+      // UI review E/P, as the host's Followups.Unsnooze: Later comes back to the front (as restore); a finding's Snooze is
+      // cleared (as finding.clearDisposition). Anything else: -32013 not_snoozed.
+      'followup.unsnooze': function (p) {
+        return withIdem('followup.unsnooze', p, function (q) {
+          if (typeof q.reportId !== 'string' || !q.reportId || q.reportId.length > 64) throw rpcError(-32602, 'invalid params', { field: 'reportId' });
+          if (typeof q.cardId !== 'string' || !q.cardId || q.cardId.length > 64) throw rpcError(-32602, 'invalid params', { field: 'cardId' });
+          var fu = getFollowup(q.reportId), c = fu.cards[q.cardId];
+          if (!c) throw rpcError(-32001, 'not_found', { kind: 'card', id: q.cardId });
+          var dec = fu.decisions.filter(function (d) { return d.cardId === q.cardId; })[0];
+          if (!isSnoozed(dec) || fu.queue.indexOf(q.cardId) >= 0) throw rpcError(-32013, 'invalid_state', { reason: 'not_snoozed' });
+          if (dec.status === 'snoozed') return clearDisposition({ reportId: q.reportId, findingId: c.findingId });
+          fu.decisions = fu.decisions.filter(function (d) { return d !== dec; });
+          fu.queue = [q.cardId].concat(fu.queue.filter(function (x) { return x !== q.cardId; }));
+          fu.revision += 1;
+          return followupView(fu);
+        });
+      },
       // Shell-handled on the desktop; here it only checks the catalog (a browser cannot open Windows Settings).
       'shell.openSettings': function (p) {
         if (SETTINGS_CATALOG.indexOf(p.uri) < 0) throw rpcError(-32602, 'invalid params', { field: 'uri' });
@@ -799,7 +899,7 @@
         if (p.operation != null && typeof p.operation !== 'string') throw rpcError(-32602, 'invalid params', { field: 'operation' });
         var op = REPORT_OPERATIONS.indexOf(p.operation) >= 0 ? p.operation : 'other';
         var id = 'rpt-' + randomHex(16);
-        var text = 'Optimus 0.9.0 · Windows 10.0.26200 · x64\nOperation: ' + op + '\nError: E-SCN-003 · InvalidOperationException · src/Engine/Scans.cs:142\n\n' +
+        var text = 'Optimus ' + FIXTURE_VERSION + ' · Windows 10.0.26200 · x64\nOperation: ' + op + '\nError: E-SCN-003 · InvalidOperationException · src/Engine/Scans.cs:142\n\n' +
           'Last error\n  InvalidOperationException\n    at OptimizationTool.Engine.Scans.RunAsync in src/Engine/Scans.cs:142\n\n' +
           'Recent warnings and errors\n  10:02:11 host WARN rpc: scan.start failed -32603 [E-HST-002] @src/Host/HostServer.cs:184';
         problemReports.push(id);
@@ -813,7 +913,7 @@
       },
       'shell.crashStatus': function (p) {
         if (p && Object.keys(p).length) throw rpcError(-32602, 'invalid params', { field: 'params' });
-        return crashMarker ? { crashed: true, version: '0.9.0', process: crashMarker.process, at: crashMarker.at } : { crashed: false, version: '0.9.0' };
+        return crashMarker ? { crashed: true, version: FIXTURE_VERSION, process: crashMarker.process, at: crashMarker.at } : { crashed: false, version: FIXTURE_VERSION };
       },
       'shell.crashDismiss': function (p) {
         if (p && Object.keys(p).length) throw rpcError(-32602, 'invalid params', { field: 'params' });
@@ -825,18 +925,39 @@
       'shell.retryBackend': function (p) {
         if (Object.keys(p).length) throw rpcError(-32602, 'invalid params', { field: 'params' });
         if (backendState === 'ready' || backendState === 'incompatible') return { retrying: true };
-        var outcome = recoverOnRetry ? ['ready', null] : [backendState, backendDetail];
+        var outcome = recoverOnRetry ? ['ready', null, null] : [backendState, backendDetail, backendReason];
         setBackendState(backendState, null);
-        later('backend', function () { setBackendState(outcome[0], outcome[1]); }, 1200);
+        later('backend', function () { setBackendState(outcome[0], outcome[1], outcome[2]); }, 1200);
         return { retrying: true };
+      },
+      // F-6, shell-handled on the desktop: on the user's explicit OK on the "newer data" screen, the shell moves the data set
+      // aside (nothing is deleted) and starts again with a new database. As the shell: only while that refusal is in force.
+      'shell.setNewerDataAside': function (p) {
+        if (Object.keys(p).length) throw rpcError(-32602, 'invalid params', { field: 'params' });
+        // Dev hook (fixture.setNewerAsideAnswer): the next answer, as Windows' No (declined) or a shell refusal would give it.
+        if (asideAnswer) { var once = asideAnswer; asideAnswer = null; return { movedAside: false, reason: once }; }
+        if (!(backendDetail === 'needs_update' && backendReason && backendReason.code === 'data_newer_than_app')) return { movedAside: false, reason: 'not_newer_data' };
+        setBackendState('connecting', null);
+        later('backend', function () { setBackendState('ready', null, null); }, 1200);
+        return { movedAside: true };
+      },
+      // Dev hook (F-6): the next shell.setNewerDataAside answers {movedAside: false, reason}: declined (No at Windows' confirm),
+      // in_use, not_newer, not_newer_data or unavailable. null: as the shell (moves it aside).
+      'fixture.setNewerAsideAnswer': function (p) {
+        var r = p && p.reason;
+        if (r != null && ['declined', 'in_use', 'not_newer', 'not_newer_data', 'unavailable'].indexOf(r) < 0) throw rpcError(-32602, 'invalid params', { field: 'reason' });
+        asideAnswer = r || null;
+        return { reason: asideAnswer };
       },
       // Dev hook: show a startup state (state connecting|reconnecting|ready|incompatible, detail null or a §7 code
       // such as other_session|needs_update|cant_start). recoverOnRetry: the next shell.retryBackend ends in ready.
+      // reason (design v112, review 1): with needs_update, why the host refused, e.g. {code: 'data_newer_than_app', fileVersion: 12, appVersion: 11}.
       'fixture.setBackendState': function (p) {
         if (BACKEND_STATES.indexOf(p.state) < 0) throw rpcError(-32602, 'invalid params', { field: 'state' });
         recoverOnRetry = !!p.recoverOnRetry;
-        setBackendState(p.state, p.detail == null ? null : p.detail);
-        return { state: backendState, detail: backendDetail };
+        if (p.reason != null && (typeof p.reason !== 'object' || typeof p.reason.code !== 'string')) throw rpcError(-32602, 'invalid params', { field: 'reason' });
+        setBackendState(p.state, p.detail == null ? null : p.detail, p.reason || null);
+        return { state: backendState, detail: backendDetail, reason: backendReason };
       },
       'fixture.setWindowsLanguage': function (p) {
         // m9 §20.7: {locale} also names the language the page writes dates, counts and sizes in (windowsLocale()).
@@ -847,8 +968,11 @@
       },
       // Browser-check hooks (fixture only, as the app tests' plainCards and gate):
       //   fixture.setQuestions {plain}   plain true: no card is marked question, so open cards show Fix for me (not Yes / No)
+      //   fixture.setCardDetails {sample}   ports | errors | device | raw | all: the design v112 details sample, each part (ports, errors,
+      //                                    device) on its own card (DETAILS_CARD); null clears
       //   fixture.holdNext {method}      the next call of that method waits until fixture.release {method}
       //   fixture.answerNext {method, result}   the next call of that method answers result instead (nothing else changes)
+      'fixture.setCardDetails': function (p) { var k = p && p.sample; if (k != null && !CARD_DETAILS[k]) throw rpcError(-32602, 'invalid params', { field: 'sample' }); S.cardDetails = k || null; return { sample: S.cardDetails }; },
       'fixture.setQuestions': function (p) { S.plainCards = !!(p && p.plain); return { plain: S.plainCards }; },
       'fixture.holdNext': function (p) {
         if (!p || typeof p.method !== 'string' || p.method.indexOf('fixture.') === 0) throw rpcError(-32602, 'invalid params', { field: 'method' });
@@ -934,6 +1058,7 @@
       onState: function (fn) { return sub(stateFns, fn); },
       state: function () { return backendState; },
       detail: function () { return backendDetail; },
+      reason: function () { return backendReason; },
       reset: function () { Object.keys(timers).forEach(stop); S = fresh(); save(); },
       // The Windows display language the fixture simulates (fixture.setWindowsLanguage {locale}); null: the page's own.
       windowsLocale: function () { return (S && S.windowsLocale) || null; }

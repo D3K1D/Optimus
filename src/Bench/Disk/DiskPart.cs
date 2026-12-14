@@ -30,8 +30,10 @@ internal sealed record DiskOptions(long MaxBytes, long MinWriteBytes, TimeSpan W
 /// sector-aligned native buffers, offsets and lengths; every outstanding operation is drained before the handle closes.
 /// Live ids: write, read, random4k (MB/s = 1e6 bytes/s).
 /// </summary>
-internal sealed class DiskPart(DiskOptions? options = null) : IBenchPart
+internal sealed class DiskPart(DiskOptions? options = null, IDiskIo? io = null) : IBenchPart
 {
+    private readonly IDiskIo _io = io ?? RealDiskIo.Instance;
+
     public PartResult Run(PartContext ctx)
     {
         var o = options ?? DiskOptions.For(ctx.Scale);
@@ -39,22 +41,15 @@ internal sealed class DiskPart(DiskOptions? options = null) : IBenchPart
         if (string.IsNullOrEmpty(folder) || !Path.IsPathFullyQualified(folder) || !Directory.Exists(folder))
             throw new BenchFailedException(BenchIds.Error);
         if ((File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0) throw new BenchFailedException(BenchIds.Error);
-        var volume = Native.VolumeOf(folder) ?? Path.GetPathRoot(folder)!.TrimEnd('\\');
+        var volume = _io.VolumeOf(folder) ?? Path.GetPathRoot(folder)!.TrimEnd('\\');
 
-        if (!Native.GetDiskFreeSpaceEx(folder, out var free, out _, out _)) throw new BenchFailedException(BenchIds.Error);
+        if (!_io.TryGetFreeBytes(folder, out var free)) throw new BenchFailedException(BenchIds.Error);
         if ((long)free - o.MaxBytes < o.FreeReserveBytes) throw new BenchFailedException(BenchIds.NeedsSpace);
 
         var path = Path.Combine(folder, "ot-bench-" + Guid.NewGuid().ToString("N") + ".tmp");
-        using var file = Native.CreateFile(path, Native.GENERIC_READ | Native.GENERIC_WRITE, 0, IntPtr.Zero, Native.CREATE_NEW,
-            Native.FILE_ATTRIBUTE_NORMAL | Native.FILE_FLAG_DELETE_ON_CLOSE | Native.FILE_FLAG_NO_BUFFERING
-            | Native.FILE_FLAG_WRITE_THROUGH | Native.FILE_FLAG_OVERLAPPED, IntPtr.Zero);
-        if (file.IsInvalid)
-        {
-            Diag.Code("disk_open:" + Marshal.GetLastPInvokeError());
-            throw new BenchFailedException(BenchIds.Error);
-        }
+        using var file = _io.Create(path) ?? throw new BenchFailedException(BenchIds.Error);
 
-        var align = SectorAlignment(file);
+        var align = file.SectorAlignment;
         var randSize = Math.Max(4096, align);           // "4k" reads; larger only on a >4 KiB-sector disk
         var block = (int)Math.Max(o.BlockBytes, align) / align * align;
         var buffers = new List<AlignedBuffer>();
@@ -90,7 +85,7 @@ internal sealed class DiskPart(DiskOptions? options = null) : IBenchPart
                         if (!repeatWrite) return 0;
                         off %= cap; // repeat: keep writing for the whole time, wrapping inside the 1 GiB region
                     }
-                    await RandomAccess.WriteAsync(file, seqBuffers[w].Memory, off, ct).ConfigureAwait(false);
+                    await file.WriteAsync(seqBuffers[w].Memory, off, ct).ConfigureAwait(false);
                     return block;
                 }, ref drained);
                 written = Math.Min(r.Bytes, cap) / block * block;
@@ -104,7 +99,7 @@ internal sealed class DiskPart(DiskOptions? options = null) : IBenchPart
                 var r = run.Phase("seqRead", "read", ctx.Repeat is null ? o.ReadTime : o.RepeatTime, seqBuffers.Length, async (w, ct) =>
                 {
                     var off = (Interlocked.Increment(ref n) - 1) * block % written;
-                    var got = await RandomAccess.ReadAsync(file, seqBuffers[w].Memory, off, ct).ConfigureAwait(false);
+                    var got = await file.ReadAsync(seqBuffers[w].Memory, off, ct).ConfigureAwait(false);
                     return got;
                 }, ref drained);
                 if (r.Bytes < Math.Min(o.MinReadBytes, Math.Max(written, block))) throw new BenchFailedException(BenchIds.TooSlow, "seqRead");
@@ -119,7 +114,7 @@ internal sealed class DiskPart(DiskOptions? options = null) : IBenchPart
                 var r = run.Phase("rand4k", "random4k", ctx.Repeat is null ? o.RandTime : o.RepeatTime, randBuffers.Count, async (w, ct) =>
                 {
                     var off = (long)rngs[w].Below(slots) * randSize;
-                    return await RandomAccess.ReadAsync(file, randBuffers[w].Memory, off, ct).ConfigureAwait(false);
+                    return await file.ReadAsync(randBuffers[w].Memory, off, ct).ConfigureAwait(false);
                 }, ref drained);
                 if (r.Ios < o.MinRandIos) throw new BenchFailedException(BenchIds.TooSlow, "rand4k");
                 results.Add(new SubtestValue("rand4k", r.MBps, "MB/s"));
@@ -197,10 +192,18 @@ internal sealed class DiskPart(DiskOptions? options = null) : IBenchPart
                 }
                 // On stop the token has cancelled every in-flight operation (CancelIoEx); we still wait for each to
                 // complete so no buffer is freed under the kernel. Bounded: give up after 5 s and leak the buffers.
-                if (ct.IsCancellationRequested && !all.Wait(TimeSpan.FromSeconds(5)))
+                if (ct.IsCancellationRequested)
                 {
-                    drained = false;
-                    break;
+                    try
+                    {
+                        if (!all.Wait(TimeSpan.FromSeconds(5)))
+                        {
+                            drained = false;
+                            break;
+                        }
+                    }
+                    // Wait throws once every operation has ended and one of them was cancelled or failed: that is drained.
+                    catch (AggregateException) { }
                 }
             }
             var elapsed = sw.Elapsed.TotalSeconds;
@@ -216,6 +219,63 @@ internal sealed class DiskPart(DiskOptions? options = null) : IBenchPart
             ctx.Live(PartContext.V(liveId, result.MBps));
             return result;
         }
+    }
+}
+
+/// <summary>
+/// The disk calls the disk part makes: volume name, free space, and one open benchmark file. <see cref="RealDiskIo"/> is
+/// the only implementation the worker uses; unit tests pass a fake so the part's logic (phases, repeat, minimums, stop)
+/// is checked without depending on how fast the test machine's disk is. Real-disk behaviour is covered by Live tests.
+/// </summary>
+internal interface IDiskIo
+{
+    /// <summary>"C:" or the mount folder; null when unknown (the part then falls back to the path root).</summary>
+    string? VolumeOf(string folder);
+    bool TryGetFreeBytes(string folder, out ulong free);
+    /// <summary>Creates the benchmark file; null when it cannot be opened.</summary>
+    IDiskFile? Create(string path);
+}
+
+/// <summary>One open benchmark file. Disposing it closes it (the real file is deleted by Windows on close).</summary>
+internal interface IDiskFile : IDisposable
+{
+    /// <summary>Alignment for buffers, offsets and lengths (see <see cref="DiskPart.SectorAlignment"/>).</summary>
+    int SectorAlignment { get; }
+    ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, long offset, CancellationToken ct);
+    ValueTask<int> ReadAsync(Memory<byte> buffer, long offset, CancellationToken ct);
+}
+
+/// <summary>
+/// Real disk: one uniquely named file opened CREATE_NEW | FILE_FLAG_DELETE_ON_CLOSE | NO_BUFFERING | WRITE_THROUGH |
+/// OVERLAPPED with no sharing; I/O through RandomAccess.
+/// </summary>
+internal sealed class RealDiskIo : IDiskIo
+{
+    public static readonly RealDiskIo Instance = new();
+
+    public string? VolumeOf(string folder) => Native.VolumeOf(folder);
+
+    public bool TryGetFreeBytes(string folder, out ulong free) => Native.GetDiskFreeSpaceEx(folder, out free, out _, out _);
+
+    public IDiskFile? Create(string path)
+    {
+        var handle = Native.CreateFile(path, Native.GENERIC_READ | Native.GENERIC_WRITE, 0, IntPtr.Zero, Native.CREATE_NEW,
+            Native.FILE_ATTRIBUTE_NORMAL | Native.FILE_FLAG_DELETE_ON_CLOSE | Native.FILE_FLAG_NO_BUFFERING
+            | Native.FILE_FLAG_WRITE_THROUGH | Native.FILE_FLAG_OVERLAPPED, IntPtr.Zero);
+        if (!handle.IsInvalid) return new OpenFile(handle);
+        Diag.Code("disk_open:" + Marshal.GetLastPInvokeError());
+        handle.Dispose();
+        return null;
+    }
+
+    private sealed class OpenFile(SafeFileHandle handle) : IDiskFile
+    {
+        public int SectorAlignment { get; } = DiskPart.SectorAlignment(handle);
+        public ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, long offset, CancellationToken ct) =>
+            RandomAccess.WriteAsync(handle, buffer, offset, ct);
+        public ValueTask<int> ReadAsync(Memory<byte> buffer, long offset, CancellationToken ct) =>
+            RandomAccess.ReadAsync(handle, buffer, offset, ct);
+        public void Dispose() => handle.Dispose();
     }
 }
 

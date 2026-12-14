@@ -165,30 +165,22 @@ test('permissions: “Share app and device names” with no grey line; no footer
   }
 });
 
-test('permissions note: Continue opens it; its Continue saves and goes on; skipNote goes straight on', () => {
-  // noteOpen shows it (as after Continue): the line, its own Continue, a dialog over the page.
+test('permissions note (design v111 item 17): no dialog; Continue saves at once; the reminder line shows until skipNote', () => {
   const saved = [];
-  const open = OT.PermissionsPanel({ agent: 'Claude', noteOpen: true, onBack: noop, onContinue: (v) => saved.push(v) });
-  const layer = nodes(open).find((n) => has(n, 'ot-perm-note-layer'));
-  assert.ok(layer);
-  const card = nodes(layer).find((n) => n.props && n.props.role === 'dialog');
-  assert.equal(card.props['aria-modal'], true);
-  assert.equal(text(card).trim(), 'You can change these settings any time from the AI pill.Continue');
-  const go = nodes(layer).find((n) => n.type === 'button');
-  go.props.onClick();
+  const page = OT.PermissionsPanel({ agent: 'Claude', onBack: noop, onContinue: (v) => saved.push(v) });
+  assert.equal(nodes(page).filter((n) => has(n, 'ot-perm-note-layer')).length, 0);
+  const later = nodes(page).find((n) => has(n, 'ot-perm-later'));
+  assert.ok(later);
+  assert.equal(text(later).trim(), 'You can change these any time from the AI pill.');
+  nodes(page).filter((n) => n.type === 'button').find((b) => text(b).trim() === 'Continue').props.onClick();
   assert.equal(saved.length, 1);
   // m9 §21.11 item 11: the design's row ids of the model commands.
   assert.deepEqual(Object.keys(saved[0]).sort(), ['checks', 'change', 'history', 'names', 'specs', 'web', 'admin'].sort());
-  // The page's Continue opens the note and saves nothing (Esc leaves the page unsaved).
-  const calls = [];
-  const page = OT.PermissionsPanel({ agent: 'Claude', onBack: noop, onContinue: (v) => calls.push(v) });
-  const pageGo = nodes(page).filter((n) => n.type === 'button').find((b) => text(b).trim() === 'Continue');
-  pageGo.props.onClick();
-  assert.equal(calls.length, 0);
-  // skipNote: straight on.
-  const skip = OT.PermissionsPanel({ agent: 'Claude', skipNote: true, onBack: noop, onContinue: (v) => calls.push(v) });
+  // skipNote: no reminder line, Continue goes straight on as before.
+  const skip = OT.PermissionsPanel({ agent: 'Claude', skipNote: true, onBack: noop, onContinue: (v) => saved.push(v) });
+  assert.equal(nodes(skip).filter((n) => has(n, 'ot-perm-later')).length, 0);
   nodes(skip).filter((n) => n.type === 'button').find((b) => text(b).trim() === 'Continue').props.onClick();
-  assert.equal(calls.length, 1);
+  assert.equal(saved.length, 2);
 });
 
 const STEPS = [{ origin: 'client', tool: 'read_report', title: 'Read the report', state: 'done' },

@@ -367,14 +367,22 @@
     }
     return h('div', { className: cx('ot-tree', p.className) }, level(p.items || [], 0, p.more));
   }
-  /* The card's "What's inside" disclosure around FolderTree. */
+  /* The card's "What's inside" disclosure around FolderTree. Design v111 (review B, C, I, J) and v112: a full-width row with
+     a folder icon, the size at the right and a chevron, so it reads as something that opens. state (storage.tree): none → no
+     row; counting without a total → "Measuring…" (it doesn't open); counting with a total → "… so far"; partial →
+     "at least …"; complete → the size. Nothing measured and nothing listed: no row (never "0 bytes"). */
   function CardContents(p) {
     var OT = O(), Icon = OT.Icon, Expand = OT.Expand, R = root.React;
     var o = R.useState(!!p.open), open = o[0], setOpen = o[1];
     var marked = (function find(list) { return (list || []).some(function (x) { return x.remove || find(x.children); }); })(p.items);
+    if (p.state) { if (p.state === 'none') return null; p = Object.assign({}, p, { measuring: p.state === 'counting' && !p.total, counting: p.state === 'counting' && !!p.total, atLeast: p.state === 'partial' }); }
+    var listed = (p.items || []).length > 0, waiting = !!p.measuring && !listed;
+    if (!p.measuring && !p.total && !listed && !p.error) return null;
     return h('div', { className: 'ot-contents' },
-      h('button', { type: 'button', className: 'ot-why text-callout', 'aria-expanded': open, onClick: function () { setOpen(!open); if (p.onToggle) p.onToggle(!open); } },
-        h(Icon, { name: 'folder', size: 14 }), 'What’s inside', p.total && h('span', { className: 'text-mono-sm ot-muted' }, ' · ' + (p.counting ? p.total + ' so far' : p.atLeast ? 'at least ' + p.total : p.total))),
+      h('button', { type: 'button', className: 'ot-contents-btn text-callout', 'aria-expanded': open, disabled: waiting, onClick: function () { setOpen(!open); if (p.onToggle) p.onToggle(!open); } },
+        h(Icon, { name: 'folder', size: 16 }), 'What’s inside',
+        h('span', { className: 'text-mono-sm ot-muted ot-contents-size' }, p.measuring && !p.total ? 'Measuring…' : !p.total ? '' : p.counting ? p.total + ' so far' : p.atLeast ? 'at least ' + p.total : p.total),
+        !waiting && h(Icon, { name: 'chevron', size: 14, className: 'ot-contents-chev' })),
       h(Expand, { contentKey: open ? 'tree' : 'none' }, open ? h('div', { className: 'ot-contents-body' },
         h(FolderTree, { items: p.items, more: p.more, label: p.label || 'What’s inside', locale: p.locale, onOpen: p.onOpen }),
         p.error && h('p', { className: 'text-mono-sm ot-muted', role: 'status' }, TREE_ERROR[p.error] || TREE_ERROR.unavailable),
@@ -423,10 +431,13 @@
       if (first.current) { first.current = false; return; }
       Object.keys(loaded.current).forEach(function (k) { read(k || null); });
     }, [p.refreshKey]);
-    if (s.hidden) return null;
+    // state none: the card has nothing to measure (no row at all); a null total has no figure yet (never "0 bytes").
+    if (s.hidden || (s.root && s.root.state === 'none')) return null;
     var rootR = s.root, items = treeItems(rootR, s.nodes, loc);
-    var lower = items.some(function (i) { return i.atLeast; });
-    return h(CardContents, { ai: p.ai, locale: loc, total: rootR ? fmtBytes(rootR.total, loc) : undefined, counting: !!(rootR && rootR.counting), atLeast: !!(rootR && !rootR.counting && lower),
+    var lower = rootR && rootR.state ? rootR.state === 'partial' : items.some(function (i) { return i.atLeast; });
+    // The row's state (design v112): the host's, else from counting / lower bound; before the first answer: measuring.
+    var state = !rootR ? 'counting' : rootR.state || (rootR.counting ? 'counting' : lower ? 'partial' : 'complete');
+    return h(CardContents, { ai: p.ai, locale: loc, state: s.error ? null : state, total: rootR && rootR.total != null ? fmtBytes(rootR.total, loc) : undefined, counting: !!(rootR && rootR.counting), atLeast: !!(rootR && !rootR.counting && lower),
       error: s.error || undefined, items: items, more: treeMore(rootR, loc),
       onOpen: function (id, isOpen) { if (isOpen && !s.nodes[id]) read(id); } });
   }

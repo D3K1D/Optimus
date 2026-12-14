@@ -167,11 +167,12 @@
 .ot-followups .ot-suggest-chip:disabled { color: var(--ink-faint); cursor: default; }
 .ot-insight-meta { display: inline-flex; align-items: center; gap: var(--space-2); }
 
-/* The deck: a click on a card makes it the main card (top, full width, full content); folded cards clamp long text. */
+/* The deck: a click on a card makes it the main card (top, full width, full content); folded cards clamp long text.
+   An AI check-up's summary is never clamped (design v111 N: shown whole, up to 280 characters, cut at a sentence end). */
 .ot-cards > .ot-stage-slot > .ot-insight.is-focusable:not(.is-open) { cursor: pointer; }
 .ot-cards > .ot-stage-slot > .ot-insight:not(.is-open) .ot-note > span,
 .ot-cards > .ot-stage-slot > .ot-insight:not(.is-open) .ot-reply > span,
-.ot-cards > .ot-stage-slot > .ot-insight:not(.is-open) .ot-insight-obs {
+.ot-cards > .ot-stage-slot > .ot-insight:not(.is-open):not(.ot-checkup) .ot-insight-obs {
   display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; line-clamp: 4; overflow: hidden; }
 .ot-cards > .ot-stage-slot > .ot-insight:not(.is-open) .ot-reply > span .ot-rich-table { display: none; }
 

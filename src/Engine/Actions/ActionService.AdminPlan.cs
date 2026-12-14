@@ -69,6 +69,8 @@ public sealed partial class ActionService
         {
             // The Windows prompt was answered and the helper has the plan: its own window opens next.
             WindowShown = () => ChecklistTransition(operationId, o => o["adminSession"] = AdminSessionWindow),
+            // S-36: the AI that wrote the plan, for the window's "<AI> says it can be undone".
+            Ai = StepBadgeWords.AiName(plan["why"]?["by"] is JsonValue bv && bv.TryGetValue<string>(out var by) ? by : null),
         };
         // Design v107 HelperPlanWords 4: the plan still waits for the user (the Windows prompt, then the helper's window).
         ChecklistTransition(operationId, o =>

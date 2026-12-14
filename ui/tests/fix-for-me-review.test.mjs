@@ -157,7 +157,8 @@ test('review 1: requests missed while away come back from checks.list (no cooldo
   await withTask(app);
   await sideRequest(app);
   await app.click(button(app.side(), 'Not now'));            // no cooldown follows
-  await app.until(() => text(app.side()).includes('Checks skipped'), 'declined');
+  // Design v112: declined beside the chat is the grey AdminRequestNote line.
+  await app.until(() => text(app.side()).includes('You declined the administrator check.'), 'declined');
   // A new request while the app hears nothing (as when the connection is lost).
   app.holdEvents((ev) => ev.type === 'agent.checks');
   await app.inner.call('fixture.agentTool', { taskId: app.taskId(), tool: 'run_diagnostic', args: { diagnosticId: 'storage.health' } });
@@ -224,7 +225,7 @@ test('re-check 1: a request that ended while away (no longer listed by checks.li
   assert.ok(app.after(mark, 'followup.get').length >= 1, 'the deck is read again');
   app.releaseEvents();   // the held decline event now: shown as declined (the event wins)
   await app.settle(100);
-  assert.ok(text(app.side()).includes('Checks skipped'));
+  assert.ok(text(app.side()).includes('You declined the administrator check.'));   // design v112 AdminRequestNote
 });
 
 test('re-check 4: a reconnect’s snapshot retires an older card event; a later unfenced-looking deck reply doesn’t bring it back', async () => {

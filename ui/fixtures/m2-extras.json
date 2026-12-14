@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "synthetic": true,
-  "note": "UI-only additions on top of contracts/fixtures/m1-simulated-audit.json so the website demo can show the protocol v1.1 (M2) features offline. Not read by the backend. No data from a real PC. M9: three network listeners of the host rule net.wildcard_listener_public (c11 signed, c12 unsigned, c13 with nothing found online) give the research demo its eligible findings; what the simulated research finds lives in js/adapter-fixture-research.js. M9 P3a-2A: per-entry startup evidence (win.security.startup) gives c4 a startup.disable action whose card lets the user pick the entry; a process sample (win.perf.sample), a power value and an Explorer setting give c14-c16 real process.end, power.set_value and setting.set actions (adapter-fixture-actions.js simulates the handlers). ruleExtras adds evidence and card fields to an M1 rule.",
+  "note": "UI-only additions on top of contracts/fixtures/m1-simulated-audit.json so the website demo can show the protocol v1.1 (M2) features offline. Not read by the backend. No data from a real PC. M9: three network listeners of the host rule net.wildcard_listener_public (c11 signed, c12 unsigned, c13 with nothing found online) give the research demo its eligible findings; what the simulated research finds lives in js/adapter-fixture-research.js. M9 P3a-2A: per-entry startup evidence (win.security.startup) gives c4 a startup.disable action whose card lets the user pick the entry; a process sample (win.perf.sample), a power value and an Explorer setting give c14-c16 real process.end, power.set_value and setting.set actions (adapter-fixture-actions.js simulates the handlers). ruleExtras adds evidence and card fields to an M1 rule. Round 2 (design v113, 6.1): c18 (perf.uptime_long) is a plain report card, with no question and no action of its own, so the demo shows Got it · Hide · Later.",
   "settingsUri": {
     "c1": "windowsdefender://network",
     "c2": "ms-settings:powersleep",
@@ -387,6 +387,26 @@
           "display": "During the benchmark the CPU reached 88 °C while its fan stayed at 900 RPM."
         }
       ]
+    },
+    {
+      "id": "fixture.uptime",
+      "version": "1.0.0",
+      "category": "performance",
+      "delayMs": 250,
+      "outcome": "complete",
+      "evidence": [
+        {
+          "key": "e23",
+          "subject": "system.uptime",
+          "source": "System clock",
+          "quality": "measured",
+          "value": {
+            "uptimeSeconds": 1987200,
+            "uptimeDays": 23
+          },
+          "display": "Windows has been running for 23 days since its last restart."
+        }
+      ]
     }
   ],
   "rules": [
@@ -404,7 +424,7 @@
       "card": {
         "key": "c10",
         "actionId": "defender.update_signatures",
-        "text": "Defender’s definitions are 9 days old. Would you like to update them?",
+        "text": "Defender’s virus definitions are 9 days old. Would you like to update them?",
         "options": [
           "View steps",
           "Ask about this",
@@ -618,6 +638,26 @@
           "Restart and open the BIOS (press Delete or F2 while the PC starts)",
           "Set the CPU fan to Standard (usually under Monitor or Hardware Monitor)",
           "Save and exit"
+        ]
+      }
+    },
+    {
+      "ruleId": "perf.uptime_long",
+      "version": "1.0.0",
+      "category": "performance",
+      "evidence": [
+        "e23"
+      ],
+      "severity": "info",
+      "confidence": "high",
+      "actionEligibility": "manual_review",
+      "title": "No restart in a while",
+      "card": {
+        "key": "c18",
+        "text": "Your PC hasn’t restarted in 23 days.",
+        "options": [
+          "Ask about this",
+          "Ignore"
         ]
       }
     }

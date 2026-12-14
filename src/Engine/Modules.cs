@@ -105,9 +105,14 @@ public sealed record FindingDraft(
 /// <see cref="ActionParameters"/> is the request the engine passes to that handler's ResolveAsync.
 /// m9 §20.2: <see cref="Suggests"/> are the changes that usually fit this card (catalog action ids or setting ids), a hint the
 /// host adds to the fix turn; null takes the rule's <see cref="IRule.Way"/>.
+/// <see cref="Details"/>: the structured facts behind the card text (counts and the items they count, codes and their meaning
+/// keys, a device's name), sent on the card as <c>details</c> so the page never re-derives them (followup.schema.json card.details).
+/// <see cref="Observation"/>: design v113 (D, L): the rule's own extra fact, one short sentence from the finding's data, sent as
+/// <c>card.observation</c> and shown as the card body. Null: no body. Never the title, the text or the evidence line again.
 /// </summary>
 public sealed record CardDraft(string Text, IReadOnlyList<string> Options, IReadOnlyList<string>? Guide = null, string? SettingsUri = null,
-    string? ActionId = null, System.Text.Json.Nodes.JsonObject? ActionParameters = null, IReadOnlyList<string>? Suggests = null);
+    string? ActionId = null, System.Text.Json.Nodes.JsonObject? ActionParameters = null, IReadOnlyList<string>? Suggests = null,
+    System.Text.Json.Nodes.JsonObject? Details = null, string? Observation = null);
 
 /// <summary>A consented, local, no-AI inventory step (onboarding "Check this PC"). Group = UI row name.</summary>
 public interface IInventoryStep

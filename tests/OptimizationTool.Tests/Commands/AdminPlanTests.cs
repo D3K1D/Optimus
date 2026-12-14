@@ -213,6 +213,7 @@ public sealed class AdminPlanTests
         Assert.Equal("allowed", request.Steps[3].Tier);
         Assert.True(request.RestorePoint);
         Assert.Equal("sg-3-test", request.GuardVersion);
+        Assert.Equal("Claude", request.Ai); // S-36: the plan's AI, for the window's "Claude says it can be undone"
         Assert.Equal(plan.Str("planId"), request.PlanId);
         Assert.Equal(op.Str("operationId"), request.OperationId);
         Assert.Equal(plan.Str("planHash"), request.PlanHash);

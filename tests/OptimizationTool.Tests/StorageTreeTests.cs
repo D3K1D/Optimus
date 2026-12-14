@@ -23,7 +23,17 @@ public class StorageTreeTests
         public IReadOnlyCollection<string> PendingPaths(Db db, string reportId, string cardId) { lock (Asked) Asked.Add((reportId, cardId)); return paths; }
     }
 
-    private static async Task<(TestHost Host, Client C, string ReportId, string CardId)> Start(FakeUserFiles? fs)
+    /// <summary>The fake tree with one folder that cannot be read (a count under it stops short: a lower bound).</summary>
+    private sealed class OneUnreadable(FakeUserFiles inner, string unreadable) : IUserFiles
+    {
+        public IReadOnlyList<UserPlace> Places() => inner.Places();
+        public IEnumerable<FileEntry> List(string folder) =>
+            string.Equals(folder, unreadable, StringComparison.OrdinalIgnoreCase) ? throw new UnauthorizedAccessException("denied") : inner.List(folder);
+        public FileEntry? Stat(string path) => inner.Stat(path);
+        public bool LastAccessRecorded => inner.LastAccessRecorded;
+    }
+
+    private static async Task<(TestHost Host, Client C, string ReportId, string CardId)> Start(IUserFiles? fs)
     {
         var host = TestHost.StartAgent(StorageFoldersTests.Options(fs), StorageFoldersTests.Modules());
         var c = await host.ConnectAsync();
@@ -67,6 +77,8 @@ public class StorageTreeTests
         var first = await c.Call("storage.tree", P(reportId, cardId));
         SchemaTests.AssertValidRef("storage-tree.schema.json#/$defs/result", first);
         Assert.True((bool)first["counting"]!);
+        Assert.Equal("counting", first.Str("state"));
+        Assert.Null(first["total"]); // nothing found yet: no figure, never "0 bytes"
         Assert.Equal(FolderTreeService.RetryAfterMs, (int)first["retryAfterMs"]!);
         Assert.All(first["items"]!.AsArray().OfType<JsonObject>(), i => Assert.True((bool)i["counting"]!));
         Assert.Equal(["Desktop", "Documents", "Downloads", "Music", "Pictures", "Temporary files", "Videos"],
@@ -83,6 +95,7 @@ public class StorageTreeTests
         Assert.Equal(5, (long)downloads["files"]!);
         Assert.True((bool)downloads["expandable"]!);
         Assert.Equal(done["items"]!.AsArray().Sum(i => (long?)i!["bytes"] ?? 0), (long)done["total"]!);
+        Assert.Equal("complete", done.Str("state"));
         Assert.Null(done["more"]);
         Assert.Null(done["retryAfterMs"]);
 
@@ -191,6 +204,55 @@ public class StorageTreeTests
         Assert.Equal("node_not_folder", (await c.Fails("storage.tree", P(reportId, cardId, link.Str("id")))).ErrorData.Str("reason"));
         Assert.DoesNotContain(fs.Listed, p => p.EndsWith(@"\Linked", StringComparison.Ordinal) || p.EndsWith(@"\Documents", StringComparison.Ordinal));
         Assert.DoesNotContain(level["items"]!.AsArray(), i => i.Str("name") == "My Videos");
+    }
+
+    /// <summary>
+    /// UI review C: a drive card for a drive that holds none of the user's folders showed "What's inside · 0 bytes". Nothing
+    /// was ever measured there (the subject is the user's folders on that drive, and there are none): state none, total null.
+    /// </summary>
+    [Fact]
+    public async Task DriveCard_ForADriveWithNoneOfTheUsersFolders_HasNothingToMeasure_NotZeroBytes()
+    {
+        var fs = new FakeUserFiles().Place(UserPlaces.Downloads, @"Q:\Elsewhere\Downloads").Place(UserPlaces.Documents, @"Q:\Elsewhere\Documents");
+        fs.File(@"Q:\Elsewhere\Downloads\big.iso", 4 * GiB);
+        var (host, c, reportId, cardId) = await Start(fs); // the fake volume fact is drive C:
+        await using var _ = host;
+        var top = await c.Call("storage.tree", P(reportId, cardId));
+        SchemaTests.AssertValidRef("storage-tree.schema.json#/$defs/result", top);
+        Assert.Equal("none", top.Str("state"));
+        Assert.Null(top["total"]);
+        Assert.False((bool)top["counting"]!);
+        Assert.Empty(top["items"]!.AsArray());
+        Assert.Null(top["retryAfterMs"]);
+        Assert.Empty(fs.Listed); // nothing was opened or counted
+    }
+
+    [Fact]
+    public async Task ACountThatCannotReadAFolderInside_MarksTheLevelPartial()
+    {
+        var fs = StorageFoldersTests.World();
+        var (host, c, reportId, cardId) = await Start(new OneUnreadable(fs, Dl + @"\Old phone backup 2023"));
+        await using var _ = host;
+        var top = await Settled(c, P(reportId, cardId));
+        Assert.Equal("partial", top.Str("state"));
+        Assert.True((bool)Row(top, "Downloads")["atLeast"]!);
+        Assert.False((bool)Row(top, "Videos")["atLeast"]!);
+        Assert.Equal(top["items"]!.AsArray().Sum(i => (long?)i!["bytes"] ?? 0), (long)top["total"]!); // at least this much
+    }
+
+    [Theory]
+    [InlineData("""{"id":"ev-1","subject":"volume.e","value":{"letter":"E","freeBytes":1}}""", "E")]
+    [InlineData("""{"id":"ev-1","subject":"volume.d","value":{"freeGiB":10}}""", "D")]
+    [InlineData("""{"id":"ev-1","value":{"letter":"f"}}""", "F")]
+    [InlineData("""{"id":"ev-1","subject":"apps.installed.0a1b2c3d","value":{"name":"A game","sizeBytes":155583488000}}""", null)]
+    [InlineData("""{"id":"ev-1","subject":"volume.summary","value":{}}""", null)]
+    [InlineData("""{"id":"ev-2","subject":"volume.e","value":{"letter":"E"}}""", null)] // not cited by the card
+    public void TheDriveIsTheOneTheCardsEvidenceNames_ElseNone(string evidence, string? letter)
+    {
+        // A storage card that cites no drive (the large-apps card cites installed apps) used to fall back to the system
+        // drive's folders: its What's inside then counted something else than its title (UI review, card 10).
+        var report = new JsonObject { ["evidence"] = new JsonArray(JsonNode.Parse(evidence)) };
+        Assert.Equal(letter, FolderTreeService.DriveOf(report, ["ev-1"]));
     }
 
     [Fact]

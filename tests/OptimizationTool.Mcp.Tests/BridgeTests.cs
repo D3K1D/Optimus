@@ -222,6 +222,32 @@ public sealed class BridgeTests
         Assert.Contains("client_not_supported", mcp.Client.ServerInstructions); // the model is told what to do with it
     }
 
+    /// <summary>Design v114: the AI-facing words for an elevated host, exactly as the design gives them.</summary>
+    [Fact]
+    public void TheElevatedRefusalMessage_IsTheDesignsText()
+        => Assert.Equal("Optimus is running as administrator and this AI client isn't, so Optimus refused the connection. "
+            + "Ask the user to close Optimus and open it normally (not as administrator), then call this tool again.", HostBridge.HostElevatedMessage);
+
+    /// <summary>S-5 client side: an elevated Optimus refuses a normal-rights bridge with host_elevated; the AI client is told
+    /// why (that code and a message saying what to do), not a silent close or "use the bridge installed with the app".</summary>
+    [Fact]
+    public async Task AnElevatedHostsRefusal_ReachesTheAiClient_AsHostElevated()
+    {
+        await using var host = new StubAgentHost { RefuseAsElevated = true };
+        await using var mcp = await McpHarness.StartAsync(host.PipeName, "claude-code", "2.1.310");
+        var r = await mcp.CallAsync("get_findings");
+        Assert.True(r.IsError);
+        var error = Json(r)["error"]!;
+        Assert.Equal("host_elevated", error["code"]!.GetValue<string>());
+        Assert.Equal(HostBridge.HostElevatedMessage, error["message"]!.GetValue<string>());
+        Assert.Contains("not as administrator", Text(r));
+        Assert.Equal(0, host.Count("session.hello")); // the refusing host acts on nothing
+        // The next call asks again (the user may have restarted Optimus normally).
+        r = await mcp.CallAsync("get_findings");
+        Assert.Equal("host_elevated", Json(r)["error"]!["code"]!.GetValue<string>());
+        Assert.True(host.Connections >= 2);
+    }
+
     [Fact]
     public async Task AfterApproval_ForwardsToolCallAndReturnsHostJson()
     {

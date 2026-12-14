@@ -37,7 +37,7 @@ public class StepGuardTagsTests
     [InlineData(@"winget list", "", "user")]
     [InlineData(@"Start-Process ms-settings:network-advancedsettings", "", "user")]
     [InlineData(@"powershell -NoProfile -File C:\temp\fix.ps1", "program", "user")]
-    [InlineData(@"'x' | Out-File $env:TEMP\a.txt", "", "user")]
+    [InlineData(@"'x' | Out-File $env:TEMP\a.txt", "deletes", "user")] // S-6: replaces the file if it is there
     [InlineData(@"Select-String -Path C:\temp\a.log -Pattern '\\d+'", "", "user")]
     [InlineData(@"'a\b' -replace '\\', '/'", "", "user")]
     public void Tags(string text, string tags, string admin) => Expect(text, "allowed", null, tags, admin);

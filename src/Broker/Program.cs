@@ -12,6 +12,11 @@ BrokerNative.SetDllDirectoryW("");
 
 if (BrokerArgs.Parse(args) is not { } parsed) return BrokerExit.BadArguments;
 
+// S-12: the host checked before asking UAC; checked again here, before anything is read. A helper whose file or folders
+// someone other than administrators can change exits SetupFailed (nothing read or written).
+if (OptimizationTool.Windows.Security.AdminOnlyFolder.Refusal(Environment.ProcessPath ?? "", new OptimizationTool.Windows.Security.WindowsPathSecurityReader()) is not null)
+    return BrokerExit.SetupFailed;
+
 // UAC + the broker's own window (3 min) + up to 6 steps; a restore point can take several minutes. Once the steps are
 // known the session sets the rest of the budget (a repair tool's own deadline, up to 90 minutes, plus margins).
 using var budget = new CancellationTokenSource(TimeSpan.FromMinutes(15));

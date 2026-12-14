@@ -18,6 +18,67 @@ public sealed record DiagnosticDef(string Id, string Description, string[] Colle
 /// <summary>The §3.3 table, the four tool specs and their argument validation (shared by the in-app loop and tool.call).</summary>
 public static class Diagnostics
 {
+    /// <summary>
+    /// S-9: what reads as something to run or fetch, in AI text that needs no approval (cards, notes, explanations, guide
+    /// steps): a web or file address (with any scheme, a network path, or a web address without one), PowerShell's
+    /// download-and-run verbs and their short names (iex, iwr, irm), an encoded command, a shell started with arguments
+    /// (powershell -…, pwsh -…, cmd /c), Win+R, curl or wget with arguments, and the usual launchers and
+    /// living-off-the-land programs. Naming PowerShell or a setting is fine; anything to run goes through propose_fix and
+    /// its approval. S-34: the text is normalized first (<see cref="NoRunForm"/>), and a word that mixes Latin with Cyrillic
+    /// or Greek letters counts as something to run.
+    /// </summary>
+    internal static bool LooksLikeACommandLine(string text)
+    {
+        try { return NoRunForm(text) is not { } plain || CommandLineLike.IsMatch(plain); }
+        catch (System.Text.RegularExpressions.RegexMatchTimeoutException) { return true; } // fail closed
+        catch (ArgumentException) { return true; } // text Unicode can't normalize (a lone surrogate): fail closed
+    }
+
+    /// <summary>
+    /// S-34: the text as a user would type it out: NFKC (full-width and other compatibility forms become plain letters),
+    /// without control, format and combining marks (zero-width and invisible characters, U+034F…) and invisible fillers,
+    /// with every Unicode dash as "-" (PowerShell takes an en or em dash as a parameter dash). Null when a word mixes Latin
+    /// with Cyrillic or Greek letters (a look-alike such as a Cyrillic "һ" in "һttps"). The micro sign stays a "u", so
+    /// "15 µs" is plain text.
+    /// </summary>
+    internal static string? NoRunForm(string text)
+    {
+        var k = text.Replace('\u00B5', 'u').Normalize(System.Text.NormalizationForm.FormKC);
+        var sb = new System.Text.StringBuilder(k.Length);
+        foreach (var ch in k)
+        {
+            var cat = char.GetUnicodeCategory(ch);
+            if (cat is System.Globalization.UnicodeCategory.DashPunctuation || ch is '\u2212' or '\u2796') { sb.Append('-'); continue; }
+            if (ch == '\n') { sb.Append(ch); continue; }
+            if (cat is System.Globalization.UnicodeCategory.Control or System.Globalization.UnicodeCategory.Format
+                or System.Globalization.UnicodeCategory.NonSpacingMark or System.Globalization.UnicodeCategory.EnclosingMark
+                or System.Globalization.UnicodeCategory.Surrogate) continue;
+            if (ch is '\u115F' or '\u1160' or '\u3164' or '\uFFA0' or '\u2800') continue; // letters and symbols that show as nothing
+            sb.Append(ch);
+        }
+        var plain = sb.ToString();
+        bool latin = false, other = false;
+        foreach (var ch in plain)
+        {
+            if (!char.IsLetter(ch)) { latin = other = false; continue; }
+            if (ch is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '\u00C0' and <= '\u024F') or (>= '\u1E00' and <= '\u1EFF')) latin = true;
+            else if (ch is (>= '\u0370' and <= '\u03FF') or (>= '\u1F00' and <= '\u1FFF') or (>= '\u0400' and <= '\u052F')
+                or (>= '\u1C80' and <= '\u1C8F') or (>= '\u2DE0' and <= '\u2DFF') or (>= '\uA640' and <= '\uA69F')) other = true;
+            if (latin && other) return null;
+        }
+        return plain;
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex CommandLineLike = new(
+        @"\b[a-z][a-z0-9+.-]*:(?://|\\\\)|\\\\[^\s\\]+\\|\bwww\.|\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z][a-z0-9-]*/\S"
+        + @"|\b(?:iex|iwr|irm)\b|\bInvoke-(?:Expression|WebRequest|RestMethod)\b|\bStart-BitsTransfer\b|(?:^|\s)-e(?:nc|ncodedcommand)\b"
+        + @"|\b(?:powershell|pwsh)(?:\.exe)?\s+-|\bcmd(?:\.exe)?\s+/[ck]\b|\b(?:curl|wget)(?:\.exe)?\s[^\n|]*\|"
+        + @"|\b(?:curl|wget)(?:\.exe)?\s+(?:-|\S+[./:])|\bWin\s*\+\s*R\b|\b(?:Start-Process|saps)\b"
+        + @"|\b(?:msiexec|winget|choco|wscript|cscript|msbuild|installutil)(?:\.exe)?\b"
+        + @"|\b(?:mshta|bitsadmin|regsvr32|rundll32|certutil)(?:\.exe)?\s",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+        TimeSpan.FromMilliseconds(100));
+
     public static readonly string[] EventTargets = ["system", "application", "update", "defender"];
 
     /// <summary>network.listeners: exposed (default) = a summary plus what other devices can reach; all = every endpoint row.</summary>
@@ -565,6 +626,11 @@ public static class Diagnostics
             return step;
         }
         // m9 §21 phase 6: plain text in a nested object (the same cleaning as Text), null when absent and not required.
+        // S-9: card text, notes, explanations and guides need no approval, so they never carry something to run.
+        static string? NoRunText(string key, string? text) =>
+            text is not null && LooksLikeACommandLine(text)
+                ? throw new ArgumentException($"{key} must not tell the user to run a command or open a web address. Use propose_fix for anything to run.")
+                : text;
         static string? Plain(JsonObject o, string key, string where, int max, bool required = false)
         {
             if (o[key] is null) return required ? throw new ArgumentException($"{where}: {key} is required.") : null;
@@ -663,8 +729,8 @@ public static class Diagnostics
             {
                 var where = $"Step {steps.Count + 1}";
                 Only(x, where, "text", "detail", "open");
-                var step = new JsonObject { ["text"] = Plain(x, "text", where, Transport.AiCardSchemas.MaxGuideStepText, true) };
-                if (Plain(x, "detail", where, Transport.AiCardSchemas.MaxGuideStepDetail) is { } detail) step["detail"] = detail;
+                var step = new JsonObject { ["text"] = NoRunText($"{where}: text", Plain(x, "text", where, Transport.AiCardSchemas.MaxGuideStepText, true)) };
+                if (NoRunText($"{where}: detail", Plain(x, "detail", where, Transport.AiCardSchemas.MaxGuideStepDetail)) is { } detail) step["detail"] = detail;
                 if (x["open"] is not null)
                 {
                     if (x["open"] is not JsonValue ov || !ov.TryGetValue<string>(out var open) || !Transport.GuidePlaces.Ids.Contains(open))
@@ -869,12 +935,12 @@ public static class Diagnostics
                     var cardId = Str("cardId", 64) ?? throw new ArgumentException("cardId is required.");
                     if (!cardId.StartsWith("card-", StringComparison.Ordinal)) throw new ArgumentException("cardId must be a card ID.");
                     args["cardId"] = cardId;
-                    args["text"] = Text("text", MaxNoteChars) ?? throw new ArgumentException("text is required.");
+                    args["text"] = NoRunText("text", Text("text", MaxNoteChars)) ?? throw new ArgumentException("text is required.");
                     if (Str("outcome", 16, NoteOutcomes) is { } outcome) args["outcome"] = outcome; // m9 §17.3: an opinion, never the card's status
                     break;
                 case AddCard:
-                    args["title"] = Text("title", MaxCardTitle) ?? throw new ArgumentException("title is required.");
-                    args["why"] = Text("why", MaxCardWhy) ?? throw new ArgumentException("why is required.");
+                    args["title"] = NoRunText("title", Text("title", MaxCardTitle)) ?? throw new ArgumentException("title is required.");
+                    args["why"] = NoRunText("why", Text("why", MaxCardWhy)) ?? throw new ArgumentException("why is required.");
                     args["category"] = Str("category", 32, Categories) ?? throw new ArgumentException("category is required.");
                     foreach (var (key, prefix) in new[] { ("findingIds", "fnd-"), ("evidenceIds", "ev-") })
                     {
@@ -889,13 +955,13 @@ public static class Diagnostics
                 case ExplainCard:
                     CardRef();
                     if (args["cardRef"] is null) throw new ArgumentException("cardRef is required.");
-                    args["text"] = Text("text", Transport.AiCardSchemas.MaxExplain) ?? throw new ArgumentException("text is required.");
+                    args["text"] = NoRunText("text", Text("text", Transport.AiCardSchemas.MaxExplain)) ?? throw new ArgumentException("text is required.");
                     break;
                 case GuideCard:
                     CardRef();
                     if (args["cardRef"] is null) throw new ArgumentException("cardRef is required.");
-                    args["title"] = Text("title", Transport.AiCardSchemas.MaxGuideTitle) ?? throw new ArgumentException("title is required.");
-                    args["intro"] = Text("intro", Transport.AiCardSchemas.MaxGuideIntro) ?? throw new ArgumentException("intro is required.");
+                    args["title"] = NoRunText("title", Text("title", Transport.AiCardSchemas.MaxGuideTitle)) ?? throw new ArgumentException("title is required.");
+                    args["intro"] = NoRunText("intro", Text("intro", Transport.AiCardSchemas.MaxGuideIntro)) ?? throw new ArgumentException("intro is required.");
                     args["steps"] = GuideSteps(raw["steps"], args["cardRef"]?["cardId"]?.GetValue<string>());
                     break;
             }

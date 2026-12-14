@@ -166,6 +166,13 @@ internal sealed class HardwareCollector(CollectorOptions options) : SystemCollec
         return list;
     }
 
+    /// <remarks>
+    /// BIOSVersion here is the SMBIOS type 0 BIOS version string as Windows copied it at boot: the same value as WMI
+    /// Win32_BIOS.SMBIOSBIOSVersion (Win32_BIOS.BIOSVersion is a different list: the ACPI OEM id plus the SMBIOS
+    /// strings). It is shown as read. Some board makers put letters in their version numbers (a letter where a digit is
+    /// expected, after the dot), so a version that looks like a typo can be the real one. Compare with WMI before
+    /// treating such a value as a misread.
+    /// </remarks>
     private static FirmwareRaw ReadFirmware()
     {
         using var key = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\BIOS");

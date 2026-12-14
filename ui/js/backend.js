@@ -57,13 +57,15 @@
  * @typedef {{id:string, findingId:string, category:string, title:string, text:string, evidenceIds:string[], options:string[],
  *            guide:(string[]|null), preview:(Preview|null), actionId:(string|null), reply:({question:string,text:string,evidenceIds:string[]}|null)}} Card
  * @typedef {{cardId:string, status:('ignored'|'declined'|'done'|'verified'|'restored'), title:string}} Decision
- * @typedef {{reportId:string, revision:number, total:number, pendingCount:number, card:(Card|null), decisions:Decision[]}} Followup
+ * @typedef {{reportId:string, revision:number, total:number, pendingCount:number, counts?:{shown:number, waiting:number, newFromCheckup:number, snoozed:number, reviewed:number, toReview:number}, position?:{first:number, total:number}, card:(Card|null), decisions:Decision[]}} Followup
  *
  * Methods (§6): onboarding.get → Onboarding · onboarding.save {expectedRevision, patch} → Onboarding ·
  *   inventory.start {idempotencyKey} → {inventoryId,status} · inventory.get {inventoryId} → Inventory · inventory.cancel {inventoryId} ·
  *   starter.list {profileRevision} → {starters:Starter[]} · scan.start {idempotencyKey,intent,text} → Scan · scan.get {scanId} → Scan ·
  *   scan.cancel {scanId} → Scan · report.get {reportId} → Report · report.list {limit,before?} · evidence.get {reportId,evidenceId} → Evidence ·
  *   followup.get {reportId} → Followup · followup.respond {idempotencyKey,reportId,expectedRevision,scope,cardId?,option?,text?} → Followup
+ *   followup.snoozed {reportId} → {reportId, revision, cards:[{cardId, findingId, title, category, status:'later'|'snoozed', until}]}
+ *   followup.unsnooze {idempotencyKey,reportId,cardId} → Followup (UI review E/P; -32013 not_snoozed)
  *
  * @typedef {Object} Backend
  * @property {'desktop'|'fixture'} kind

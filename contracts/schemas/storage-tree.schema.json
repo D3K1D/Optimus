@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.optimizationtool.invalid/v1/storage-tree.schema.json",
   "title": "Folder tree on storage cards",
-  "description": "m9 §20.7 storage.tree (desktop only, read-only): one level at a time under a storage card's subject, biggest first, at most 25 rows and \"N more\". The subject is the storage.folders items the card cites (an AI card), else the user's own folders on the card's drive. Sizes are bytes; the page formats them (the design's CardContents {total, items, more}; `open` is the page's own state). A folder's size is counted in the background: until it is done the row has counting true and the bytes found so far (or null), and the level has counting true and retryAfterMs; the page asks for the same node again (no event). Node IDs are opaque, bound to the report and the card, and unknown after a restart (-32602 field node). Links and cloud items are shown as such and never opened. Errors: -32001 unknown report or card; -32013 {reason: unavailable | not_storage_card | node_gone | node_not_folder | unreadable}; -32602 an unknown parameter or node.",
+  "description": "m9 §20.7 storage.tree (desktop only, read-only): one level at a time under a storage card's subject, biggest first, at most 25 rows and \"N more\". The subject is the storage.folders items the card cites (an AI card), else the user's own folders on the drive the card's evidence names (a volume fact). A card that cites neither (the large-apps card cites installed apps), or a drive that holds none of the user's folders, has nothing to measure: state none, total null, no items; the page shows no What's inside row. Sizes are bytes; the page formats them (the design's CardContents {total, items, more}; `open` is the page's own state). A folder's size is counted in the background: until it is done the row has counting true and the bytes found so far (or null), and the level has counting true and retryAfterMs; the page asks for the same node again (no event). Node IDs are opaque, bound to the report and the card, and unknown after a restart (-32602 field node). Links and cloud items are shown as such and never opened. Errors: -32001 unknown report or card; -32013 {reason: unavailable | not_storage_card | node_gone | node_not_folder | unreadable}; -32602 an unknown parameter or node.",
   "$ref": "#/$defs/result",
   "$defs": {
     "nodeId": { "type": "string", "pattern": "^nd-[0-9a-f]{20}$" },
@@ -34,13 +34,14 @@
     },
     "result": {
       "type": "object",
-      "required": ["reportId", "cardId", "node", "total", "counting", "items", "more"],
+      "required": ["reportId", "cardId", "node", "state", "total", "counting", "items", "more"],
       "additionalProperties": false,
       "properties": {
         "reportId": { "type": "string" },
         "cardId": { "type": "string" },
         "node": { "oneOf": [{ "$ref": "#/$defs/nodeId" }, { "type": "null" }] },
-        "total": { "type": "integer", "minimum": 0, "description": "The level's bytes known now, the rows beyond the cap included." },
+        "state": { "enum": ["none", "counting", "partial", "complete"], "description": "The level's one measurement. none: nothing to measure (only for the card's own level; see above). counting: a folder on the level is still being counted (total is so far). partial: done, but a count stopped at its bound or could not read a folder (total is a lower bound, at least). complete: every size is known." },
+        "total": { "type": ["integer", "null"], "minimum": 0, "description": "The level's bytes known now, the rows beyond the cap included. null: no figure yet (state none, or counting has found nothing so far); never a placeholder 0." },
         "counting": { "type": "boolean" },
         "retryAfterMs": { "type": "integer", "minimum": 100, "description": "Only while counting: when to ask again." },
         "items": { "type": "array", "maxItems": 25, "items": { "$ref": "#/$defs/item" } },

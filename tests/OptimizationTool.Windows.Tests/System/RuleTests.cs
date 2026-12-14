@@ -82,6 +82,18 @@ public class StorageRuleTests
             ["freeBytes"] = (long)(freeGib * G), ["capacityBytes"] = (long)(capGib * G),
         });
 
+    /// <summary>Design v114 (card bodies): "<free> free of <size> on <drive>." only when the volume names its letter.</summary>
+    [Fact]
+    public void Low_space_observation_names_free_size_and_drive()
+    {
+        var sys = Assert.Single(new SystemVolumeLowRule().Evaluate(Ctx([Vol('c', true, 11, 256)], (C, "complete"))).Findings);
+        Assert.Equal("11 GiB free of 256 GiB on C:.", sys.Card.Observation);
+        var other = Assert.Single(new VolumeLowRule().Evaluate(Ctx([Vol('c', true, 120, 500), Vol('e', false, 2.5, 30)], (C, "complete"))).Findings);
+        Assert.Equal("2.5 GiB free of 30 GiB on E:.", other.Card.Observation);
+        var noLetter = Ev("volume.c", C, new JsonObject { ["isSystem"] = true, ["freeBytes"] = (long)(3 * G), ["capacityBytes"] = (long)(128 * G) });
+        Assert.Null(Assert.Single(new SystemVolumeLowRule().Evaluate(Ctx([noLetter], (C, "complete"))).Findings).Card.Observation);
+    }
+
     [Theory]
     [InlineData(11, 256, "medium")]
     [InlineData(3, 128, "high")]
@@ -330,6 +342,27 @@ public class UptimeLongRuleTests
         Assert.Equal("info", f.Severity);
         Assert.Contains("21 days", f.Card.Text);
         AssertCard(f);
+    }
+
+    /// <summary>Design v114 (card bodies): "Last restart: <date>." in Windows' display language, from the fact's time minus the uptime.</summary>
+    [Fact]
+    public void Observation_is_the_last_restart_date_in_the_display_language()
+    {
+        var up = Up(21.5); // observed 2026-01-01T00:00:00Z → restarted 2025-12-10T12:00:00Z
+        Assert.Equal("Last restart: 12/10/2025.", UptimeLongRule.RestartObservation(up, 21.5 * 86400, System.Globalization.CultureInfo.GetCultureInfo("en-US"), TimeZoneInfo.Utc));
+        Assert.Equal("Last restart: 10.12.2025.", UptimeLongRule.RestartObservation(up, 21.5 * 86400, System.Globalization.CultureInfo.GetCultureInfo("de-DE"), TimeZoneInfo.Utc));
+        // The rule sets it with the host's own culture and zone.
+        var f = Assert.Single(new UptimeLongRule().Evaluate(Ctx([up], (C, "complete"))).Findings);
+        Assert.Equal(UptimeLongRule.RestartObservation(up, 21.5 * 86400, System.Globalization.CultureInfo.CurrentUICulture, TimeZoneInfo.Local), f.Card.Observation);
+        Assert.StartsWith("Last restart: ", f.Card.Observation);
+    }
+
+    [Fact]
+    public void No_observation_when_the_facts_time_is_unreadable()
+    {
+        var up = Up(30) with { ObservedAt = "not a time" };
+        var f = Assert.Single(new UptimeLongRule().Evaluate(Ctx([up], (C, "complete"))).Findings);
+        Assert.Null(f.Card.Observation);
     }
 
     [Fact]

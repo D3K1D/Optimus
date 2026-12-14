@@ -31,6 +31,12 @@ public sealed record AdminPlanRequest(string PlanId, string OperationId, string 
     /// line changes from the Windows prompt to the helper's window (Design v107 HelperPlanWords 4). Never throws back.
     /// </summary>
     public Action? WindowShown { get; init; }
+
+    /// <summary>
+    /// S-36: the AI that wrote the plan (the plan's <c>why.by</c>), for the helper's window: a command step's undo is the AI's
+    /// own claim, "&lt;AI&gt; says it can be undone". Null: "AI". Only a short plain name (<see cref="StepBadgeWords.AiName"/>).
+    /// </summary>
+    public string? Ai { get; init; }
 }
 
 /// <summary>A program the downloaded-installer rule checked: signed (with its signer), unsigned or invalid, and its file name.</summary>

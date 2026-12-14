@@ -266,7 +266,8 @@ public sealed partial class ActionService
         // The one combination of both assessments, shared with the helper's own check of an administrator step.
         var view = StepGuardView.Combine(a, cmd.UndoCommand is null || refusalCode is not null ? null : u);
         var tags = view.Tags.ToList();
-        var never = view.Never;
+        // Design v113 item 5: a command over the length limit is a never-run step with its own words (never "tooLong").
+        var never = refusalCode == CommandReasons.TooLarge ? "tooLong" : view.Never;
         var admin = cmd.Admin || view.NeedsAdmin;
         // Administrator steps (§21 P3H) are allowed here; whether this plan may carry them (the switch, the helper, the
         // task's grant) is decided when it is stored (InsertChecklist) and again at approval.
@@ -281,8 +282,10 @@ public sealed partial class ActionService
             ["n"] = n, ["kind"] = "command", ["title"] = cmd.Title, ["what"] = cmd.What,
             ["command"] = cmd.Command, ["commandSha256"] = Sha256(cmd.Command),
             ["undoCommand"] = cmd.UndoCommand, ["undoSha256"] = cmd.UndoCommand is { } uc ? Sha256(uc) : null,
-            ["undo"] = cmd.Undo, ["admin"] = admin, ["tags"] = Json.Array(tags), ["tier"] = view.Tier,
+            ["undo"] = UndoClaim(cmd.Undo, tags), ["admin"] = admin, ["tags"] = Json.Array(tags), ["tier"] = view.Tier,
             ["never"] = never, ["runsProgram"] = a.Programs.FirstOrDefault() ?? a.RunsProgram,
+            // Design v113 item 5: why a danger step is red, when the guard says (the badge and red line under the step).
+            ["dangerReason"] = DangerReason(view),
             // Every literal program the command starts (the downloaded-installer rule checks each); the undo command's for its undo plan.
             ["programs"] = Json.Array(view.Programs), ["undoPrograms"] = Json.Array(view.UndoPrograms),
             ["refused"] = refused,
@@ -295,6 +298,31 @@ public sealed partial class ActionService
         }
         return step;
     }
+
+    /// <summary>Tags that say a step changes something (S-7): everything but timing, restarts, sign-outs, closing programs and "runs on after the step".</summary>
+    private static readonly HashSet<string> UndoChangeTags = new(StepTags.All.Except([StepTags.Slow, StepTags.Restart, StepTags.RestartsNow,
+        StepTags.SignOut, StepTags.Unsaved, StepTags.Detached]), StringComparer.Ordinal);
+
+    /// <summary>
+    /// S-7: a command step's undo is the AI's own claim (yes, no, none). "none" (Nothing to undo) is never kept on a step the
+    /// guard tags as changing something (a write, a program, a download, a delete…): it becomes "no" (it can't be undone
+    /// from here), which then also ends as not_supported rather than nothing_to_undo after the run.
+    /// </summary>
+    internal static string UndoClaim(string undo, IEnumerable<string> tags) =>
+        undo == "none" && tags.Any(UndoChangeTags.Contains) ? "no" : undo;
+
+    /// <summary>The danger reasons the design has words for (Design v113 item 5).</summary>
+    private static readonly HashSet<string> DangerReasons = new(StringComparer.Ordinal) { StepReasons.RemoteProgram, StepReasons.UnknownChange, StepReasons.Autostart };
+
+    /// <summary>
+    /// A danger step's reason for the page. A target Optimus can't work out (or no reason) keeps "Can't tell what it
+    /// deletes" (null). S-37: any other reason the design has no words for (a command or member name that isn't constant,
+    /// another shell's code, redefined aliases, a part the parse doesn't show) is not about deleting: it reads as
+    /// <c>unknown_change</c> ("Unknown change": Optimus doesn't know this command, and it changes something).
+    /// </summary>
+    internal static string? DangerReason(StepGuardView view) =>
+        view.Worst != StepTier.Danger || view.Reason is not { } r || r == StepReasons.TargetUnknown ? null
+        : DangerReasons.Contains(r) ? r : StepReasons.UnknownChange;
 
     /// <summary>A stored step's programs: its <c>programs</c>, else (a plan stored before the list) its <c>runsProgram</c>.</summary>
     private static List<string> StepPrograms(JsonObject step)

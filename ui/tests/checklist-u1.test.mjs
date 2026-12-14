@@ -74,7 +74,7 @@ test('badges: Admin first, then the undo badge, then the host’s tags with the 
   const pl = plan([step(1, { admin: true, undo: 'yes', undoCommand: 'Undo-Thing', tags: ['deletes', 'registry', 'restartsNow', 'security', 'unsaved'] })]);
   assert.deepEqual(view(pl).steps[0].tags, ['restartsNow', 'security', 'unsaved', 'deletes', 'registry']);
   const m = checklist(pl);
-  assert.deepEqual(badges(steps(m.tree)[0]), [['Admin', false], ['Can undo', false], ['Restarts the PC', true], ['Turns off protection', true],
+  assert.deepEqual(badges(steps(m.tree)[0]), [['Administrator', false], ['Claude says it can be undone', false], ['Restarts the PC', true], ['Turns off protection', true],
     ['May lose unsaved work', true], ['Deletes files', false], ['Edits the registry', false]]);
   assert.ok(text(m.tree).includes('Windows asks once for administrator rights.'));
   // irreversible replaces the grey undo badge with the red one.
@@ -196,7 +196,8 @@ test('detached (Design v110): the grey “Keeps running on its own” badge, nev
   const dt = byClass(s[0], 'ot-cl-signed');
   assert.equal(dt.length, 1);
   assert.equal(text(dt[0]), line);
-  assert.ok(hasClass(dt[0], 'text-mono-sm') && hasClass(dt[0], 'ot-muted'));
+  // Design v111 item 25: sentences in plans are plain text (no monospace).
+  assert.ok(hasClass(dt[0], 'text-callout') && hasClass(dt[0], 'ot-muted') && !hasClass(dt[0], 'text-mono-sm'));
   // The clock icon: the same path as the clock of the “Takes a while” badge.
   const pathOf = (n) => (all(n).find((x) => x.type === 'path') || { props: {} }).props.d;
   const clock = pathOf(byClass(steps(before.tree)[0], 'ot-step-badge').find((b) => text(b) === 'Takes a while'));
@@ -277,7 +278,7 @@ test('CommandTrail: live (looking around · n, the latest command, Stop), Admin 
   all(m.tree).find((n) => hasClass(n, 'ot-trail-toggle')).props.onClick();
   const t = m.render();
   const rows = byClass(t, 'ot-trail-row');
-  assert.deepEqual(rows.map((r) => [hasClass(r, 'is-' + (r === rows[2] ? 'running' : 'done')), byClass(r, 'ot-step-badge').map(text)[0] || null]), [[true, null], [true, 'Admin'], [true, null]]);
+  assert.deepEqual(rows.map((r) => [hasClass(r, 'is-' + (r === rows[2] ? 'running' : 'done')), byClass(r, 'ot-step-badge').map(text)[0] || null]), [[true, null], [true, 'Administrator'], [true, null]]);
   byClass(rows[1], 'ot-trail-cmd')[0].props.onClick();
   assert.ok(text(byClass(m.render(), 'ot-trail-row')[1]).includes('out cmd-2'));
   assert.ok(text(t).includes('Read-only commands run without asking. They don’t change anything.'));

@@ -44,6 +44,8 @@ public sealed class BridgeRouter
         "scan.start", "scan.get", "scan.cancel",
         "report.get", "report.list", "evidence.get",
         "followup.get", "followup.respond", "followup.front",
+        // UI review E/P: the snoozed list and un-snooze.
+        "followup.snoozed", "followup.unsnooze",
         "events.read",
         // v1.1 (§9)
         "finding.get", "finding.setDisposition", "finding.clearDisposition",
@@ -73,7 +75,7 @@ public sealed class BridgeRouter
     /// <summary>Renderer-callable methods the shell handles itself (§9). Never forwarded to the backend.</summary>
     public static readonly FrozenSet<string> ShellMethods = new[] { SettingsLauncher.Method, SettingsLauncher.UrlMethod, SettingsLauncher.ToolMethod, ApiKeyRequest.Method, PlanApproval.Method, PlanApproval.RunAnywayMethod, ImageSave.Method,
         ClientConnector.StatusMethod, ClientConnector.RegisterMethod, ClientConnector.UnregisterMethod, ClientConnector.InstallMethod, ClientConnector.OpenMethod, ClientConnector.SignInMethod,
-        Backend.BackendConnection.RetryMethod, SourceOpener.Method, ItemRevealer.Method,
+        Backend.BackendConnection.RetryMethod, Backend.BackendConnection.SetNewerDataAsideMethod, SourceOpener.Method, ItemRevealer.Method,
         ProblemReporter.ReportMethod, ProblemReporter.OpenIssueMethod, ProblemReporter.CrashStatusMethod, ProblemReporter.CrashDismissMethod }.ToFrozenSet(StringComparer.Ordinal);
 
     private static readonly JsonDocumentOptions ParseOptions = new() { MaxDepth = 64 };
@@ -177,15 +179,21 @@ public static class BridgeMessages
     /// <summary>
     /// The backend's state for the page, with Windows' language (m9 §20.7): <c>windows {language, format}</c>, the display language
     /// (CurrentUICulture) and the regional format the user picked (CurrentCulture), as language tags; the page writes dates,
-    /// counts and sizes in <c>format</c>. A tag Windows doesn't name (the invariant culture) is left out.
+    /// counts and sizes in <c>format</c>. A tag Windows doesn't name (the invariant culture) is left out. With a
+    /// <paramref name="reason"/> (only beside detail "needs_update"), also <c>reason {code, fileVersion, appVersion}</c>: why the
+    /// host refused to start (<see cref="OptimizationTool.Desktop.Backend.BackendConnection.StartupReason"/>).
     /// </summary>
-    public static string Backend(string state, JsonNode? detail) => Backend(state, detail, CultureInfo.CurrentUICulture, CultureInfo.CurrentCulture);
+    public static string Backend(string state, JsonNode? detail, JsonObject? reason = null) =>
+        Backend(state, detail, CultureInfo.CurrentUICulture, CultureInfo.CurrentCulture, reason);
 
-    internal static string Backend(string state, JsonNode? detail, CultureInfo display, CultureInfo format)
+    internal static string Backend(string state, JsonNode? detail, CultureInfo display, CultureInfo format, JsonObject? reason = null)
     {
         var windows = new JsonObject();
         if (display.Name.Length > 0) windows["language"] = display.Name;
         if (format.Name.Length > 0) windows["format"] = format.Name;
-        return new JsonObject { ["type"] = "backend", ["state"] = state, ["detail"] = detail?.DeepClone(), ["windows"] = windows }.ToJsonString();
+        var message = new JsonObject { ["type"] = "backend", ["state"] = state, ["detail"] = detail?.DeepClone(), ["windows"] = windows };
+        if (reason is not null && detail is JsonValue d && d.TryGetValue<string>(out var code) && code == "needs_update")
+            message["reason"] = reason.DeepClone();
+        return message.ToJsonString();
     }
 }

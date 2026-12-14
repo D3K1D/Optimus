@@ -44,7 +44,27 @@ public class IdentityTests
         Assert.Equal(session, info.SessionId);
         Assert.True(ClientIdentity.IsAllowed(info.User, info.SessionId, user, session));
         Assert.EndsWith(".exe", info.ImagePath, StringComparison.OrdinalIgnoreCase);
+        // S-5: this process's own integrity level is read from its token, and a client at the host's level is let in.
+        Assert.Equal(ClientIdentity.CurrentIntegrity(), info.Integrity);
+        Assert.True(info.Integrity >= ClientIdentity.MediumIntegrity);
+        Assert.True(ClientIdentity.IntegrityAllowed(info.Integrity, ClientIdentity.CurrentIntegrity()));
     }
+
+    [Theory]
+    // An elevated host (high) refuses a client at normal integrity, or one whose level can't be read.
+    [InlineData(0x2000u, 0x3000u, false)]
+    [InlineData(0x1000u, 0x3000u, false)]
+    [InlineData(null, 0x3000u, false)]
+    // The same level or above is let in.
+    [InlineData(0x3000u, 0x3000u, true)]
+    [InlineData(0x4000u, 0x3000u, true)]
+    // A host at normal integrity sees no change; a low-integrity client is still below it.
+    [InlineData(0x2000u, 0x2000u, true)]
+    [InlineData(0x3000u, 0x2000u, true)]
+    [InlineData(null, 0x2000u, true)]
+    [InlineData(0x1000u, 0x2000u, false)]
+    public void S5_AClientBelowTheHostsIntegrityIsRefused(uint? client, uint server, bool allowed) =>
+        Assert.Equal(allowed, ClientIdentity.IntegrityAllowed(client, server));
 
     [Fact]
     public void PipeOwner_IsThisProcessesDefaultOwner_SoElevatedClientsAcceptIt()

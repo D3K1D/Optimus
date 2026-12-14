@@ -443,7 +443,7 @@
 .ot-rgroup { display: flex; flex-direction: column; padding: var(--space-4) var(--space-5); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-neu-sm); }
 .ot-rgroup-head { display: flex; align-items: center; gap: 6px; margin: 0 0 6px; color: var(--cat); }
 .ot-rgroup-head .ot-muted { margin-left: auto; }
-.ot-rrow { display: grid; grid-template-columns: 52px 1fr 170px; align-items: center; gap: var(--space-3); padding: 9px 8px; border-top: 1px solid var(--grid-major); border-radius: var(--radius-sm); }
+.ot-rrow { display: grid; grid-template-columns: 20px 1fr 170px; align-items: center; gap: var(--space-3); padding: 9px 8px; border-top: 1px solid var(--grid-major); border-radius: var(--radius-sm); }
 .ot-rrow:nth-child(2) { border-top: 0; }
 .ot-rrow-main { display: flex; flex-direction: column; gap: 2px; }
 .ot-rrow-title { font-weight: 600; }
@@ -452,7 +452,7 @@
 .ot-rrow-src { text-align: right; }
 @media (max-width: 640px) {
   .ot-choice-grid { grid-template-columns: 1fr; }
-  .ot-rrow { grid-template-columns: 44px 1fr; }
+  .ot-rrow { grid-template-columns: 20px 1fr; }
   .ot-rrow-src { grid-column: 2; text-align: left; }
   /* The report head wraps: title row first, Summarize below it, nothing past the edge. */
   .ot-sheet-head { flex-wrap: wrap; row-gap: var(--space-2); padding-right: 12px; }
@@ -733,8 +733,8 @@ button.ot-source { width: 100%; border: 0; background: none; font: inherit; text
 .ot-tb-status { max-width: 100%; flex-wrap: wrap; justify-content: center; text-align: center; }
 .ot-rgroup.is-checkup { --cat: var(--accent); }
 .ot-rgroup-note { margin: 0 0 6px; }
-.ot-rrow-clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.ot-rrow-srcbtn { padding: 0; border: 0; background: none; color: var(--accent); font: inherit; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
+/* R2-2 (design v114): a 24 px target at every width. */
+.ot-rrow-srcbtn { display: inline-flex; align-items: center; min-height: 24px; text-align: inherit; padding: 0; border: 0; background: none; color: var(--accent); font: inherit; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
 .ot-rrow-srcbtn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 
 /* ---------- Approval card states (checklists share them) ---------- */

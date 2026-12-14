@@ -81,6 +81,8 @@ internal sealed class SecureBootOffRule : IRule
 internal sealed class WildcardListenerPublicRule : IRule
 {
     private const int FindingCap = 5;
+    /// <summary>At most this many ports are listed in the card's details (the total is always the full count).</summary>
+    public const int ShownPorts = 10;
     public string Id => "net.wildcard_listener_public";
     /// <summary>m9 §20.2: how this card usually ends.</summary>
     public CardWay Way => CardWay.Suggesting(["firewall.block_app", "service.disable", "process.end"]);
@@ -116,15 +118,29 @@ internal sealed class WildcardListenerPublicRule : IRule
             var text = purpose is null
                 ? $"{app} accepts connections on {portText} from other devices while you’re on a public network. Would you like to review it?"
                 : $"{app} accepts connections on all networks, likely for {purpose}. Would you like to review it?";
+            // The card's details.ports come from the same de-duplicated list as the count in the text (one listener fact per port
+            // and address family, so the evidence alone can hold the same port twice): total = that count, shown = its first ports.
+            var details = new System.Text.Json.Nodes.JsonObject
+            {
+                ["ports"] = new System.Text.Json.Nodes.JsonObject
+                {
+                    ["protocol"] = "tcp", ["total"] = ports.Count,
+                    ["shown"] = new System.Text.Json.Nodes.JsonArray([.. ports.Take(ShownPorts).Select(p => (System.Text.Json.Nodes.JsonNode?)p)]),
+                },
+            };
             return new FindingDraft("net.listener.app." + Subjects.Hash8(g.Key), $"{app} accepts connections on all networks", "info", "medium", evidence,
                 RuleKit.Card(text,
                     "windowsdefender://network",
                     "Open Windows Security › Firewall & network protection.",
                     "Choose Allow an app through firewall.",
-                    $"Check whether {app} is allowed on Public networks."));
+                    $"Check whether {app} is allowed on Public networks.") with { Details = details, Observation = PortObservation(app, ports) });
         }).ToArray();
         return RuleResult.Found(findings);
     }
+
+    /// <summary>Design v114 (card bodies): "&lt;app&gt; on TCP port &lt;port&gt;." when the app listens on exactly one port (details lists more).</summary>
+    internal static string? PortObservation(string app, IReadOnlyList<long> ports) =>
+        ports.Count == 1 && ports[0] > 0 ? $"{app} on TCP port {ports[0].ToString(CultureInfo.InvariantCulture)}." : null;
 }
 
 /// <summary>startup.many_entries — more than 10 apps start at sign-in. Info only; never claims an app is unused.</summary>
@@ -150,7 +166,27 @@ internal sealed class StartupManyEntriesRule : IRule
             RuleKit.Card($"{count.Value.ToString(CultureInfo.InvariantCulture)} apps start when you sign in. Would you like to review them?",
                 "ms-settings:startupapps",
                 "Open Settings › Apps › Startup.",
-                "Turn off apps you don’t need right after sign-in.")));
+                "Turn off apps you don’t need right after sign-in.") with { Observation = LedBy(c) }));
+    }
+
+    /// <summary>
+    /// Design v113 (D, L): "Led by A, B and C.": up to 3 enabled sign-in entries, by name, in the collector's order; null when
+    /// no entry has a name (an entry the collector could not name is "Unnamed entry").
+    /// </summary>
+    internal static string? LedBy(RuleContext c)
+    {
+        var names = c.WithPrefix("startup.")
+            .Where(e => e.Subject != "startup.summary" && J.Bool(e.Value["signIn"]) == true && J.Bool(e.Value["enabled"]) != false)
+            .Select(e => J.Str(e.Value["name"])?.Trim())
+            .Where(n => !string.IsNullOrEmpty(n) && n != "Unnamed entry")
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(3).Cast<string>().ToList();
+        return names.Count switch
+        {
+            0 => null,
+            1 => $"Led by {names[0]}.",
+            _ => $"Led by {string.Join(", ", names.Take(names.Count - 1))} and {names[^1]}.",
+        };
     }
 }
 

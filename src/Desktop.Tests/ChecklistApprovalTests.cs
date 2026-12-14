@@ -252,4 +252,26 @@ public sealed class ChecklistApprovalTests
         Assert.Contains(RiskyStepsText.Lines(view), l => l.Text == "Turns off protection · Deletes files for good · May lose unsaved work");
         Assert.Equal(["Turns off protection", "Can’t be undone"], RiskyStepsText.RedWords(["irreversible", "registry", "security"]));
     }
+
+    [Fact]
+    public async Task S8_ACommandLongerThanTheLimit_IsRefused_NeverShownCut()
+    {
+        var max = Engine.Actions.ActionService.MaxStepCommand;
+        var full = "Remove-Item C:\\x " + new string('a', max) + " TAIL";
+        Assert.Equal((PlanWindow.None, (RiskyStepsView?)null, PlanWindowPolicy.TooLong), PlanWindowPolicy.Classify(Plan(Step(1, full, ["deletesForGood"])), [1]));
+        // A grey step too: no window would show it, but it is still not the text the host checked.
+        Assert.Equal(PlanWindowPolicy.TooLong, PlanWindowPolicy.Classify(Plan(Step(1, full, ["registry"])), [1]).Error);
+        // Exactly at the limit: shown whole.
+        var atLimit = "Remove-Item " + new string('b', max - "Remove-Item ".Length);
+        var (window, view, error) = PlanWindowPolicy.Classify(Plan(Step(1, atLimit, ["deletesForGood"])), [1]);
+        Assert.Null(error);
+        Assert.Equal(PlanWindow.Risky, window);
+        Assert.Equal(atLimit, view!.Steps[0].Command);
+
+        _host.Current = Plan(Step(1, full, ["deletesForGood"]));
+        var reply = await Approve($$"""{"planId":"{{PlanId}}","ticked":[1]}""");
+        Assert.Equal("""{"status":"error","error":"too_long"}""", reply["result"]!.ToJsonString());
+        Assert.Empty(_prompt.Risky);
+        Assert.DoesNotContain("action.approve", Methods);
+    }
 }

@@ -25,7 +25,7 @@ public class BridgeRouterTests
     [InlineData("onboarding.get")] [InlineData("onboarding.save")] [InlineData("inventory.start")] [InlineData("inventory.get")]
     [InlineData("inventory.cancel")] [InlineData("starter.list")] [InlineData("scan.start")] [InlineData("scan.get")]
     [InlineData("scan.cancel")] [InlineData("report.get")] [InlineData("report.list")] [InlineData("evidence.get")]
-    [InlineData("followup.get")] [InlineData("followup.respond")] [InlineData("followup.front")] [InlineData("events.read")]
+    [InlineData("followup.get")] [InlineData("followup.respond")] [InlineData("followup.front")] [InlineData("followup.snoozed")] [InlineData("followup.unsnooze")] [InlineData("events.read")]
     [InlineData("finding.get")] [InlineData("finding.setDisposition")] [InlineData("finding.clearDisposition")]
     [InlineData("scan.skipCollector")] [InlineData("report.compare")]
     [InlineData("provider.list")] [InlineData("provider.connect")] [InlineData("provider.disconnect")]

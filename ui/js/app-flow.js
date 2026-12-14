@@ -61,7 +61,10 @@
   function startsWord(s, w) { return s.indexOf(w) === 0 && (s.length === w.length || /[\s,.!-]/.test(s.charAt(w.length))); }
   var STEP_STAGE = { provider: 'login', use: 'use', goal: 'goal', specs: 'specs', complete: 'main' };
   var STEP_ORDER = ['provider', 'use', 'goal', 'specs', 'complete'];
-  var OPTION_IDS = { Ignore: 'ignore', Hide: 'ignore', Done: 'done', Later: 'later', Decline: 'decline' };
+  // v113 (6.1): Got it marks a plain report card as reviewed (done): it leaves the deck and stays in the report.
+  var OPTION_IDS = { Ignore: 'ignore', Hide: 'ignore', Done: 'done', Later: 'later', Decline: 'decline', 'Got it': 'done' };
+  // The options that are never a card's own action: a report card with only these (and no question) is a plain one.
+  var PLAIN_OPTIONS = { Ignore: 1, Hide: 1, Intended: 1, Later: 1, Done: 1, 'Ask about this': 1 };
   var SNOOZE_DAYS = 30;
   var TASK_WORD_KEYS = { stopped: 1, expired: 1, exhausted: 1, failed: 1 };   // task statuses an ask can be refused for
   // Ignore's compact scope choice (protocol §9 finding.setDisposition), each saying what it hides. "All like this"
@@ -80,14 +83,14 @@
   function ignoreChoices(ruleId, category) {
     var kind = ruleKind(ruleId, category);
     return [{ id: 'finding', label: 'Hide this', title: 'Hide this finding, now and in later scans.' },
-      { id: 'snooze', label: 'Snooze ' + SNOOZE_DAYS + ' days', title: 'Hide it for ' + SNOOZE_DAYS + ' days, then show it again.' },
+      { id: 'snooze', label: 'Ask again in ' + SNOOZE_DAYS + ' days', title: 'Hide it for ' + SNOOZE_DAYS + ' days, then show it again.' },
       { id: 'rule', label: kind ? 'Hide all ' + kind : 'Hide all like this', title: 'Hide every finding of this kind, now and in later scans.' }];
   }
   // m2-collectors §5: the only destinations the UI offers (the desktop shell checks again).
   var SETTINGS_CATALOG = ['windowsdefender://threat', 'windowsdefender://network', 'ms-settings:windowsdefender', 'ms-settings:startupapps',
     'ms-settings:powersleep', 'ms-settings:storagesense', 'ms-settings:appsfeatures', 'ms-settings:privacy-feedback',
     'ms-settings:display-advanced', 'ms-settings:display-advancedgraphics', 'ms-settings:personalization-start', 'ms-settings:windowsupdate-history', 'ms-settings:troubleshoot'];
-  var COVERAGE_WORD = { complete: 'Checked', partial: 'Partly checked', denied: 'No access', unsupported: 'Not supported', timed_out: 'Timed out',
+  var COVERAGE_WORD = { complete: 'Checked', partial: 'Some parts not checked', denied: 'No access', unsupported: 'Not supported', timed_out: 'Timed out',
     failed: 'Failed', skipped: 'Skipped', cancelled: 'Stopped' };
   function notSupported(err) { return err && err.code === -32601; }
 
@@ -170,7 +173,7 @@
   function hhmm(iso) { var d = new Date(iso); return isNaN(d) ? '' : pad(d.getHours()) + ':' + pad(d.getMinutes()); }
   function intervalLabel(i) { var m = /^P(\d+)D$/.exec(i || ''); return m ? 'Last ' + m[1] + ' days' : i; }
   function observedLabel(ev) { return ev.interval ? intervalLabel(ev.interval) : hhmm(ev.observedAt); }
-  var STATUS_LABEL = { complete: 'complete', complete_with_gaps: 'complete with gaps', partial: 'partial' };
+  var STATUS_LABEL = { complete: 'complete', complete_with_gaps: 'some areas not checked', partial: 'partial' };
   function whenDay(iso) {
     var d = new Date(iso), now = new Date();
     return (d.toDateString() === now.toDateString() ? 'Today' : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })) + ' ' + hhmm(iso);
@@ -260,6 +263,11 @@
     var rt = React.useState(null), returnTo = rt[0], setReturnTo = rt[1];
     var bs = React.useState(backend.state()), bstate = bs[0], setBstate = bs[1];
     var bd = React.useState(backend.detail ? backend.detail() : null), bdetail = bd[0], setBdetail = bd[1];   // the shell's detail code
+    // Design v112 (review 1): why the host refused to start (beside needs_update); data_newer_than_app shows NewerDataScreen.
+    var brn = React.useState(backend.reason ? backend.reason() : null), breason = brn[0], setBreason = brn[1];
+    // F-6 (design v114): the newer-data screen stays while Start fresh is on its way and its answer shows (the shell's
+    // relaunch clears the refusal first); after "Moved aside" the loading screen takes over.
+    var nh = React.useState(false), newerHold = nh[0], setNewerHold = nh[1];
     var re = React.useState(null), restore = re[0], setRestore = re[1];       // draft put back in the main box
     var ar = React.useState(null), askRestore = ar[0], setAskRestore = ar[1]; // draft put back in the card box
     // m9 §20.5 (§19.1): the first message is never wasted. kept: the one kept message (null: none); keptScan: the text
@@ -329,6 +337,10 @@
     var pb = React.useState(false), pairBusy = pb[0], setPairBusy = pb[1];          // a pairing decision is on its way
     var bi = React.useState({}), busyItems = bi[0], setBusyItems = bi[1];           // review-list card id → restoring
     var sk = React.useState(null), skipping = sk[0], setSkipping = sk[1];           // collector being skipped
+    // Design v111 (review E, P): the card just put off with Later ({cardId}); the deck line offers Undo for 6 s.
+    var mvd = React.useState(null), moved = mvd[0], setMoved = mvd[1];
+    var ufd = React.useState({}), unfolded = ufd[0], setUnfolded = ufd[1];   // earlier answers opened in place (answer id → true)
+    var movedTimer = React.useRef(null);
     var pairedIds = React.useRef({});                                               // kind → approved pairingId
     var undoing = React.useRef({});                                                 // operationId → undo requested
     var stepSaving = React.useRef(false);                                           // a setup step is being saved
@@ -692,9 +704,11 @@
           if (s && (s.status === 'running' || s.status === 'queued')) { attachScan(s); setWave({ speed: 2.3, words: s.waveWords || [] }); setStage({ id: 'scanning', leaving: false }); return; }
           var rid = (s && s.reportId) || r.reportId;
           // Welcome back: the composer with the latest report at a glance; Continue opens it where it was left.
-          if (rid) return Promise.all([loadReport(rid), loadStarters(), backend.call('report.list', { limit: 1 }).catch(function () { return null; })]).then(function (res) {
-            var latest = res[2] && res[2].reports && res[2].reports[0];
-            setWelcome({ generatedAt: (latest && latest.generatedAt) || res[0].generatedAt, pending: fuRef.current ? fuRef.current.pendingCount : 0 });
+          if (rid) return Promise.all([loadReport(rid), loadStarters(), backend.call('report.list', { limit: 2 }).catch(function () { return null; })]).then(function (res) {
+            var list = (res[2] && res[2].reports) || [], latest = list[0];
+            // Design v111 (review 24): "Your first check-up" while the only report is the first one; "Welcome back" once an
+            // earlier one exists.
+            setWelcome({ generatedAt: (latest && latest.generatedAt) || res[0].generatedAt, pending: fuRef.current ? fuRef.current.pendingCount : 0, first: !!res[2] && list.length < 2 });
             land('main');
           });
           return loadStarters().then(function () { land('main'); });
@@ -1045,7 +1059,7 @@
         if (!handleRef.current(ev)) { buffer.current.push(ev); if (buffer.current.length > 200) buffer.current.shift(); }
       });
       var offS = backend.onState(function (state, info) {
-        setBstate(state); setBdetail(info ? info.detail : null);
+        setBstate(state); setBdetail(info ? info.detail : null); setBreason(info ? info.reason || null : null);
         if (info && info.resumed && resyncRef.current) resyncRef.current();
       });
       boot();
@@ -1174,8 +1188,15 @@
       var brought = payload.reportId && payload.status !== 'failed' && payload.status !== 'cancelled' && payload.status !== 'interrupted';
       if (!brought) { setKept(null); keptScan.current = null; }
       if (!payload.reportId) { loadStarters(); done('main'); if (payload.status === 'failed') flash('Scan failed'); return; }
-      loadReport(payload.reportId).then(function () { if (brought) arrival.current = payload.reportId; done('main'); },
-        function () { setKept(null); keptScan.current = null; loadStarters(); done('main'); });
+      loadReport(payload.reportId).then(function (r) {
+        if (brought) arrival.current = payload.reportId;
+        done('main');
+        // v113 (24): the first scan's report is greeted as on resume: "Your first check-up" while it is the only report.
+        if (brought) backend.call('report.list', { limit: 2 }).then(function (l) {
+          var list = (l && l.reports) || [];
+          if (list.length < 2) setWelcome({ generatedAt: (list[0] && list[0].generatedAt) || r.generatedAt, pending: fuRef.current ? fuRef.current.pendingCount : 0, first: true });
+        }, function () {});
+      }, function () { setKept(null); keptScan.current = null; loadStarters(); done('main'); });
     }
     function stopScan() {
       var s = scanRef.current; if (!s || s.handled) return;
@@ -1221,6 +1242,39 @@
       Promise.all([respond({ scope: 'card', cardId: cid, option: option }, rev), delay(reduce ? 0 : 420)]).then(function (res) {
         if (res[0].ok) clearMode(cid);
         setCardLeaving(null);
+      });
+    }
+    // Design v111 (review E, P): Later. The card leaves; the deck line reads "Moved to later." with Undo for 6 s, and its
+    // "for later" pill counts up (the host's counts.snoozed).
+    function laterCard(cid) {
+      leave(cid, 'later');
+      clearTimeout(movedTimer.current);
+      setMoved({ cardId: cid });
+      movedTimer.current = later(function () { setMoved(function (m) { return m && m.cardId === cid ? null : m; }); }, 6000);
+    }
+    // Undo (followup.unsnooze) and the pill (every card for later, back to the front of the deck). An older host without
+    // followup.snoozed lists nothing, so the pill does nothing there.
+    function bringBackLater(ids) {
+      var f = fuRef.current; if (!f) return Promise.resolve();
+      var rid = f.reportId, call = function (m, prm) { return backend.call(m, prm); };
+      var run = function () {
+        var since = deckSince();
+        var list = ids ? Promise.resolve(ids) : OT.listSnoozed(call, rid).then(function (cs) { return cs.map(function (c) { return c.cardId || c.id; }).filter(Boolean); });
+        return list.then(function (l) {
+          return l.reduce(function (pr, cid) {
+            return pr.then(function () { return OT.unsnooze(call, rid, cid, uuid()).then(function (view) { if (view && fuRef.current && fuRef.current.reportId === view.reportId) setFu(view, since); }, function () { flash(OT.failWord('saveFailed')); }); });
+          }, Promise.resolve());
+        });
+      };
+      var c = fuChain.current.then(run, run);
+      fuChain.current = c;
+      return c;
+    }
+    function undoLater() {
+      var m = moved; if (!m) return;
+      clearTimeout(movedTimer.current); setMoved(null);
+      bringBackLater([m.cardId]).then(function () {
+        later(function () { var el = document.querySelector('[data-card="' + m.cardId + '"]'); if (el && el.focus) { if (!el.hasAttribute('tabindex')) el.setAttribute('tabindex', '-1'); el.focus({ preventScroll: true }); } }, 60);
       });
     }
     // Ignore with a scope: this finding, snoozed for 30 days, or every finding of its rule. Stored by the backend
@@ -1374,7 +1428,19 @@
       if (steps) up.steps = steps;
       backend.call('action.undo', up).then(function (plan) {
         delete undoing.current[op.operationId];
-        putPlan(plan.planId, { plan: plan, op: null, kind: 'undo' });
+        // Design v111 (review 2): the Undo plan takes the finished plan's place beside the chat (same spot, never below it);
+        // it scrolls into view and its title takes focus.
+        var orig = Object.keys(plansRef.current).filter(function (k) { var e = plansRef.current[k]; return e.op && e.op.operationId === op.operationId && !e.closed && !inCard(e); })[0];
+        if (orig) putPlan(orig, { closed: true });
+        putPlan(plan.planId, { plan: plan, op: null, kind: 'undo', replaces: orig || null });
+        later(function () {
+          var el = document.querySelector('.ot-plan-slot-' + String(plan.planId).replace(/[^A-Za-z0-9_-]/g, ''));
+          if (!el) return;
+          if (el.scrollIntoView) el.scrollIntoView({ block: 'nearest', behavior: reduce ? 'auto' : 'smooth' });
+          var t = el.querySelector('h3') || el;
+          if (!t.hasAttribute('tabindex')) t.setAttribute('tabindex', '-1');
+          if (t.focus) t.focus({ preventScroll: true });
+        }, 60);
       }, function () { delete undoing.current[op.operationId]; flash(OT.failWord('unavailableNow')); });
     }
     function refreshOperation(operationId) {
@@ -1411,13 +1477,14 @@
       var e = plansRef.current[planId] || {};
       if (e.approving) return;
       var params = CL.approvalParams(planId, (e.plan && e.plan.steps) || [], tickedIdx, opts);
-      putPlan(planId, { approving: true, approveError: null, approveCause: null, blockedAt: null, ticked: params.ticked });
+      putPlan(planId, { approving: true, approveError: null, approveCause: null, blockedAt: null, tooLongAt: null, ticked: params.ticked });
       backend.call('shell.approvePlan', params).then(function (r) { onChecklistApproval(planId, r || {}); }, function () { onChecklistApproval(planId, { status: 'error' }); });
     }
     function onChecklistApproval(planId, r) {
       if (r.status === 'approved' || r.status === 'stale' || r.status === 'expired') { onApproval(planId, null, r); return; }
-      var why = CL.approvalError(r);
-      putPlan(planId, { approving: false, approveError: why.error, approveCause: why.errorCause, blockedAt: why.blockedAt });
+      var e = plansRef.current[planId] || {};
+      var why = CL.approvalError(r, (e.plan && e.plan.steps) || [], e.ticked);
+      putPlan(planId, { approving: false, approveError: why.error, approveCause: why.errorCause, blockedAt: why.blockedAt, tooLongAt: why.tooLongAt != null ? why.tooLongAt : null });
     }
     // Needs you: Run it anyway… (§21 review D4, Design v109) asks the shell for its native "Run this program anyway?" window
     // (shell.runAnyway); only that window's Run anyway goes on with the paused step (an administrator step: the helper's own
@@ -1440,6 +1507,7 @@
         restorePoint: v.restorePoint, restorePointState: v.restorePointState, restorePointAt: v.restorePointAt, idBase: 'cl-' + e.planId,
         adminWindow: v.adminWindow, nothingRan: v.nothingRan,
         error: e.approveError || null, errorCause: e.approveCause || null, stopping: !!e.stopping, confirmingRunAnyway: !!e.confirmingRunAnyway,
+        tooLongAt: e.tooLongAt != null ? e.tooLongAt : undefined,
         onApprove: function (idx, opts) { approveChecklist(e.planId, idx, opts); },
         onDecline: function () { declinePlan(e.planId); },
         onStop: function () { stopOperation(e.planId, e.op); },
@@ -1705,7 +1773,7 @@
           if (g.grant) setGrant(null);
           if (g.pending && g.pending.scan) firstScan(t, g.pending.kept || null);
           else if (g.pending) agentAsk(g.pending.text, g.pending.cardId, t, g.pending.context ? { context: g.pending.context }
-            : g.pending.intent ? { intent: g.pending.intent, revise: g.pending.revise || undefined } : undefined);
+            : g.pending.intent ? { intent: g.pending.intent, revise: g.pending.revise || undefined } : g.pending.q ? { q: g.pending.q } : undefined);
           else if (isMcpKind(g.kind) && !headless) setShowActivity(true);
         }, function (err) {
           done();
@@ -1802,6 +1870,8 @@
       var kind = CLIENT_KIND[pr.client] || (connect && connect.kind);
       setPairBusy(true);
       backend.call('agent.approvePairing', { pairingId: pr.pairingId, approve: approve }).then(function (r) {
+        // S-10: No at Windows' own confirm leaves the pairing waiting; the card stays as it was.
+        if (r && r.status === 'pending') { setPairBusy(false); return; }
         setPairBusy(false); setPairing(null); loadProviders();
         if (r.status !== 'approved') { flash(OT.failWord('pairDenied')); setConnect(function (c) { return c ? Object.assign({}, c, { phase: 'register', code: null, pairingId: null }) : c; }); return; }
         if (kind) pairedIds.current[kind] = r.pairingId;
@@ -1865,6 +1935,14 @@
       if (st.action === 'start') { setGrant({ kind: conn.kind }); return; }
       setDetailOpen(true);
       if (st.word) flash(st.word);
+    }
+    // Design v113 6.3: Show me how without an AI guide asks the AI "How do I fix this myself? <card title>" with the card
+    // attached (v114: the answer shows in the card, with no other label). No AI chosen: Choose your AI. Never the button’s words alone.
+    function showMeHow(card) {
+      var title = String(card.title || card.text || '').trim();
+      if (routeAsk(askState) === 'agent') { agentAsk('How do I fix this myself? ' + title, card.id, null); return; }
+      if (askState.row === 'local' || !connRef.current.kind) { openChooser(); return; }
+      offerAction(askState);
     }
     function ask(cid, text) {
       var route = routeAsk(askState);
@@ -2306,7 +2384,11 @@
     var deckIds = {}; cards.forEach(function (c) { deckIds[c.id] = true; });
     // m9 §21: a card-bound checklist stays in its card in every state (card.fix: running while paused, finished when done).
     var inCard = function (e) { return !!(e.plan && e.plan.cardId && deckIds[e.plan.cardId]); };
-    var sidePlans = Object.keys(plans).map(function (k) { return Object.assign({ planId: k }, plans[k]); }).filter(function (e) {
+    // Design v111 (review 2): an Undo plan sits where the plan it undoes was (replaces).
+    var planKeys = Object.keys(plans), slotOf = {};
+    planKeys.forEach(function (k, i) { slotOf[k] = i; });
+    planKeys.forEach(function (k) { var r = plans[k].replaces; if (r && slotOf[r] != null) slotOf[k] = slotOf[r] + 0.5; });
+    var sidePlans = planKeys.slice().sort(function (a, b) { return slotOf[a] - slotOf[b]; }).map(function (k) { return Object.assign({ planId: k }, plans[k]); }).filter(function (e) {
       return (e.kind === 'agent' || e.kind === 'undo') && e.plan && !e.closed && !inCard(e) && ((e.plan.status !== 'declined' && e.plan.status !== 'cancelled') || !!e.approveCause) &&
         // An expired fix stays until dismissed (it says so and offers Dismiss); other expired plans just go.
         (e.plan.status !== 'expired' || ((e.plan.kind === 'fix' || e.plan.kind === 'checklist') && !e.plan.undoOf && !e.op));
@@ -2386,8 +2468,13 @@
     React.useEffect(function () { if (pillCmd) showCommandFor(pillKind); }, [pillCmd, pillKind]);
     // Report evidence keeps its e-label; evidence from this task's own checks is named by its kind as it is cited
     // ("Ports", "CPU 2"), or numbered m1, m2 … while its kind is not known.
+    // design v111 item 5: a chip shows the source's plain name (the evidence's own source), never an id; while the
+    // evidence is not loaded, its check's kind ("Ports"), else "Source".
     function citeChip(id) {
-      return { id: id, label: labels[id] || OT.citeLabel(taskLabels.current, id, citeHint(id)) };
+      var e = evById[id] || tev.current[id], src = e && typeof e.source === 'string' && e.source.trim();
+      if (src) return { id: id, label: src };
+      var named = labels[id] ? null : OT.citeLabel(taskLabels.current, id, citeHint(id));
+      return { id: id, label: named && !/^m\d+$/.test(named) ? named : 'Source' };
     }
     // What an evidence id came from: the check that returned it (Activity), else the evidence itself once loaded.
     function citeHint(id) {
@@ -2469,7 +2556,9 @@
     // While the assistant or a native client works and Activity is closed, the pill says so.
     var working = taskActive && !showActivity && (!!workedAt || activity.some(function (a) { return a.status === 'running'; }) || taskWaiting);
     // design v86 (PillPanelStates): the pill panel's state (pillPanelState), and the toolbar pill shows its status word.
-    var pillPanel = OT.pillPanelState({ kind: pillKind, local: !pillKind, entry: pillKind ? providers[pillKind] : null, label: conn.label, backend: bstate, task: task }, working);
+    // design v111 item 18: an AI-requested plan that waits for Run or Not now turns the pill to “Waiting for you”.
+    var planWaiting = Object.keys(plans).some(function (k) { var e = plans[k]; return e && e.kind === 'agent' && e.plan && e.plan.status === 'awaiting_user'; });
+    var pillPanel = OT.pillPanelState({ kind: pillKind, local: !pillKind, entry: pillKind ? providers[pillKind] : null, label: conn.label, backend: bstate, task: task, waiting: planWaiting }, working);
     var pillWord = OT.pillStatus(pillPanel.state);
     // Pairing in one place: while the open panel shows pairing, the main-page PairingCard is not shown.
     var pairInPanel = detailOpen && pillPanel.state === 'pairing';
@@ -2491,6 +2580,16 @@
     // A check-up card added since then wears the New tag until it has been on screen (and left it).
     function isNewCard(cid) { return ckIds.indexOf(cid) >= 0 && !!ckSeen.current && !ckBase.current[cid] && !ckTagGone.current[cid]; }
     var ckNew = OT.newCheckupIds(ckIds, ckSeen.current || {});
+    // v113 (R1-4): the deck line's "+N new" rings once (1.2 s) when new check-up cards arrive.
+    var ckPrevNew = React.useRef(0), ja = React.useState(false), justArrived = ja[0], setJustArrived = ja[1];
+    React.useEffect(function () {
+      var n = ckNew.length, was = ckPrevNew.current;
+      ckPrevNew.current = n;
+      if (n <= was) return;
+      setJustArrived(true);
+      var t = setTimeout(function () { setJustArrived(false); }, 1200);
+      return function () { clearTimeout(t); };
+    }, [ckNew.length]);
     // Watched: the deck's cards that still wear the tag (seen when half on screen; the tag goes once it has left it).
     var ckWatch = cards.map(function (c) { return c.id; }).filter(isNewCard), ckWatchKey = ckWatch.join(',');
     React.useEffect(function () {
@@ -2546,8 +2645,9 @@
       };
       fuChain.current = fuChain.current.then(run, run);
     }
+    var deckCounts = OT.deckCounts(fu, cards.length);
     var chipAi = (curProvider && aiName(curProvider.kind, curProvider.label)) || null;
-    var toolbarChip = OT.toolbarChip(curResearch, { newCheckups: ckNew.length, ai: chipAi });
+    var toolbarChip = OT.toolbarChip(curResearch, { ai: chipAi });
     // Design v89/v91 (ResolvedCard): the full report lists a finding the user decided about (resolved, intended, ignored)
     // in its category with a tag and Bring back. The dispositions are read again while the report is open (report.get).
     var dsp = React.useState(null), sheetDispo = dsp[0], setSheetDispo = dsp[1];
@@ -2728,6 +2828,10 @@
     var agentPanels = function () {
       return sideChecks.map(function (q) {
         var v = FIX.checksView(q, Date.now(), adminReleased());
+        // Design v112: once a request beside the chat is no longer waiting, declined, expired or cancelled, it is one grey
+        // line with the key icon (AdminRequestNote); waiting shows the request itself.
+        if (v.state === 'declined' || v.state === 'expired' || v.state === 'cancelled') return h('div', { key: 'checks:' + q.requestId, className: 'ot-enter ot-checks-side' },
+          h(OT.AdminRequestNote, { state: v.state, ai: aiLabel || undefined }));
         // As the design's AdminRights page shows it beside the chat: in a glass panel.
         return h(GlassPanel, { key: 'checks:' + q.requestId, className: 'ot-enter ot-checks-side', style: { padding: 16 } }, h(OT.AdminChecks, { state: v.state, cause: v.cause || undefined,
           unread: v.unread, ai: aiLabel || undefined, checks: v.checks, commands: CL.checkCommands(q) || undefined, onReport: openProblemReport('ai_task'), onRun: function () { approveChecks(q.requestId); }, onDecline: function () { declineChecks(q.requestId); } }));
@@ -2735,13 +2839,13 @@
         var pl = e.plan;
         var close = function () { putPlan(e.planId, { closed: true }); };
         // m9 §21: a plan with commands (or its undo) is the design's checklist.
-        if (pl.kind === 'checklist') return h(OT.PlanChecklist, checklistProps(e, { key: 'plan:' + e.planId, className: 'ot-enter', onClose: close,
+        if (pl.kind === 'checklist') return h(OT.PlanChecklist, checklistProps(e, { key: 'plan:' + e.planId, className: 'ot-enter ot-plan-slot-' + String(e.planId).replace(/[^A-Za-z0-9_-]/g, ''), onClose: close,
           onDecline: pl.status === 'awaiting_user' ? function () { declinePlan(e.planId); } : close }));
         // m9 §20.7: removing files or a program has its own card (one the host refused stays the approval card, with its reason).
         if (OT.removal.isRemoval(pl) && pl.status !== 'ineligible') return h(OT.removal.isRecycle(pl) ? OT.RecycleApproval : OT.UninstallApproval,
           removalProps(e, { key: 'plan:' + e.planId, className: 'ot-enter', onClose: close }));
         // A fix, or a single change an assistant asked for (or an Undo): the approval card (a single change is one step).
-        var extra = { key: 'plan:' + e.planId, className: 'ot-enter', onClose: close };
+        var extra = { key: 'plan:' + e.planId, className: 'ot-enter ot-plan-slot-' + String(e.planId).replace(/[^A-Za-z0-9_-]/g, ''), onClose: close };
         // Undo of a single change: its own card replaces this one.
         if (pl.kind !== 'fix') extra.onUndoStep = function () { close(); undoOperation(e.op); };
         return h(ApprovalCard, planCardProps(e, extra));
@@ -2764,6 +2868,78 @@
           commands: CL.trailItems(cmds), onStopCommand: runningCmd ? function () { stopCommand(runningCmd); } : null })]));
     };
 
+    // Design v111 (review 19): an open menu (Suggestions, History, Scan) closes when a plan, an answer or a card opens.
+    var openedKey = sidePlans.map(function (e) { return e.planId; }).join(',') + '|' + (panels[0] ? panels[0].id : '') + '|' + (openId || '');
+    var openedRef = React.useRef(openedKey);
+    React.useEffect(function () {
+      if (openedRef.current === openedKey) return;
+      var grew = openedKey.length > openedRef.current.length || openedKey.split('|')[1] !== openedRef.current.split('|')[1] || openedKey.split('|')[2] !== openedRef.current.split('|')[2];
+      openedRef.current = openedKey;
+      if (grew) setMenu(null);
+    }, [openedKey]);
+    // Design v111 (review 9): once the toolbar's own row scrolls under the sticky top row, a compact copy (icons, labels as
+    // tooltips) joins the top row. The in-flow toolbar keeps its place (is-away, hidden); ids and menus live only on the
+    // copy in use, so the toggles and their menus stay one set.
+    var aw = React.useState(false), toolAway = aw[0], setToolAway = aw[1];
+    var toolRef = React.useRef(null);
+    var toolOnMain = id === 'main';
+    React.useEffect(function () {
+      var el = toolRef.current;
+      if (!toolOnMain || !el || typeof IntersectionObserver !== 'function') { setToolAway(false); return; }
+      var io = new IntersectionObserver(function (es) {
+        var en = es[es.length - 1];
+        setToolAway(!en.isIntersecting && en.boundingClientRect.top < 80);
+      }, { rootMargin: '-72px 0px 0px 0px', threshold: 0 });
+      io.observe(el);
+      return function () { io.disconnect(); };
+    }, [toolOnMain]);
+    // Design v113 (D-320): under 640 px the sticky top row stays one row: the compact toolbar does not join it; while the
+    // toolbar has scrolled away its tools head the logo menu (topTools), and the menus they open drop under the logo.
+    var nm = React.useState(function () { return typeof window !== 'undefined' && !!window.matchMedia && window.matchMedia('(max-width: 639px)').matches; }), narrowTop = nm[0], setNarrowTop = nm[1];
+    React.useEffect(function () {
+      if (typeof window === 'undefined' || !window.matchMedia) return;
+      var mq = window.matchMedia('(max-width: 639px)'), on = function () { setNarrowTop(!!mq.matches); };
+      on();
+      if (mq.addEventListener) { mq.addEventListener('change', on); return function () { mq.removeEventListener('change', on); }; }
+    }, []);
+    var toolsInMenu = toolOnMain && toolAway && narrowTop;
+    var topTools = toolsInMenu ? [
+      { icon: 'list', label: 'Suggestions', onClick: function () { setMenu('suggest'); } },
+      report && { icon: 'spark', label: 'Summarize with AI', onClick: requestSummary, disabled: !!summary || reportBusy },
+      { icon: 'history', label: 'History', onClick: function () { setMenu('history'); } },
+      task && { icon: 'pulse', label: 'Activity', onClick: function () { setShowActivity(!showActivity); } },
+      { icon: 'scan', label: 'Scan', onClick: function () { setMenu('scan'); } },
+      report && { icon: 'report', label: 'Report', onClick: function () { setMenu(null); setSheet('open'); } }
+    ].filter(Boolean) : null;
+    // The toolbar's menus (Suggestions, History, Scan), on the toolbar copy in use; toggle: the button they return focus to.
+    function toolMenus(toggle) {
+      return [
+        menu === 'suggest' && h(OT.SuggestionList, { key: 'm-suggest', id: 'ot-suggest-menu', toggleId: toggle || 'ot-suggest-btn', items: starters, onClose: function () { setMenu(null); },
+          onPick: function (s) { setMenu(null); runAudit(s.text, s.intent); } }),
+        menu === 'history' && h(OT.HistoryList, { key: 'm-history', id: 'ot-history-menu', toggleId: toggle || 'ot-history-btn', rows: historyRows, onClose: function () { setMenu(null); },
+          onOpen: function (r) { if (r.bench) { setMenu(null); bench.openRun(r.bench); focusBench(300); } else showPanel(r.id); }, onDelete: deleteAnswer }),
+        menu === 'scan' && h(OT.ScanMenu, { key: 'm-scan', id: 'ot-scan-menu', toggleId: toggle || 'ot-scan-btn', benchRunning: bench.active, onClose: function () { setMenu(null); },
+          onPick: function (pick) { setMenu(null); if (pick === 'full') fullScan(); else openBench(); } })
+      ];
+    }
+    function toolwrap(compact) {
+      var on = compact === toolAway && !toolsInMenu;
+      return h('div', { key: compact ? 'toolcopy' : 'toolwrap', ref: compact ? null : toolRef, className: cx('ot-toolwrap', compact ? 'is-compact ot-enter' : 'ot-enter', !compact && toolAway && 'is-away'), 'aria-hidden': on ? undefined : 'true' },
+        h('div', { className: 'ot-reportbar ot-toolbar', role: 'toolbar', 'aria-label': 'Tools' },
+          h(Button, { variant: 'neu', size: 'sm', icon: 'list', id: on ? 'ot-suggest-btn' : undefined, 'aria-expanded': menu === 'suggest', 'aria-controls': 'ot-suggest-menu',
+            className: menu === 'suggest' ? 'is-on' : null, 'aria-label': 'Suggestions', title: 'Suggestions', onClick: function () { setMenu(menu === 'suggest' ? null : 'suggest'); } }, tbLabel('Suggestions')),
+          report && h(Button, { variant: 'neu', size: 'sm', icon: 'spark', 'aria-label': 'Summarize with AI', title: 'Summarize with AI', onClick: requestSummary, disabled: !!summary || reportBusy }, tbLabel('Summarize with AI')),
+          h(Button, { variant: 'neu', size: 'sm', icon: 'history', id: on ? 'ot-history-btn' : undefined, 'aria-expanded': menu === 'history', 'aria-controls': 'ot-history-menu',
+            className: menu === 'history' ? 'is-on' : null, 'aria-label': 'History', title: 'History', onClick: function () { setMenu(menu === 'history' ? null : 'history'); } }, tbLabel('History')),
+          task && h(Button, { variant: 'neu', size: 'sm', icon: 'pulse', 'aria-pressed': showActivity, 'aria-label': 'Activity', title: 'Activity', onClick: function () { setShowActivity(!showActivity); } }, tbLabel('Activity')),
+          // Scan opens its menu: Full scan or Benchmark (M6a).
+          h(Button, { variant: 'neu', size: 'sm', icon: 'repeat', id: on ? 'ot-scan-btn' : undefined, 'aria-haspopup': 'true', 'aria-expanded': menu === 'scan', 'aria-controls': 'ot-scan-menu',
+            className: menu === 'scan' ? 'is-on' : null, 'aria-label': 'Scan', title: 'Scan', onClick: function () { setMenu(menu === 'scan' ? null : 'scan'); } }, tbLabel('Scan')),
+          report && h(Button, { variant: 'neu', size: 'sm', icon: 'report', 'aria-label': 'Report', title: 'Report', onClick: function () { setMenu(null); setSheet('open'); } }, tbLabel('Report'))),
+        // M9 §6.2: while the report's research runs (design Toolbar `researching`); nothing once it ends.
+        !compact && toolbarChip && h(OT.ToolbarStatus, Object.assign({ onShowNew: showNewCheckups }, toolbarChip)),
+        on && toolMenus(null));
+    }
     var toastEl = toast && h('div', { className: 'ot-toast text-mono-sm ot-fade', role: 'status' }, toast);
     // A setup step moves on only once it is saved (saveOnb shows "Not saved" otherwise).
     function saveStep(patch, next, after) {
@@ -2789,7 +2965,7 @@
         onCopyFail: function () { flash(OT.failWord('copyFailed')); },
         tileStates: tileStates, waitLong: waitLong,
         onTile: checkClient, onClientAction: clientAction, clientViews: clientViews, tileStatus: tileStatus,
-        onLater: function () { chooseProvider('later', 'Later'); },
+        onLater: function () { chooseProvider('later', 'Later'); }, noLater: !!returnTo,
         onConnect: chooseProvider }),
         toastEl);
     } else if (id === PERM_STAGE) {
@@ -2855,14 +3031,12 @@
       body = h('div', { key: 'stage-main', className: cx('ot-flow-main', toLogin && 'ot-sink') },
         // Welcome back: when the latest report is from, and Continue to the cards left to review (on this page).
         onMain && welcome && h('div', { key: 'wb', className: 'ot-welcome-block ot-enter' },
-          h('div', { className: 'ot-welcome text-headline' }, 'Welcome back'),
+          h('div', { className: 'ot-welcome text-headline' }, welcome.first ? 'Your first check-up' : 'Welcome back'),
           h('div', { className: 'ot-reportbar ot-welcome-bar' },
-            h('span', { className: 'text-mono-sm ot-muted' }, whenDay(welcome.generatedAt) + (welcome.pending > 0 ? ' · ' + welcome.pending + ' to review' : '')))),
-        // Design v89 (FirstMessage): on the scanning screen the box is under the scan line.
-        id === 'scanning' && h(ScanStatus, { key: 'scanline', className: 'ot-enter', cats: scanCats.length ? scanCats : OT.ui.SCAN_CATS, done: scanDone, current: scanCurrent, skipping: skipping, onSkip: skipCollector, onStop: stopScan }),
+            h('span', { className: 'text-mono-sm ot-muted' }, whenDay(welcome.generatedAt) + (OT.toReviewCount(fu, welcome.pending) > 0 ? ' · ' + OT.toReviewCount(fu, welcome.pending) + ' to review' : '')))),
         // m9 §20.5 (design v89 FirstMessage): before the first report and while a scan runs, Enter keeps the words (waiting).
         h(PromptBox, { key: 'box:' + boxGen, className: 'ot-enter', autoFocus: true, onDraft: setDraft, restore: restore,
-          waiting: !report || id === 'scanning', queued: kept || undefined, onQueue: queueMain, local: isLocal,
+          waiting: !report || id === 'scanning', queued: kept || undefined, onQueue: queueMain, local: isLocal, noHint: id === 'scanning',
           // design v94: a scan while a report exists and this AI's first look is done: the kept words are an ordinary question.
           rescan: !!report && id === 'scanning' && !isLocal && !!conn.kind && scannedKinds().indexOf(conn.kind) >= 0, ai: (curProvider && aiName(curProvider.kind, curProvider.label)) || (isLocal ? undefined : aiName(conn.kind, conn.label) || undefined),
           placeholder: onMain && report ? 'Ask or reply…' : 'What would you like to check?',
@@ -2870,28 +3044,13 @@
         // M9 §1.4: what the AI may do, in one line; Change opens the permissions page.
         onMain && permLine && h(PermissionsSummary, { className: 'ot-perm-under ot-enter', text: permLine, onChange: function () { openPermissions(id, true); } }),
         toast && h('div', { className: 'ot-toast text-mono-sm ot-fade', role: 'status' }, toast),
+        // Design v111 (review A): scan progress is its own panel under the Ask box, where the cards will appear; the AI's line
+        // ("Claude answers after the scan.") is inside it, plain text, and not under the box.
+        id === 'scanning' && h(ScanStatus, { key: 'scanline', className: 'ot-enter', cats: scanCats.length ? scanCats : OT.ui.SCAN_CATS, done: scanDone, current: scanCurrent, skipping: skipping, onSkip: skipCollector, onStop: stopScan,
+          hint: isLocal ? 'Optimus puts what matches it first.' : ((curProvider && aiName(curProvider.kind, curProvider.label)) || aiName(conn.kind, conn.label) || 'Claude') + ' answers after the scan.' }),
         // One toolbar under the box. Suggestions and History drop down here; Report opens the report over the page.
         // While a report-wide answer runs it stays: only Summarize waits (the answer's panel has the gear and Stop).
-        onMain && h('div', { className: 'ot-toolwrap ot-enter' },
-          h('div', { className: 'ot-reportbar ot-toolbar', role: 'toolbar', 'aria-label': 'Tools' },
-            h(Button, { variant: 'neu', size: 'sm', icon: 'list', id: 'ot-suggest-btn', 'aria-expanded': menu === 'suggest', 'aria-controls': 'ot-suggest-menu',
-              className: menu === 'suggest' ? 'is-on' : null, 'aria-label': 'Suggestions', title: 'Suggestions', onClick: function () { setMenu(menu === 'suggest' ? null : 'suggest'); } }, tbLabel('Suggestions')),
-            report && h(Button, { variant: 'neu', size: 'sm', icon: 'spark', 'aria-label': 'Summarize with AI', title: 'Summarize with AI', onClick: requestSummary, disabled: !!summary || reportBusy }, tbLabel('Summarize with AI')),
-            h(Button, { variant: 'neu', size: 'sm', icon: 'history', id: 'ot-history-btn', 'aria-expanded': menu === 'history', 'aria-controls': 'ot-history-menu',
-              className: menu === 'history' ? 'is-on' : null, 'aria-label': 'History', title: 'History', onClick: function () { setMenu(menu === 'history' ? null : 'history'); } }, tbLabel('History')),
-            task && h(Button, { variant: 'neu', size: 'sm', icon: 'pulse', 'aria-pressed': showActivity, 'aria-label': 'Activity', title: 'Activity', onClick: function () { setShowActivity(!showActivity); } }, tbLabel('Activity')),
-            // Scan opens its menu: Full scan or Benchmark (M6a).
-            h(Button, { variant: 'neu', size: 'sm', icon: 'repeat', id: 'ot-scan-btn', 'aria-haspopup': 'true', 'aria-expanded': menu === 'scan', 'aria-controls': 'ot-scan-menu',
-              className: menu === 'scan' ? 'is-on' : null, 'aria-label': 'Scan', title: 'Scan', onClick: function () { setMenu(menu === 'scan' ? null : 'scan'); } }, tbLabel('Scan')),
-            report && h(Button, { variant: 'neu', size: 'sm', icon: 'report', 'aria-label': 'Report', title: 'Report', onClick: function () { setMenu(null); setSheet('open'); } }, tbLabel('Report'))),
-          // M9 §6.2: while the report's research runs (design Toolbar `researching`); nothing once it ends.
-          toolbarChip && h(OT.ToolbarStatus, Object.assign({ onShowNew: showNewCheckups }, toolbarChip)),
-          menu === 'suggest' && h(OT.SuggestionList, { id: 'ot-suggest-menu', toggleId: 'ot-suggest-btn', items: starters, onClose: function () { setMenu(null); },
-            onPick: function (s) { setMenu(null); runAudit(s.text, s.intent); } }),
-          menu === 'history' && h(OT.HistoryList, { id: 'ot-history-menu', toggleId: 'ot-history-btn', rows: historyRows, onClose: function () { setMenu(null); },
-            onOpen: function (r) { if (r.bench) { setMenu(null); bench.openRun(r.bench); focusBench(300); } else showPanel(r.id); }, onDelete: deleteAnswer }),
-          menu === 'scan' && h(OT.ScanMenu, { id: 'ot-scan-menu', toggleId: 'ot-scan-btn', benchRunning: bench.active, onClose: function () { setMenu(null); },
-            onPick: function (pick) { setMenu(null); if (pick === 'full') fullScan(); else openBench(); } })),
+        onMain && toolwrap(false),
         // Report a problem: the prompt under the toolbar (in the page flow), then the preview like the other panels.
         onMain && problems.prompt('ot-enter'),
         onMain && problems.panel('ot-enter'),
@@ -2909,8 +3068,12 @@
         onMain && summary === 'continue' && h(ContinuePanel, { className: 'ot-enter', client: WINDOW_NAME, prompt: CONTINUE_PROMPT,
           onCopyFail: function () { flash(OT.failWord('copyFailed')); }, onClose: function () { setSummary(null); } }),
         // m5 §9: each question its own panel, newest first. A follow-up opens a new panel above (same conversation).
-        onMain && panels.map(function (a) {
+        onMain && panels.map(function (a, pi) {
           var mine = !!task && a.taskId === task.taskId;
+          // Design v111 (review 9): only the newest answer stays open; an older one folds to one row (its question and
+          // time), which opens it in place. A running one never folds.
+          if (pi > 0 && !unfolded[a.id] && (a.text != null || a.failed)) return h(OT.EarlierAnswer, { key: a.id, className: 'ot-enter', question: OT.questionTitle(a.q), time: a.at ? hhmm(a.at) : null,
+            onOpen: function () { setUnfolded(function (m) { var n = Object.assign({}, m); n[a.id] = true; return n; }); } });
           // M9 §2 (design GuideAnswer): the built-in guide's answer, with Connect AI.
           if (a.local) return h(OT.GuideAnswer, { key: a.id, answerId: a.id, className: 'ot-enter', question: a.q, text: a.text,
             onClose: function () { setOpen([a.id], false); },
@@ -2922,10 +3085,14 @@
         onMain && (summary === 'loading' || summaryLines) && h(GlassPanel, { className: 'ot-summary-inline ot-enter' },
           summary === 'loading' ? h('div', { className: 'text-mono-sm ot-muted ot-turn' }, h(Logo, { size: 16, spin: true, decorative: true, className: 'ot-busy-logo' }), 'Summarizing…') :
             h('ul', null, summaryLines.map(function (l) {
-              return h('li', { key: l.text, className: 'text-callout' }, l.text, ' ', l.evidenceIds.map(function (eid) {
-                return h('button', { key: eid, type: 'button', className: 'ot-cite text-mono-sm', title: eid, onClick: function () { openCite(eid); } }, labels[eid] || eid);
-              }));
+              return h('li', { key: l.text, className: 'text-callout' }, l.text, ' ', h(OT.CiteChips, { cites: l.evidenceIds.map(citeChip), onCite: openCite }));
             }))),
+        // Design v111 (review E, P): the deck line over the cards: "3 of 18 shown", "+8 new", "2 for later"; after Later
+        // "Moved to later." with Undo. No per-card "1 / 18". v113 (R1-4): it also shows whenever new check-up cards wait,
+        // even with no cards on screen (under "You've reviewed every item.").
+        onMain && report && fu && (cards.length > 0 || deckCounts.later > 0 || moved || ckNew.length > 0) && h(OT.DeckLine, { key: 'deckline', className: 'ot-enter',
+          shown: deckCounts.shown, total: deckCounts.total, newCount: ckNew.length, justArrived: justArrived, laterCount: deckCounts.later,
+          moved: moved ? { onUndo: undoLater } : null, onShowNew: showNewCheckups, onShowLater: function () { bringBackLater(null); } }),
         // The deck, on the same page: the open card takes the card area (design v96 CardStage) until Collapse or Escape.
         onMain && report && fu && (curCard
           ? h(OT.CardStage, { className: cx('ot-cards', 'n-' + cards.length), openKey: openId }, deck.map(function (d) {
@@ -2953,7 +3120,7 @@
             var opinion = !!(fixPanel && (fixPanel.state === 'needsYou' || fixPanel.state === 'nothing'));
             // Coordinator (e) / design v82: a fix turn's reply is not shown under a card that shows a fix panel (it stays in the chat).
             if (cardAnswer && cardAnswer.fix && fixPanel) cardAnswer = null;
-            var fixAvail = curCard.fix && !opinion ? null : FIX.fixAvailability({ tools: fixTools, open: true, changes: fixChanges, busy: runInProgress });
+            var fixAvail = curCard.fix && !opinion ? null : FIX.fixAvailability({ tools: fixTools, open: true, changes: fixChanges, busy: runInProgress, route: curCard.fixRoute });
             if (!fixPanel) fixPanel = aiPanelProps(curCard, fixAvail);
             // m9 §21 P6: the guide's Check again answer stays in the chat (its outcome shows in the guide).
             if (cardAnswer && cardAnswer.intent === 'recheck') cardAnswer = null;
@@ -2961,15 +3128,26 @@
               isNew: isNewCard(cid),
               // m9 §20.3 (design v89 QuestionCards): the host marks a card whose text asks something.
               question: !!curCard.question,
+              // v113 (6.1): a report card that asks nothing and has no own action: Got it · Hide · Later.
+              plainReport: !aiCard && !curCard.question && cardOptions(curCard, curFinding).every(function (o) { return PLAIN_OPTIONS[o]; }),
               // An AI card: its title is the claim and its why the observation (the host sends text = why).
               text: aiCard ? curCard.title || curCard.text : curCard.text,
               onFocus: function () { focusCard(cid); }, onCollapse: cid === openId && canFold ? foldCards : null,
-              observation: aiCard ? aiWhy : evById[(curCard.evidenceIds || [])[0]] ? evById[curCard.evidenceIds[0]].display : curCard.why || null,
+              // Design v113 (D, L): a report card's body is the rule's own extra fact (card.observation), never the evidence
+              // line (that is in Why am I seeing this?); none: no body.
+              observation: aiCard ? aiWhy : curCard.observation || null,
               // m5 §5: the AI's note (plain text, shown as text only) and the AI tag on cards it added.
               // With the AI's opinion shown in the fix panel, its note is shown there (once).
               note: opinion ? null : cardNote, noteBy: aiLabel, aiTag: curCard.origin === 'ai',
               // m9 §21 P6 (design v100 AIFoundCards): what the AI found, with the sources it looked at.
               found: curCard.found || null,
+              // Design v112: the host's card.details (ports, Windows error codes, the device) in words.
+              details: curCard.details || null,
+              // Design v111 (review M): a check-up Optimus can't fix itself offers Show me how: the AI's guide when it wrote
+              // one, else the card's question to the AI.
+              onGuide: checkup && !fixAvail ? (curCard.aiGuide && (curCard.aiGuide.steps || []).length ? function () { showAiPanel(cid, 'guide'); }
+                : function () { showMeHow(curCard); }) : null,
+              noChoices: checkup ? null : undefined,
               ai: (curCard.fix && curCard.fix.by) || aiLabel || undefined, fix: fixPanel, fixAvailable: fixAvail || undefined,
               onFix: function () { fixAsk(cid); }, onPermissions: function () { openPermissions(id, true); },
               // m9 §20.7 (design v106 WhatsInside): a storage card's What's inside, one level at a time; read again when its plan changes.
@@ -2989,10 +3167,12 @@
               onWhy: function () { if (curCard.findingId) loadDetails(curCard.findingId); if (aiCard) loadTaskEvidence(curCard.evidenceIds, aiTask); },
               onWhyToggle: function (on) { setFocusPart(cid, 'why', on); },
               onAskFocus: function () { setFocusPart(cid, 'ask', true); }, onAskBlur: function () { if (!cardAnswer || cardAnswer.text != null || cardAnswer.failedTurn) setFocusPart(cid, 'ask', false); },
-              onLater: function () { leave(cid, 'later'); },
+              onLater: function () { laterCard(cid); },
               // An AI card has one plain Ignore (card-level; Hide on a check-up card); a finding's card offers what Ignore would hide.
               ignoreChoices: aiCard ? null : ignoreChoices(curFinding ? curFinding.ruleId : '', curCard.category),
               onIgnore: function (choice) { ignoreAs(curCard, choice); }, hideLabel: checkup ? 'Hide' : null,
+              // v114: a finding's card with its own action ends <own buttons> · Hide (menu) · Later.
+              onNo: aiCard ? null : function (choice) { ignoreAs(curCard, choice); },
               options: cardOptions(curCard, curFinding), guide: curCard.guide,
               // Every change in a card is the approval card inside it: a fix with its steps, a single change as one step
               // (preview, Defender scans, can't run, result, Undo).
@@ -3024,7 +3204,6 @@
               // A fix ask's work shows in the fix panel, not as Thinking… under the card.
               replyBusy: cardAnswer && cardAnswer.text == null && !cardAnswer.failedTurn && !cardAnswer.fix ? cardAnswer.busy || 'Thinking…' : null,
               replyCites: cardAnswer && cardAnswer.text ? (cardAnswer.citations || []).map(citeChip) : null, leaving: cardLeaving === cid, askToken: askToken.cid === cid ? askToken.n : 0, askRestore: askRestore && askRestore.cid === cid ? askRestore : null,
-              index: total - fu.pendingCount + 1 + ci, total: total,
               onOption: function (o) { onOption(curId, o); }, onAsk: function (t) { ask(curId, t); }, onCite: function (eid) { openCite(eid, aiTask); } });
           }))
           : h(ReviewComplete, { key: 'complete', className: 'ot-enter', items: reviewed,
@@ -3033,13 +3212,30 @@
         null);
     }
 
+    // Design v112 (review 1): data saved by a newer Optimus. Nothing else starts; the files are left alone.
+    if (newerHold || (bstate !== 'ready' && bdetail === 'needs_update' && OT.newerData(breason))) return h(OT.NewerDataScreen, { className: cx('ot-flow', p.className),
+      onGetNewest: function () { window.open(OT.UPDATE_URL, '_blank', 'noopener'); }, onClose: function () { window.close(); },
+      // F-6: the shell asks with Windows' own Yes/No box, then moves the data set aside (nothing is deleted).
+      onSetAside: function () {
+        setNewerHold(true);
+        return backend.call('shell.setNewerDataAside', {}).then(function (r) {
+          if (r && r.movedAside) later(function () { setNewerHold(false); }, 1500);
+          else if (r && r.reason === 'declined') setNewerHold(false);
+          return r;
+        }, function (err) { return { movedAside: false, reason: 'unavailable', error: err && err.code }; });
+      },
+      onCancel: function () { setNewerHold(false); },
+      onRetry: function () { setNewerHold(false); backend.call('shell.retryBackend', {}).catch(function () {}); } });
     return h('div', { className: cx('ot-flow', p.className) },
       // The sea pauses while the full-screen report covers it.
       h(WaveBackground, { speed: wave.speed, words: wave.words, paused: !!sheet && !toLogin }),
       // The top row is the page's first row (inside the scroller): it scrolls with the page, never fixed over content.
       h('div', { className: cx('ot-flow-stage', id === 'login' || id === PERM_STAGE ? 'is-login' : null, signedIn && 'has-top') },
         signedIn && h('div', { className: cx('ot-flow-top', toLogin ? 'ot-sink' : 'ot-enter') },
-        problems.menu(),
+        problems.menu(topTools),
+        // D-320: under 640 px the menus a tool in the logo menu opens drop under the logo.
+        toolsInMenu && h('div', { className: 'ot-topmenus' }, toolMenus('ot-appmenu-btn')),
+        id === 'main' && toolAway && !toolsInMenu && toolwrap(true),
         // M1 makes no AI connection, so the pill never says Connected.
         // Status only as the backend reports it (provider.list / provider.connect / pairing events).
         // A paired native client working on an active task is the live connection, whatever the chooser says.

@@ -44,7 +44,10 @@ internal sealed class MainForm : Form
             clients: _clients,
             images: new ImageSave(new WinFormsSaveImagePrompt(this)),
             retryBackend: backend.RetryNow,
-            reveals: reveals);
+            reveals: reveals,
+            setNewerDataAside: backend.SetNewerDataAside,
+            newerDataRefused: () => backend.NewerDataRefused,
+            confirm: new WinFormsNativeConfirm(this));
 
         Text = "Optimus";
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); // the gear .ico set as ApplicationIcon
@@ -279,7 +282,7 @@ internal sealed class MainForm : Form
     private void PostBackendState(BackendState state, JsonNode? detail)
     {
         if (!_documentReady) return; // Sent on NavigationCompleted instead.
-        Post(BridgeMessages.Backend(BackendConnection.StateName(state), detail));
+        Post(BridgeMessages.Backend(BackendConnection.StateName(state), detail, _backend.StartupReason));
     }
 
     private void Post(string json)

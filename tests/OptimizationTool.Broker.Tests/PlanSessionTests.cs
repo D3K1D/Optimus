@@ -430,7 +430,8 @@ public sealed class PlanSessionTests
             (BrokerPlanLineKind.Explanation, "You approved this plan in Optimus. Windows asked for permission because some steps need administrator rights."),
             (BrokerPlanLineKind.Notice, BrokerPlanView.RestorePointLine),
             (BrokerPlanLineKind.StepName, "1. Pause printing"), (BrokerPlanLineKind.What, "Stops the print spooler."),
-            (BrokerPlanLineKind.Badges, string.Join(" · ", BrokerPlanView.AdminMarker, StepBadgeWords.UndoWord("yes"), StepBadgeWords.GreyWord(StepTags.Service))),
+            // S-36: a command step's undo is the AI's claim (no AI named in the frame: "AI").
+            (BrokerPlanLineKind.Badges, string.Join(" · ", BrokerPlanView.AdminMarker, "AI says it can be undone", StepBadgeWords.GreyWord(StepTags.Service))),
             (BrokerPlanLineKind.Command, PlanKit.StopSpooler),
             (BrokerPlanLineKind.StepName, "2. Show the network"),
             (BrokerPlanLineKind.Badges, string.Join(" · ", BrokerPlanView.UserMarker, StepBadgeWords.UndoWord("none"))),
@@ -444,6 +445,30 @@ public sealed class PlanSessionTests
         ], lines.Select(l => (l.Kind, l.Text)));
         // The red words are drawn red, the marker and the rest are not.
         Assert.Equal([false, true, false, false], view.Steps[2].Badges.Select(b => b.Red));
+    }
+
+    /// <summary>S-36: the window words a command step's undo as the AI's claim, as the page does (S-7); a ready-made change keeps "Can undo".</summary>
+    [Fact]
+    public void The_window_says_the_AI_claims_a_command_step_can_be_undone()
+    {
+        var plan = PlanKit.Plan(steps: [PlanKit.Admin1, PlanKit.Change4]) with { Ai = "Claude" };
+        var parsed = BrokerPlanRequest.Parse(plan.ToJson());
+        Assert.NotNull(parsed);
+        Assert.Equal("Claude", parsed!.Ai);
+        var view = BrokerPlanView.Build(parsed, new Dictionary<int, IReadOnlyList<string>>());
+        Assert.Contains("Claude says it can be undone", view.Steps[0].Badges.Select(b => b.Text));
+        Assert.DoesNotContain("Can undo", view.Steps[0].Badges.Select(b => b.Text));
+        Assert.Contains("Can undo", view.Steps[1].Badges.Select(b => b.Text));
+        // Only a short plain name is shown; anything else makes the frame malformed.
+        foreach (var bad in new[] { "Claude\nRun", "", new string('a', 41), "<b>x</b>" })
+        {
+            var json = plan.ToJson();
+            json["ai"] = bad;
+            Assert.Null(BrokerPlanRequest.Parse(json));
+        }
+        var none = plan.ToJson();
+        none["ai"] = null;
+        Assert.Null(BrokerPlanRequest.Parse(none)!.Ai);
     }
 
     [Fact]

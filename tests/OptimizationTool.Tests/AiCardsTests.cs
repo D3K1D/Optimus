@@ -161,6 +161,12 @@ public sealed class AiCardsTests
             Assert.Equal("invalid_arguments", (await Tool(host, taskId, "guide_card", Guide(new JsonObject { ["text"] = "Open it", ["open"] = bad })))["error"].Str("code"));
         Assert.Equal("invalid_arguments", (await Tool(host, taskId, "guide_card", Guide([.. Enumerable.Range(0, 9).Select(i => new JsonObject { ["text"] = "s" })])))["error"].Str("code"));
         Assert.Equal("invalid_arguments", (await Tool(host, taskId, "guide_card", Guide()))["error"].Str("code"));
+        // S-9: no approval here, so nothing to run: a command line or web address in the text is refused, pointing to propose_fix.
+        var run = await Tool(host, taskId, "guide_card", Guide(new JsonObject { ["text"] = "Press Win+R", ["detail"] = "Paste pwsh -NoProfile and press Enter." }));
+        Assert.Equal("invalid_arguments", run["error"].Str("code"));
+        Assert.Contains("propose_fix", run.ToJsonString(), StringComparison.Ordinal);
+        Assert.Equal("invalid_arguments", (await Tool(host, taskId, "explain_card", new JsonObject { ["cardRef"] = Ref(cardId), ["text"] = "See https://example.test/x." }))["error"].Str("code"));
+        Assert.Equal("invalid_arguments", (await Tool(host, taskId, "add_card", new JsonObject { ["title"] = "Fix it", ["why"] = "Run cmd /c ver", ["category"] = "diagnostics" }))["error"].Str("code"));
         Assert.Equal("guided", (await Tool(host, taskId, "guide_card", Guide(
             new JsonObject { ["text"] = "Open Device Manager.", ["open"] = "device_manager" },
             new JsonObject { ["text"] = "Open power settings.", ["open"] = "ms-settings:powersleep", ["detail"] = "If there is none, skip." },

@@ -146,7 +146,20 @@ internal sealed class UptimeLongRule : IRule
             Card: new CardDraft(
                 $"Windows hasn’t restarted in {Math.Floor(days):0} days. Would you like to restart when it suits you?",
                 RuleKit.Options,
-                ["Save your work.", "Open Start › Power › Restart."]),
+                ["Save your work.", "Open Start › Power › Restart."]) { Observation = RestartObservation(up, seconds, global::System.Globalization.CultureInfo.CurrentUICulture, TimeZoneInfo.Local) },
             Counterevidence: ["Shut down with Fast startup doesn’t reset this; Restart does."]));
+    }
+
+    /// <summary>
+    /// Design v114 (card bodies): "Last restart: &lt;date&gt;." The restart is the uptime fact's own time minus the uptime, as a
+    /// local date in Windows' display language (the host's CurrentUICulture, the language the shell gives the page). Null when
+    /// the fact's time can't be read.
+    /// </summary>
+    internal static string? RestartObservation(EvidenceItem up, double seconds, global::System.Globalization.CultureInfo culture, TimeZoneInfo zone)
+    {
+        if (!DateTimeOffset.TryParse(up.ObservedAt, global::System.Globalization.CultureInfo.InvariantCulture,
+                global::System.Globalization.DateTimeStyles.AssumeUniversal, out var at) || seconds < 0) return null;
+        var restart = TimeZoneInfo.ConvertTime(at - TimeSpan.FromSeconds(seconds), zone);
+        return "Last restart: " + restart.ToString("d", culture) + ".";
     }
 }

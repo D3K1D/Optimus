@@ -264,6 +264,24 @@ public class BackendBridgeTests
     }
 
     [Fact]
+    public async Task Setting_newer_data_aside_is_shell_handled_takes_no_params_and_returns_the_shells_answer()
+    {
+        var calls = 0;
+        var dispatcher = new BridgeDispatcher(new BridgeRouter(), new ThrowingBackend(), AppLog.Disabled,
+            setNewerDataAside: () => { calls++; return new JsonObject { ["movedAside"] = true }; }, confirm: new NativeConfirmTests.FakeConfirm(true), newerDataRefused: () => true);
+        var ok = JsonNode.Parse((await dispatcher.HandleAsync("""{"type":"rpc","id":1,"method":"shell.setNewerDataAside","params":{}}""", Doc, true, default))!)!;
+        Assert.Equal("""{"movedAside":true}""", ok["result"]!.ToJsonString());
+        var bad = JsonNode.Parse((await dispatcher.HandleAsync("""{"type":"rpc","id":2,"method":"shell.setNewerDataAside","params":{"path":"C:\\x"}}""", Doc, true, default))!)!;
+        Assert.Equal(-32602, bad["error"]!["code"]!.GetValue<int>());
+        Assert.Equal(1, calls);
+        var none = new BridgeDispatcher(new BridgeRouter(), new ThrowingBackend(), AppLog.Disabled);
+        var off = JsonNode.Parse((await none.HandleAsync("""{"type":"rpc","id":3,"method":"shell.setNewerDataAside","params":{}}""", Doc, true, default))!)!;
+        Assert.Equal("unavailable", off["error"]!["data"]!["reason"]!.GetValue<string>());
+        Assert.Contains(BackendConnection.SetNewerDataAsideMethod, (IReadOnlySet<string>)BridgeRouter.ShellMethods);
+        Assert.DoesNotContain(BackendConnection.SetNewerDataAsideMethod, (IReadOnlySet<string>)BridgeRouter.DesktopMethods);
+    }
+
+    [Fact]
     public void AdministratorChecks_DesktopMethods_AreForwardedToTheBackend()
     {
         foreach (var method in new[] { "checks.approve", "checks.decline", "checks.list" }) // m9 §17.2
@@ -306,7 +324,7 @@ public class BackendBridgeTests
     [Fact]
     public void Options_parse_known_args_and_reject_unknown()
     {
-        var o = DesktopOptions.Parse(["--ui-dir", @"C:\x\ui", "--fixture-speed", "fast", "--dev-allow-any-host", "--pipe-name", "p.1"]);
+        var o = DesktopOptions.Parse(["--ui-dir", @"C:\x\ui", "--fixture-speed", "fast", "--dev-allow-any-host", "--pipe-name", "p.1"], release: false);
         Assert.Equal(@"C:\x\ui", o.UiDir);
         Assert.True(o.DevAllowAnyHost);
         Assert.Equal("p.1", o.PipeName);
@@ -314,6 +332,25 @@ public class BackendBridgeTests
         Assert.Throws<ArgumentException>(() => DesktopOptions.Parse(["--nope"]));
         Assert.Throws<ArgumentException>(() => DesktopOptions.Parse(["--fixture-speed"]));
         Assert.Throws<ArgumentException>(() => DesktopOptions.Parse(["--fixture-speed", "a b"]));
+    }
+
+    [Fact]
+    public void S11_Release_parsing_refuses_the_development_flags()
+    {
+        Assert.Throws<ArgumentException>(() => DesktopOptions.Parse(["--dev-allow-any-host"], release: true));
+        Assert.Throws<ArgumentException>(() => DesktopOptions.Parse(["--ui-dir", @"\\host\share\ui"], release: true));
+        Assert.Throws<ArgumentException>(() => DesktopOptions.Parse(["--ui-dir", "//host/share/ui"], release: true));
+        Assert.Throws<ArgumentException>(() => DesktopOptions.Parse(["--ui-dir", @"\\?\UNC\host\share\ui"], release: true));
+        // A local folder still works in Release; Debug keeps every development flag.
+        var local = Path.Combine(Path.GetTempPath(), "optimus-ui-test");
+        Assert.Equal(Path.GetFullPath(local), DesktopOptions.Parse(["--ui-dir", local], release: true).UiDir);
+        Assert.True(DesktopOptions.Parse(["--dev-allow-any-host"], release: false).DevAllowAnyHost);
+        Assert.Equal(@"\\host\share\ui", DesktopOptions.Parse(["--ui-dir", @"\\host\share\ui"], release: false).UiDir);
+#if DEBUG
+        Assert.False(DesktopOptions.ReleaseBuild);
+#else
+        Assert.True(DesktopOptions.ReleaseBuild);
+#endif
     }
 
     [Fact]

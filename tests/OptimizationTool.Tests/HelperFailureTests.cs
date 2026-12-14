@@ -29,7 +29,7 @@ public partial class HelperFailureTests
     }
 
     /// <summary>One launch of the fake helper: UAC cancelled, Windows refused, never connects, or connects and runs a script; then exits with Exit.</summary>
-    internal sealed record Launch(bool Cancel = false, bool Refused = false, bool Connects = true, int? Exit = BrokerExit.NothingWritten, bool Stays = true,
+    internal sealed record Launch(bool Cancel = false, bool Refused = false, string? Error = null, bool Connects = true, int? Exit = BrokerExit.NothingWritten, bool Stays = true,
         Func<NamedPipeClientStream, string, Task>? Script = null);
 
     internal sealed class Helper(Func<int, Launch> next) : IBrokerLauncher
@@ -41,7 +41,7 @@ public partial class HelperFailureTests
         {
             var l = next(Interlocked.Increment(ref Launches));
             if (l.Cancel) return new BrokerLaunch(false, true, 0);
-            if (l.Refused) return new BrokerLaunch(false, false, 0, "5");
+            if (l.Refused) return new BrokerLaunch(false, false, 0, l.Error ?? "5");
             var parts = arguments.Split(' ');
             var process = new FakeProcess(l.Exit);
             if (!l.Connects)
@@ -95,6 +95,7 @@ public partial class HelperFailureTests
         "unverified_host" => (new Launch(Exit: BrokerExit.ServerMismatch, Script: ReadsThenDrops), "server_mismatch", false),
         "journal" => (new Launch(Script: Refuses("journal_failed")), "journal_failed", false),
         "windows" => (new Launch(Refused: true), "broker_not_started", false),
+        "untrusted_folder" => (new Launch(Refused: true, Error: ShellExecuteLauncher.UntrustedFolder), "untrusted_folder", false),
         "uac" => (new Launch(Cancel: true), "uac_cancelled", false),
         "window_cancel" => (new Launch(Script: Refuses("broker_cancelled", "declined")), "broker_cancelled", false),
         "other_account" => (new Launch(Script: Refuses("different_admin")), "different_admin", false),
@@ -110,6 +111,7 @@ public partial class HelperFailureTests
     [InlineData("unverified_host", "helperMissing")]
     [InlineData("journal", "helperMissing")]
     [InlineData("windows", "windowsBlocked")]
+    [InlineData("untrusted_folder", "helperMissing")]
     [InlineData("uac", "promptDeclined")]
     [InlineData("window_cancel", "cancelled")]
     [InlineData("other_account", "otherAccount")]
@@ -137,6 +139,9 @@ public partial class HelperFailureTests
         var declined = kind is "uac" or "window_cancel";
         Assert.Equal("failed", op.Str("state"));
         Assert.Equal((code, adminCase), (op["error"].Str("code"), op["error"].Str("adminCase")));
+        // Design v113 item 5: a helper in a folder other programs can change has its own words (keyed by the code).
+        if (kind == "untrusted_folder")
+            Assert.Contains("Optimus can’t use administrator rights from this copy. Install it with the Optimus installer.", op.ToJsonString(new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
         var after = await c.Call("action.get", new JsonObject { ["planId"] = plan.Str("planId") });
         Assert.Equal(declined ? "declined" : "failed", after.Str("status"));
         Assert.Equal((code, adminCase), (after["ineligible"].Str("code"), after["ineligible"].Str("adminCase")));
@@ -262,7 +267,7 @@ public partial class HelperFailureTests
         string[] codes =
         [
             // host (BrokerElevation)
-            "bad_request", "action_not_allowed", "broker_missing", "nonce_reuse", "uac_cancelled", "broker_not_started", "broker_timeout", "broker_mismatch",
+            "bad_request", "action_not_allowed", "broker_missing", "nonce_reuse", "uac_cancelled", "untrusted_folder", "broker_not_started", "broker_timeout", "broker_mismatch",
             "different_admin", "server_mismatch", "session_mismatch", "broker_exited", "helper_busy", "bad_response", "interrupted", "malformed", "stopped",
             "not_admitted", "admin_unavailable",
             // broker (sessions, scripts, reads)

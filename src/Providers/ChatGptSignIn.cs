@@ -178,7 +178,7 @@ public sealed class ChatGptSignIn : IProviderSignIn
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(Options.SignInTimeout);
-        var callbackTask = listener.WaitAsync(timeout.Token);
+        var callbackTask = listener.WaitAsync(state, timeout.Token);
         // The browser is launched beside the wait, not before it: a shell launch that is slow to return (ShellExecute
         // on its own STA thread) must never hold back a callback that has already arrived. A refusal still ends the
         // sign-in at once, unless the callback won the race.
@@ -623,13 +623,15 @@ public sealed class ChatGptSignIn : IProviderSignIn
         return Convert.FromBase64String(b + new string('=', (4 - b.Length % 4) % 4));
     }
 
-    static bool FixedEquals(string a, string b) =>
+    internal static bool FixedEquals(string a, string b) =>
         CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(a), Encoding.UTF8.GetBytes(b));
 }
 
 /// <summary>
 /// One-shot loopback HTTP listener on 127.0.0.1 with an OS-assigned port. Answers the first GET to
-/// /auth/callback with a tiny static page and returns its query; other paths get 404. Bound only while in use.
+/// /auth/callback that carries this attempt's state with a tiny static page and returns its query; a callback with any
+/// other state (or none) gets 400 and the wait goes on (S-18: a local process or a web page probing loopback ports
+/// can't end the sign-in); other paths get 404. Bound only while in use.
 /// Each connection is read on its own: a browser's idle pre-opened socket, an HTTPS-upgrade attempt or any other
 /// connection that sends nothing can never hold back the real callback on another socket (it used to, 10 s each).
 /// (A raw TcpListener rather than HttpListener: http.sys URL ACLs would otherwise be needed for 127.0.0.1.)
@@ -658,7 +660,7 @@ internal sealed class LoopbackCallback : IDisposable
 
     const string Page = "<!doctype html><meta charset=utf-8><title>Optimus</title><p style=\"font:16px system-ui;margin:40px\">You can close this tab.</p>";
 
-    public async Task<IReadOnlyDictionary<string, string>> WaitAsync(CancellationToken ct)
+    public async Task<IReadOnlyDictionary<string, string>> WaitAsync(string expectedState, CancellationToken ct)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, _closed.Token);
         var done = new TaskCompletionSource<IReadOnlyDictionary<string, string>>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -683,7 +685,7 @@ internal sealed class LoopbackCallback : IDisposable
                 }
                 open.RemoveAll(t => t.IsCompleted);
                 if (open.Count >= MaxOpenConnections) { client.Dispose(); continue; }
-                open.Add(ServeAsync(client, done, stop.Token));
+                open.Add(ServeAsync(client, expectedState, done, stop.Token));
             }
         }
         finally
@@ -694,8 +696,9 @@ internal sealed class LoopbackCallback : IDisposable
         }
     }
 
-    /// <summary>Reads one connection: answers it, and completes <paramref name="done"/> when it is the callback. Never throws.</summary>
-    static async Task ServeAsync(TcpClient client, TaskCompletionSource<IReadOnlyDictionary<string, string>> done, CancellationToken ct)
+    /// <summary>Reads one connection: answers it, and completes <paramref name="done"/> when it is the callback with
+    /// <paramref name="expectedState"/>. Never throws.</summary>
+    static async Task ServeAsync(TcpClient client, string expectedState, TaskCompletionSource<IReadOnlyDictionary<string, string>> done, CancellationToken ct)
     {
         try
         {
@@ -711,9 +714,15 @@ internal sealed class LoopbackCallback : IDisposable
                     await WriteAsync(stream, "404 Not Found", "", ct).ConfigureAwait(false);
                     return;
                 }
-                await WriteAsync(stream, "200 OK", Page, ct).ConfigureAwait(false);
                 var q = target.IndexOf('?');
-                done.TrySetResult(ParseQuery(q < 0 ? "" : target[(q + 1)..])); // the first callback wins
+                var query = ParseQuery(q < 0 ? "" : target[(q + 1)..]);
+                if (!query.TryGetValue("state", out var state) || !ChatGptSignIn.FixedEquals(state, expectedState))
+                {
+                    await WriteAsync(stream, "400 Bad Request", "", ct).ConfigureAwait(false);
+                    return;
+                }
+                await WriteAsync(stream, "200 OK", Page, ct).ConfigureAwait(false);
+                done.TrySetResult(query); // the first callback with this attempt's state wins
             }
         }
         catch (Exception e) when (e is OperationCanceledException or IOException or SocketException or ObjectDisposedException)

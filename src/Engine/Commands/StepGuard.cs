@@ -27,7 +27,7 @@ namespace OptimizationTool.Engine.Commands;
 public sealed class StepGuard : IStepGuard
 {
     /// <summary>The rules' version; the approval hash covers it. Bump it whenever a rule changes.</summary>
-    public const string CurrentVersion = "sg-3.5";
+    public const string CurrentVersion = "sg-3.9";
 
     /// <summary>Longer command text is refused (a plan step, not a script file).</summary>
     public const int MaxTextLength = 65_536;
@@ -107,6 +107,14 @@ public static class StepReasons
     public const string NestedShell = "nested_shell";
     /// <summary>Aliases or default parameter values redefined in the step.</summary>
     public const string Alias = "alias";
+    /// <summary>S-1: a program given as an address (<c>msiexec /i https://…</c>), or a cmdlet that installs code from a
+    /// gallery or a package (<c>Install-Module</c>, <c>Add-AppxPackage</c>): code fetched and run that no check here can see.</summary>
+    public const string RemoteProgram = "remote_program";
+    /// <summary>S-2: a command Windows starts on its own later: a value under a Run or RunOnce key (or Winlogon's Shell,
+    /// an IFEO Debugger), or a file put in a Startup folder.</summary>
+    public const string Autostart = "autostart";
+    /// <summary>S-1: a cmdlet with a changing verb (Set, New, Remove, Install, …) that no rule of the guard knows.</summary>
+    public const string UnknownChange = "unknown_change";
     /// <summary>The guard itself failed (a bug): fail closed.</summary>
     public const string Internal = "internal";
 }
@@ -305,7 +313,17 @@ internal sealed partial class StepGuardWalk
     {
         if (path is null || !counting) return;
         var p = path.Trim().Trim('"');
-        if (p.Length == 0 || Regex.IsMatch(p, "^[A-Za-z][A-Za-z0-9+.-]+:(?![\\\\/])", RegexOptions.CultureInvariant)) return;
+        if (p.Length == 0) return;
+        // S-1: a program given as an address (https://, http://, ftp://, file://) is fetched when it starts. No file on this
+        // PC can be checked, so it is a download and danger, as mshta https: and regsvr32 …http are.
+        if (RemoteAddress.IsMatch(p))
+        {
+            tags.Add(StepTags.Program);
+            tags.Add(StepTags.Download);
+            Danger(StepReasons.RemoteProgram);
+            return;
+        }
+        if (Regex.IsMatch(p, "^[A-Za-z][A-Za-z0-9+.-]+:(?![\\\\/])", RegexOptions.CultureInvariant)) return;
         var mark = optional ? StepProgramPath.Optional.ToString() : "";
         var g = paths.Normalize(p, cwd);
         switch (g.Kind)
@@ -326,6 +344,10 @@ internal sealed partial class StepGuardWalk
                 break;
         }
     }
+
+    /// <summary>A <c>scheme://</c> address, its slashes either way round (a resolved name turns them into backslashes). The
+    /// scheme has two letters at least, so a drive letter (<c>C:\\</c>) is never one.</summary>
+    internal static readonly Regex RemoteAddress = new(@"^[A-Za-z][A-Za-z0-9+.-]+:[\\/]{2}", RegexOptions.CultureInvariant);
 
     /// <summary>
     /// §21 final R item 5: a bare command name without an extension that the guard reads as a cmdlet or can't place
@@ -635,7 +657,12 @@ internal sealed partial class StepGuardWalk
                     break;
                 case PsFileRedirection f:
                     if (f.Location is null) Danger(StepReasons.NotShown);
-                    else Node(f.Location, s);
+                    else
+                    {
+                        Node(f.Location, s);
+                        // S-2: the file a > or >> writes is a write target like Set-Content's.
+                        if (Fold(f.Location, s) is { } written) foreach (var v in written) RedirectTarget(v, f.Append);
+                    }
                     break;
                 case PsMember m:
                     Node(m.Target, s);

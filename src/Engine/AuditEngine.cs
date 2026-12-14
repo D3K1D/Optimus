@@ -57,6 +57,8 @@ public sealed class AuditEngine : IAsyncDisposable
         "scan.start", "scan.get", "scan.cancel", "scan.skipCollector", "report.get", "report.list", "report.compare",
         "evidence.get", "finding.get", "finding.setDisposition", "finding.clearDisposition",
         "followup.get", "followup.respond", "followup.front", "events.read",
+        // UI review E/P: the snoozed cards of a report, and bringing one back.
+        "followup.snoozed", "followup.unsnooze",
         "provider.list", "provider.setKey", "provider.setClient", "provider.connect", "provider.disconnect",
         "agent.start", "agent.get", "agent.active", "agent.ask", "agent.stop", "agent.cancel", "agent.approvePairing",
         // m9 §21 phase 1: Stop on a free command the AI is running (the command trail).
@@ -186,6 +188,8 @@ public sealed class AuditEngine : IAsyncDisposable
             "followup.get" => _followups.Get(P.Req(p, "reportId", 64)),
             "followup.respond" => _followups.Respond(p),
             "followup.front" => _followups.Front(p),
+            "followup.snoozed" => _followups.Snoozed(p),
+            "followup.unsnooze" => _followups.Unsnooze(p),
             "events.read" => _events.Read(p),
             "provider.list" => Agent.ListProviders(),
             "provider.setKey" => await Agent.SetKeyAsync(p).ConfigureAwait(false),

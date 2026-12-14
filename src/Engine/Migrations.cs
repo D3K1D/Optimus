@@ -3,12 +3,16 @@ using Microsoft.Data.Sqlite;
 namespace OptimizationTool.Engine;
 
 /// <summary>
-/// The data folder's database was migrated by a newer build: this build must not open it (the host exits with
-/// <c>HostExitCodes.NeedsUpdate</c> and the shell asks the user to update).
+/// The data folder's database was migrated by a newer build: this build must not open it, move it aside or migrate
+/// it. The host exits with <c>HostExitCodes.NeedsUpdate</c> and leaves a <c>StartupRefusal</c> with <see cref="Code"/>,
+/// the file's version (<see cref="Found"/>) and this build's (<see cref="Supported"/>); the shell asks the user to update.
 /// </summary>
 public sealed class DataTooNewException(int found, int supported)
     : InvalidOperationException($"Database schema v{found} is newer than this build supports (v{supported}).")
 {
+    /// <summary>The stable code the host and the page use for this refusal.</summary>
+    public const string Code = "data_newer_than_app";
+
     public int Found { get; } = found;
     public int Supported { get; } = supported;
 }

@@ -42,22 +42,23 @@ internal sealed class SignatureChecker : IDisposable
         return info;
     }
 
+    /// <summary>
+    /// S-3: the check made through an open handle (never cached): WinVerifyTrust reads the file from
+    /// <paramref name="file"/> (<c>WINTRUST_FILE_INFO.hFile</c>), and the catalog hash is computed from it too, so the bytes
+    /// checked are the held file's, whatever the path would lead to now. <paramref name="path"/> names it for WinVerifyTrust.
+    /// </summary>
+    public SignatureInfo CheckHandle(string path, SafeFileHandle file)
+    {
+        try { return Classify(VerifyFile(path, out var signer, file), signer, path, file); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return SignatureInfo.Unknown; }
+    }
+
     private SignatureInfo CheckUncached(string path)
     {
         try
         {
             if (!File.Exists(path)) return SignatureInfo.NotFound;
-            var embedded = VerifyFile(path, out var signer);
-            if (embedded == 0) return new("valid", signer, false);
-            if (embedded is not (TRUST_E_NOSIGNATURE or TRUST_E_SUBJECT_FORM_UNKNOWN or TRUST_E_PROVIDER_UNKNOWN))
-                return new("invalid", signer, false);
-            var cat = VerifyCatalog(path, out signer);
-            return cat switch
-            {
-                null => new("unsigned", null, false),
-                0 => new("valid", signer, true),
-                _ => new("invalid", signer, true),
-            };
+            return Classify(VerifyFile(path, out var signer), signer, path, null);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -65,10 +66,27 @@ internal sealed class SignatureChecker : IDisposable
         }
     }
 
-    private static int VerifyFile(string path, out string? signer)
+    private SignatureInfo Classify(int embedded, string? signer, string path, SafeFileHandle? file)
+    {
+        if (embedded == 0) return new("valid", signer, false);
+        if (embedded is not (TRUST_E_NOSIGNATURE or TRUST_E_SUBJECT_FORM_UNKNOWN or TRUST_E_PROVIDER_UNKNOWN))
+            return new("invalid", signer, false);
+        var cat = VerifyCatalog(path, out signer, file);
+        return cat switch
+        {
+            null => new("unsigned", null, false),
+            0 => new("valid", signer, true),
+            _ => new("invalid", signer, true),
+        };
+    }
+
+    private static int VerifyFile(string path, out string? signer, SafeFileHandle? file = null)
     {
         var pathPtr = Marshal.StringToHGlobalUni(path);
-        var fileInfo = new Native.WINTRUST_FILE_INFO { cbStruct = (uint)Marshal.SizeOf<Native.WINTRUST_FILE_INFO>(), pcwszFilePath = pathPtr };
+        var fileInfo = new Native.WINTRUST_FILE_INFO
+        {
+            cbStruct = (uint)Marshal.SizeOf<Native.WINTRUST_FILE_INFO>(), pcwszFilePath = pathPtr, hFile = file?.DangerousGetHandle() ?? IntPtr.Zero,
+        };
         var infoPtr = Marshal.AllocHGlobal(Marshal.SizeOf<Native.WINTRUST_FILE_INFO>());
         try
         {
@@ -83,15 +101,16 @@ internal sealed class SignatureChecker : IDisposable
     }
 
     /// <summary>null when no catalog lists the file; otherwise the WinVerifyTrust result.</summary>
-    private int? VerifyCatalog(string path, out string? signer)
+    private int? VerifyCatalog(string path, out string? signer, SafeFileHandle? file = null)
     {
         signer = null;
         EnsureCatAdmin();
-        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var fs = file is null ? new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete) : null;
+        var handle = file ?? fs!.SafeFileHandle;
         foreach (var admin in new[] { _catAdmin256, _catAdmin1 })
         {
             if (admin == IntPtr.Zero) continue;
-            var hash = Hash(admin, fs.SafeFileHandle);
+            var hash = Hash(admin, handle);
             if (hash is null) continue;
             var catInfo = Native.CryptCATAdminEnumCatalogFromHash(admin, hash, (uint)hash.Length, 0, IntPtr.Zero);
             if (catInfo == IntPtr.Zero) continue;

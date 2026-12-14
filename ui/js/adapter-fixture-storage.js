@@ -131,7 +131,10 @@
       var shown = rows.slice(0, MAX_ITEMS), rest = rows.slice(MAX_ITEMS);
       var sum = function (list) { return list.reduce(function (t, r) { return t + (r.bytes || 0); }, 0); };
       var counting = rows.some(function (r) { return r.counting; });
-      var out = { reportId: reportId, cardId: cardId, node: node, total: sum(rows), counting: counting, items: shown,
+      // As the host: one state for the level; no figure (null) when there is nothing to measure or nothing found yet.
+      var state = node === null && !rows.length ? 'none' : counting ? 'counting' : rows.some(function (r) { return r.atLeast; }) ? 'partial' : 'complete';
+      var total = state === 'none' || (counting && !sum(rows)) ? null : sum(rows);
+      var out = { reportId: reportId, cardId: cardId, node: node, state: state, total: total, counting: counting, items: shown,
         more: rest.length ? { count: rest.length, bytes: sum(rest) } : null };
       if (counting) out.retryAfterMs = RETRY_MS;
       return out;

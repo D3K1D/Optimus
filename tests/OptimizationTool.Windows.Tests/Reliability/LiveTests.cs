@@ -1,6 +1,8 @@
 using System.Diagnostics;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using OptimizationTool.Engine;
+using OptimizationTool.Engine.Agent;
 using OptimizationTool.Windows.Reliability;
 using Xunit.Abstractions;
 
@@ -33,7 +35,18 @@ public class LiveTests(ITestOutputHelper output)
             Assert.Contains(f.Quality, new[] { "measured", "reported", "estimated", "unavailable" });
             Assert.False(string.IsNullOrWhiteSpace(f.Display));
             Assert.DoesNotContain(":\\", f.Display);
-            Assert.DoesNotContain(":\\\\", f.Value.ToJsonString());
+            // S-23: an installed app's evidence keeps a local-only "uninstall" field (its uninstall command, install folder
+            // and product code, which can hold the profile path). It never leaves the engine: ScanInventory.WithoutLocalFields
+            // drops it wherever evidence goes out, and the AI projector lists its fields. So the path check applies to the
+            // value as it leaves, and to what the AI would get.
+            var outbound = ScanInventory.WithoutLocalFields(new JsonObject
+            {
+                ["collectorId"] = c.Id, ["subject"] = f.Subject, ["value"] = f.Value.DeepClone(),
+            })!["value"]!;
+            Assert.DoesNotContain(":\\\\", outbound.ToJsonString());
+            var item = new EvidenceItem(Ids.Evidence("scan-live", c.Id, f.Subject), f.Subject, c.Id, c.Category, f.Value.DeepClone(), f.Display, DateTimeOffset.UtcNow.ToString("o"));
+            if (EvidenceProjection.Project(item, new AliasMap(), new ShareOptions(true)) is { } projected)
+                Assert.DoesNotContain(":\\\\", projected.Value.ToJsonString());
         }
         if (r.Coverage.Status == "complete" && id.StartsWith("win.events.", StringComparison.Ordinal))
             Assert.Contains(r.Facts, f => f.Subject.EndsWith(".coverage", StringComparison.Ordinal));

@@ -298,7 +298,7 @@ internal sealed class FirewallProjector : Projector
         var managed = o.Bool("managedByPolicy", v["managedByPolicy"]);
         o.Enum("policyOwner", v["policyOwner"], "group_policy", "local");
         var state = enabled == true ? "on" : enabled == false ? "off" : "unknown";
-        return new(subject, $"The {profile} firewall profile is {state}{(active == true ? " and in use now" : "")}.{(managed == true ? " It is set by policy." : "")}");
+        return new(subject, $"The {profile} firewall profile is {state}{(active == true ? " and in use now" : "")}.{(managed == true ? " Your organisation’s settings control this." : "")}");
     }
 }
 

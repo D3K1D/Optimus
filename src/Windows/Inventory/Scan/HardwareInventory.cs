@@ -73,6 +73,7 @@ internal sealed class HardwareInventoryCollector(Func<CancellationToken, Hardwar
             if (board is not null)
                 items.Add(InventoryKit.Item(("kind", "board"), ("name", board), ("publisher", C(fw.Str("BaseBoardManufacturer"), 60)), ("version", V(fw.Str("BaseBoardVersion"))), Src(true)));
             model = board ?? systemName;
+            // The SMBIOS BIOS version, as read (letters included); see HardwareCollector.ReadFirmware.
             var biosVersion = V(fw.Str("BIOSVersion"));
             if (biosVersion is not null || C(fw.Str("BIOSVendor")) is not null)
                 items.Add(InventoryKit.Item(("kind", "firmware"), ("name", model is null ? "BIOS" : model + " BIOS"), ("publisher", C(fw.Str("BIOSVendor"), 60)),

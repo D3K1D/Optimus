@@ -353,7 +353,7 @@ internal static class CheckupPolicy
             if (node is not JsonObject o) { bad++; continue; }
             if (Str(o["about"]) is not { } about || !byId.TryGetValue(about, out var entry)) { notSent++; continue; }
             var kind = Str(o["kind"]);
-            var title = ResearchPolicy.CleanText(Str(o["title"]), MaxTitle);
+            var title = Title(Str(o["title"]));
             if (kind is null || !Kinds.Contains(kind) || title is null) { bad++; continue; }
             var what = ResearchPolicy.CleanText(Str(o["what"]), MaxWhat) ?? title;
             var picked = new List<ObservedSource>();
@@ -365,6 +365,25 @@ internal static class CheckupPolicy
         }
         return (kept, new Dropped(notSent, noSource, bad, over));
     }
+
+    /// <summary>
+    /// Design v113 6.7: a check-up card's title as plain text, at most <see cref="MaxTitle"/> characters. Longer: it ends at
+    /// the last sentence end within the cap that leaves at least 40 characters, else at the last whole word within 99
+    /// characters plus "…". Never mid-word: a title with no space to cut at is not kept (null). The summary is unchanged.
+    /// </summary>
+    internal static string? Title(string? raw)
+    {
+        var s = ResearchPolicy.CleanText(raw, 4096);
+        if (s is null || s.Length <= MaxTitle) return s;
+        for (var i = MaxTitle - 1; i >= MinTitleCut - 1; i--)
+            if (ResearchPolicy.SentenceEndAt(s, i)) return s[..(i + 1)];
+        var space = s.LastIndexOf(' ', MaxTitle - 1);
+        var cut = space > 0 ? s[..space].TrimEnd(' ', ',', ';', ':', '-', '–', '—') : "";
+        return cut.Length == 0 ? null : cut + "…";
+    }
+
+    /// <summary>The shortest title a sentence-end cut may leave (Design v113 6.7).</summary>
+    private const int MinTitleCut = 40;
 
     /// <summary>The deck category of a check-up card: security for security and end-of-life results, else diagnostics.</summary>
     public static string Category(string kind) => kind is "security" or "end_of_life" ? "security" : "diagnostics";

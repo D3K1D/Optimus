@@ -35,9 +35,14 @@ public sealed class DisplayRefreshRule : IRule
             var label = RuleKit.Str(d.Value["label"]) ?? "Your display";
             findings.Add(new FindingDraft(d.Subject, $"{label} below its refresh rate", "low", "high", [d.Id],
                 new CardDraft($"{label} runs at {current} Hz but supports {max} Hz. Would you like to review it?", RuleKit.Options,
-                    ["Open Advanced display.", "Pick the display.", $"Choose {max} Hz under refresh rate."], "ms-settings:display-advanced")));
+                    ["Open Advanced display.", "Pick the display.", $"Choose {max} Hz under refresh rate."], "ms-settings:display-advanced")
+                { Observation = RateObservation(current.Value, max.Value) }));
         }
         if (readable == 0) return RuleResult.Insufficient("Refresh rates unreadable.");
         return findings.Count > 0 ? RuleResult.Found([.. findings]) : RuleResult.Clear();
     }
+
+    /// <summary>Design v114 (card bodies): "&lt;now&gt; Hz of &lt;max&gt; Hz." from the display's own rates.</summary>
+    internal static string RateObservation(long current, long max) =>
+        current.ToString(System.Globalization.CultureInfo.InvariantCulture) + " Hz of " + max.ToString(System.Globalization.CultureInfo.InvariantCulture) + " Hz.";
 }

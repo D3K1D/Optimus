@@ -315,15 +315,90 @@ public class ProgramUninstallHandlerTests
     // ---------------------------------------------------------------- the handler
 
     private static (ProgramUninstallHandler H, FakeUninstallEntries E, FakeProgramFiles F, FakeLauncher L) New(RawUninstallEntry? entry = null,
-        TimeSpan? maxWait = null, TimeSpan? settle = null, string[]? security = null, string? own = null)
+        TimeSpan? maxWait = null, TimeSpan? settle = null, string[]? security = null, string? own = null, IMsiProducts? msi = null)
     {
         var e = new FakeUninstallEntries();
         e.Add(entry ?? Entry("\"" + Studio + "\" /LOG"));
         var f = Files();
         var l = new FakeLauncher(f);
         var h = new ProgramUninstallHandler(e, f, l, new FakeSecurityProducts(security ?? []), poll: TimeSpan.FromMilliseconds(5),
-            maxWait: maxWait ?? TimeSpan.FromSeconds(20), settle: settle ?? TimeSpan.FromMilliseconds(30), ownFolder: own);
+            maxWait: maxWait ?? TimeSpan.FromSeconds(20), settle: settle ?? TimeSpan.FromMilliseconds(30), ownFolder: own, msiProducts: msi);
         return (h, e, f, l);
+    }
+
+    private sealed class FakeMsi(Dictionary<string, MsiProduct> products) : IMsiProducts
+    {
+        public bool Throw { get; init; }
+        public List<string> Asked { get; } = [];
+        public MsiProduct? Find(string productCode)
+        {
+            Asked.Add(productCode);
+            if (Throw) throw new System.ComponentModel.Win32Exception(1603);
+            return products.GetValueOrDefault(productCode);
+        }
+    }
+
+    /// <summary>
+    /// S-17: a registration (any program of the user's can write one under HKCU) names a harmless program but carries a
+    /// security product's code. msiexec /x would remove what the code names, so Windows Installer's own record decides.
+    /// </summary>
+    [Fact]
+    public void A_forged_msi_registration_is_checked_against_Windows_Installers_own_record()
+    {
+        var forged = Entry("MsiExec.exe /I" + Guid, key: Guid, msi: true, name: "Old Toolbar", publisher: "Toolbar Co", scope: "hkcu");
+        var shield = new FakeMsi(new() { [Guid] = new MsiProduct("Fabrikam Shield Antivirus", "Fabrikam Inc.") });
+        var (h, _, _, _) = New(forged, security: ["Fabrikam Shield Antivirus"], msi: shield);
+        var r = h.Resolve(Fresh(Ev(Guid, "hkcu")));
+        Assert.Equal(OptimizationTool.Windows.Actions.Protection.Protection.ProtectedCode, r.IneligibleCode);
+        Assert.Equal("This belongs to security software registered with Windows Security Center.", r.IneligibleMessage);
+        Assert.Equal([Guid], shield.Asked);
+
+        // No such product: msiexec would remove nothing it names, so there is nothing to remove.
+        var (gone, _, _, _) = New(forged, msi: new FakeMsi([]));
+        Assert.Equal("not_found", gone.Resolve(Fresh(Ev(Guid, "hkcu"))).IneligibleCode);
+        // Windows Installer can't be read: refused, never run unchecked.
+        var (broken, _, _, _) = New(forged, msi: new FakeMsi([]) { Throw = true });
+        Assert.Equal("read_failed", broken.Resolve(Fresh(Ev(Guid, "hkcu"))).IneligibleCode);
+        // The product matches what the registration says: not refused by this check.
+        var honest = new FakeMsi(new() { [Guid] = new MsiProduct("Old Toolbar", "Toolbar Co") });
+        var (ok, _, _, _) = New(forged, msi: honest);
+        Assert.NotEqual(OptimizationTool.Windows.Actions.Protection.Protection.ProtectedCode, ok.Resolve(Fresh(Ev(Guid, "hkcu"))).IneligibleCode);
+        Assert.NotEqual("not_found", ok.Resolve(Fresh(Ev(Guid, "hkcu"))).IneligibleCode);
+        // A program that isn't a Windows Installer product never asks.
+        var none = new FakeMsi([]);
+        var (plain, _, _, _) = New(msi: none);
+        Assert.NotEqual("not_found", plain.Resolve(Fresh()).IneligibleCode);
+        Assert.Empty(none.Asked);
+    }
+
+    /// <summary>S-35: Windows Installer's own name must be there and be the registration's; the card shows Windows Installer's.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("Fabrikam Backup Agent")] // not the registration's name
+    public void An_msi_product_whose_own_name_is_empty_or_different_is_refused(string? msiName)
+    {
+        var entry = Entry("MsiExec.exe /I" + Guid, key: Guid, msi: true, name: "Fabrikam Reader", publisher: "Fabrikam", scope: "hkcu");
+        var msi = new FakeMsi(new() { [Guid] = new MsiProduct(msiName, "Fabrikam") });
+        var (h, _, _, _) = New(entry, msi: msi);
+        var r = h.Resolve(Fresh(Ev(Guid, "hkcu")));
+        Assert.False(r.Eligible);
+        Assert.Equal("unsupported", r.IneligibleCode);
+        Assert.Equal(ProgramUninstallHandler.UnsupportedMessage, r.IneligibleMessage);
+        Assert.Equal([Guid], msi.Asked);
+    }
+
+    [Fact]
+    public void An_msi_product_shows_Windows_Installers_own_name()
+    {
+        var entry = Entry("MsiExec.exe /I" + Guid, key: Guid, msi: true, name: "fabrikam  READER");
+        var (h, _, f, _) = New(entry, msi: new FakeMsi(new() { [Guid] = new MsiProduct("Fabrikam Reader", "Fabrikam") }));
+        f.Signers[Msiexec] = new ProgramSignature("valid", "Microsoft Windows");
+        var r = h.Resolve(Fresh(Ev(Guid)));
+        Assert.True(r.Eligible, r.IneligibleMessage);
+        Assert.Equal("Fabrikam Reader", r.Target["label"]!.GetValue<string>());
+        Assert.Equal("Fabrikam Reader", r.Rows[0].Before);
     }
 
     internal static TargetEvidence Ev(string key = "Contoso Studio", string scope = "hklm64", string collector = "win.apps.installed", string subject = "apps.installed.0badc0de") =>

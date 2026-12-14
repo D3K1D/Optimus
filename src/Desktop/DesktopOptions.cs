@@ -15,7 +15,16 @@ public sealed partial record DesktopOptions
     /// <summary>Developer log on (dev.log); passed on to the host.</summary>
     public bool DevLog { get; init; }
 
-    public static DesktopOptions Parse(IReadOnlyList<string> args)
+    /// <summary>A Release build: the development flags are off (S-11).</summary>
+    public const bool ReleaseBuild =
+#if DEBUG
+        false;
+#else
+        true;
+#endif
+
+    /// <param name="release">Parse as a Release build (default: this build); tests pass it.</param>
+    public static DesktopOptions Parse(IReadOnlyList<string> args, bool release = ReleaseBuild)
     {
         var o = new DesktopOptions();
         for (var i = 0; i < args.Count; i++)
@@ -24,7 +33,11 @@ public sealed partial record DesktopOptions
             switch (a)
             {
                 case "--ui-dir":
-                    o = o with { UiDir = Path.GetFullPath(Value(args, ref i, a)) };
+                    var dir = Path.GetFullPath(Value(args, ref i, a));
+                    // S-11: in a Release build the page never comes from a network share: it would run on the trusted
+                    // app origin with the whole bridge.
+                    if (release && NetworkPath(dir)) throw new ArgumentException($"{a} must be a folder on this PC.");
+                    o = o with { UiDir = dir };
                     break;
                 case "--fixture-speed":
                     var speed = Value(args, ref i, a);
@@ -44,6 +57,7 @@ public sealed partial record DesktopOptions
                     o = o with { Source = source };
                     break;
                 case "--dev-allow-any-host":
+                    if (release) throw new ArgumentException($"{a} is a development flag; it is off in release builds."); // S-11
                     o = o with { DevAllowAnyHost = true };
                     break;
                 case DevLogSwitch.Argument:
@@ -70,6 +84,18 @@ public sealed partial record DesktopOptions
         if (Source is not null) args.AddRange(["--source", Source]);
         if (DevLog) args.Add(DevLogSwitch.Argument);
         return args;
+    }
+
+    /// <summary>A UNC or device path (<c>\\server\share</c>, <c>\\?\UNC\…</c>, <c>\\.\…</c>), or a drive Windows maps to a network share.</summary>
+    internal static bool NetworkPath(string full)
+    {
+        if (full.StartsWith(@"\\", StringComparison.Ordinal) || full.StartsWith("//", StringComparison.Ordinal)) return true;
+        try
+        {
+            var root = Path.GetPathRoot(full);
+            return string.IsNullOrEmpty(root) || new DriveInfo(root).DriveType == DriveType.Network;
+        }
+        catch (ArgumentException) { return true; }
     }
 
     private static string Value(IReadOnlyList<string> args, ref int i, string name)

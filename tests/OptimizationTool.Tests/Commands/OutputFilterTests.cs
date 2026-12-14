@@ -656,12 +656,32 @@ public class OutputFilterTests
     [InlineData("MACAddress : 3C:22:FB:12:34:56", "MACAddress : <mac1>")]
     [InlineData("Router 3c22.fb12.3456 on Gi0/1", "Router <mac1> on Gi0/1")]
     [InlineData("seen \"3c22fb123456\", then (3C-22-FB-12-34-56).", "seen \"<mac1>\", then (<mac1>).")]
-    [InlineData(@"BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}_VID&0001004c\7&1a2b3c4d&0&3C22FB123456_C00000000", @"BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}_VID&0001004c\7&1a2b3c4d&0&3C22FB123456_C00000000")]
     [InlineData("Bytes received 123456789012", "Bytes received 123456789012")]
     [InlineData("addr 2001:db8:aa:bb:cc:dd:ee:ff", "addr 2001:db8:aa:bb:cc:dd:ee:ff")]
     [InlineData("addr ::aa:bb:cc:dd:ee:ff", "addr ::aa:bb:cc:dd:ee:ff")]
     [InlineData("mixed 3c-22:fb-12:34-56", "mixed 3c-22:fb-12:34-56")]
     public void Hardware_address_forms(string raw, string expected) => Assert.Equal(expected, Text(raw));
+
+    /// <summary>S-19: a USB device's serial inside its instance ID is masked; Windows' own port-based IDs and the rest stay.</summary>
+    [Theory]
+    [InlineData(@"USBSTOR\Disk&Ven_Fabrikam&Prod_Stick&Rev_1.00\4C530001234567890123&0", @"USBSTOR\Disk&Ven_Fabrikam&Prod_Stick&Rev_1.00\<secret>&0")]
+    [InlineData(@"InstanceId : USB\VID_0781&PID_5583\4C530001234567", @"InstanceId : USB\VID_0781&PID_5583\<secret>")]
+    [InlineData(@"\\?\usbstor#disk&ven_fabrikam&prod_stick&rev_1.00#4c530001234567&0#{53f56307-b6bf-11d0-94f2-00a0c91efb8b}", @"\\?\usbstor#disk&ven_fabrikam&prod_stick&rev_1.00#<secret>&0#{53f56307-b6bf-11d0-94f2-00a0c91efb8b}")]
+    [InlineData(@"USB\VID_046D&PID_C52B\5&2A3B4C5D&0&3", @"USB\VID_046D&PID_C52B\5&2A3B4C5D&0&3")]
+    [InlineData(@"USB\ROOT_HUB30\4&1A2B3C4D&0&0", @"USB\ROOT_HUB30\4&1A2B3C4D&0&0")]
+    [InlineData(@"USB\VID_046D&PID_C52B&MI_00\ABCDEFGH", @"USB\VID_046D&PID_C52B&MI_00\ABCDEFGH")]
+    [InlineData(@"PCI\VEN_8086&DEV_A0F0&SUBSYS_00748086&REV_20\3&11583659&0&A3", @"PCI\VEN_8086&DEV_A0F0&SUBSYS_00748086&REV_20\3&11583659&0&A3")]
+    public void Usb_serials_in_instance_ids(string raw, string expected) => Assert.Equal(expected, Text(raw));
+
+    /// <summary>S-37: a Bluetooth device's address in its instance ID is masked too (it was kept before; the service GUIDs still are).</summary>
+    [Theory]
+    [InlineData(@"BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}_VID&0001004c\7&1a2b3c4d&0&3C22FB123456_C00000000", @"BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}_VID&0001004c\7&1a2b3c4d&0&<secret>_C00000000")]
+    [InlineData(@"InstanceId : BTHENUM\Dev_3C22FB123456\7&2B3C4D5E&0&BluetoothDevice_3C22FB123456", @"InstanceId : BTHENUM\Dev_<secret>\7&2B3C4D5E&0&BluetoothDevice_<secret>")]
+    [InlineData(@"BTHLE\Dev_3c22fb123456\8&1f2e3d4c&0&3c22fb123456", @"BTHLE\Dev_<secret>\8&1f2e3d4c&0&<secret>")]
+    [InlineData(@"BTHLEDevice\{00001800-0000-1000-8000-00805f9b34fb}_Dev_VID&02045e_PID&0b13_REV&0509_3c22fb123456\9&1a2b3c&0&0001", @"BTHLEDevice\{00001800-0000-1000-8000-00805f9b34fb}_Dev_VID&02045e_PID&0b13_REV&0509_<secret>\9&1a2b3c&0&0001")]
+    [InlineData(@"\\?\bthenum#{0000110b-0000-1000-8000-00805f9b34fb}_vid&0001004c#7&1a2b3c4d&0&3c22fb123456_c00000000#{x}", @"\\?\bthenum#{0000110b-0000-1000-8000-00805f9b34fb}_vid&0001004c#7&1a2b3c4d&0&<secret>_c00000000#{x}")]
+    [InlineData(@"BTH\MS_BTHPAN\7&1A2B3C4D&0&2", @"BTH\MS_BTHPAN\7&1A2B3C4D&0&2")]
+    public void Bluetooth_addresses_in_instance_ids(string raw, string expected) => Assert.Equal(expected, Text(raw));
 
     [Fact]
     public void Own_addresses_are_normalised()

@@ -25,13 +25,15 @@
     var pending = {};            // rpc id → {method, params, resolve, reject, sent}
     var eventFns = [], stateFns = [];
     var state = null;            // null until the shell reports one; calls are posted straight away
+    var lastReason = null;       // design v112 (review 1): why the host refused to start, beside needs_update ({code, fileVersion, appVersion})
     var lastDetail = null;       // the shell's detail for that state (a code such as "other_session", or null)
     var lastSeq = {};            // stream → last delivered seq (drops duplicates after a reconnect)
     var windows = null;          // m9 §20.7: Windows' {language, format} from the shell's backend message
 
     var MAX_RETRIES = 8;
     // Report a problem is built by the shell itself, so it works while there is no backend (docs/error-logging.md §2).
-    var NO_BACKEND = { 'shell.retryBackend': 1, 'shell.problemReport': 1, 'shell.openIssue': 1, 'shell.crashStatus': 1, 'shell.crashDismiss': 1 };
+    // F-6: moving a "newer data" set aside is the shell's own, too (no host runs while that refusal is shown).
+    var NO_BACKEND = { 'shell.retryBackend': 1, 'shell.setNewerDataAside': 1, 'shell.problemReport': 1, 'shell.openIssue': 1, 'shell.crashStatus': 1, 'shell.crashDismiss': 1 };
     function holding() { return state === 'connecting' || state === 'reconnecting'; }
 
     function post(entry) {
@@ -61,10 +63,11 @@
       again.forEach(post);
     }
 
-    function setState(next, detail) {
+    function setState(next, detail, reason) {
       var prev = state;
       state = next;
       lastDetail = detail === undefined ? null : detail;
+      lastReason = reason && typeof reason === 'object' && typeof reason.code === 'string' && lastDetail === 'needs_update' ? reason : null;
       if (next === 'incompatible') {
         var all = held.concat(Object.keys(pending).map(function (id) { return pending[id]; }));
         held = []; pending = {};
@@ -72,7 +75,7 @@
       } else if (next === 'ready') {
         flush(prev === 'reconnecting');
       }
-      var info = { previous: prev, detail: detail === undefined ? null : detail, resumed: prev === 'reconnecting' && next === 'ready' };
+      var info = { previous: prev, detail: detail === undefined ? null : detail, reason: lastReason, resumed: prev === 'reconnecting' && next === 'ready' };
       stateFns.slice().forEach(function (fn) { try { fn(next, info); } catch (e) { setTimeout(function () { throw e; }); } });
     }
 
@@ -102,7 +105,7 @@
         eventFns.slice().forEach(function (fn) { try { fn(ev); } catch (x) { setTimeout(function () { throw x; }); } });
       } else if (m.type === 'backend') {
         if (m.windows && typeof m.windows === 'object') windows = { language: tag(m.windows.language), format: tag(m.windows.format) };
-        setState(m.state, m.detail);
+        setState(m.state, m.detail, m.reason);
       }
     }
     webview.addEventListener('message', onMessage);
@@ -117,6 +120,8 @@
       state: function () { return state || 'ready'; },
       known: function () { return state !== null; },   // false until the shell's first state message (the loading screen waits for it)
       detail: function () { return lastDetail; },
+      // The startup refusal's reason (shell BridgeRouter.Backend: only beside detail needs_update), else null.
+      reason: function () { return lastReason; },
       // m9 §20.7: the language tag the page writes dates, counts and sizes in: Windows' regional format, else its display
       // language; null until the shell names one (the page then uses its own).
       windowsLocale: function () { return windows ? windows.format || windows.language : null; },

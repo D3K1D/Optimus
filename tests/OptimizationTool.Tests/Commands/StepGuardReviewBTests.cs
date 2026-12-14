@@ -92,9 +92,11 @@ public class StepGuardReviewBTests
     [Fact]
     public void B3_ATaskOrWmiProcessStartsOutsideTheStepsJob()
     {
-        var task = Expect(@"schtasks /create /tn Cleanup /tr ""C:\Tools\clean.exe"" /sc daily", "allowed", null, "program", "admin");
+        // S-32 (sg-3.9): a repeating task is autostart danger now, so the one-time task shows this rule on its own.
+        var task = Expect(@"schtasks /create /tn Once /tr C:\Tools\a.exe /sc once /st 23:00", "allowed", null, "program", "admin");
         Assert.True(task.OutsideJob);
-        Assert.Equal([@"C:\Tools\clean.exe"], task.Programs);
+        Assert.Equal([@"C:\Tools\a.exe"], task.Programs);
+        Assert.True(Assess(@"schtasks /create /tn Cleanup /tr ""C:\Tools\clean.exe"" /sc daily").OutsideJob);
         Assert.True(Assess(@"Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine='cmd /c rd /s /q C:\Windows'}").OutsideJob);
         Assert.False(Assess(@"Remove-Item C:\temp\x").OutsideJob);
     }
@@ -221,7 +223,7 @@ public class StepGuardReviewBTests
     [InlineData(@"Clear-Content C:\Windows\System32\drivers\etc\hosts", "blockedByTarget", "protected_path", null)]
     [InlineData(@"Set-Content C:\Users\jamie\Documents\* ''", "blockedByTarget", "protected_path", null)]
     [InlineData(@"Set-Content C:\temp\*.txt 'x'", "allowed", null, "deletesForGood")]
-    [InlineData(@"Set-Content C:\temp\a.txt 'x'", "allowed", null, "")]
+    [InlineData(@"Set-Content C:\temp\a.txt 'x'", "allowed", null, "deletes")] // S-6: replaces the file's content
     [InlineData(@"Add-MpPreference -ExclusionPath C:\temp", "allowed", null, "security")]
     [InlineData(@"Set-MpPreference -ExclusionProcess x.exe", "allowed", null, "security")]
     [InlineData(@"Set-ItemProperty -Path 'HKLM:\SYSTEM\ControlSet001\Services\WinDefend' -Name Start -Value 4", "allowed", null, "registry security")]

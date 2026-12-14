@@ -41,11 +41,12 @@ public sealed record BrokerPlanView(bool RestorePoint, IReadOnlyList<BrokerPlanV
     public const string RunText = "Run";
 
     /// <summary>A step's badge line: the marker, the red words (StepBadgeWords.RedWords, the shell's own helper), then the undo word and the grey tag words.</summary>
-    public static IReadOnlyList<(string Text, bool Red)> BadgesOf(bool admin, IReadOnlyList<string> tags, string undo)
+    /// <remarks>S-36: a command step's undo is the AI's claim, "&lt;AI&gt; says it can be undone"; a ready-made change keeps "Can undo".</remarks>
+    public static IReadOnlyList<(string Text, bool Red)> BadgesOf(bool admin, IReadOnlyList<string> tags, string undo, string kind = "command", string? ai = null)
     {
         var list = new List<(string, bool)> { (admin ? AdminMarker : UserMarker, false) };
         list.AddRange(StepBadgeWords.RedWords(tags).Select(w => (w, true)));
-        if (!tags.Contains(StepTags.Irreversible) && StepBadgeWords.UndoWord(undo) is { } u) list.Add((u, false));
+        if (!tags.Contains(StepTags.Irreversible) && StepBadgeWords.UndoWord(undo, kind, ai) is { } u) list.Add((u, false));
         foreach (var t in tags.Where(t => !StepTags.Red.Contains(t)))
             if (StepBadgeWords.GreyWord(t) is { } g) list.Add((g, false));
         return list;
@@ -56,7 +57,7 @@ public sealed record BrokerPlanView(bool RestorePoint, IReadOnlyList<BrokerPlanV
         new(request.RestorePoint, [.. request.Steps.Select(s =>
         {
             var tags = s.Admin && ownTags.TryGetValue(s.N, out var own) ? own : s.Tags;
-            return new BrokerPlanViewStep(s.N, s.Title, s.What, s.Admin, BadgesOf(s.Admin, tags, s.Undo), tags.Contains(StepTags.Danger), s.Command);
+            return new BrokerPlanViewStep(s.N, s.Title, s.What, s.Admin, BadgesOf(s.Admin, tags, s.Undo, s.Kind, request.Ai), tags.Contains(StepTags.Danger), s.Command);
         })]);
 
     /// <summary>The window's lines in order (tests check the wording and the order here without showing a window).</summary>

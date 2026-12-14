@@ -132,10 +132,12 @@ const SENT = {
   tooLong: 'It took too long and was stopped.',
   busy: 'Another administrator task is still running. Try again in a moment.',
   internal: 'Something went wrong inside Optimus before it started.',
-  managed: 'Your organisation’s settings don’t allow this.' };
+  managed: 'Your organisation’s settings don’t allow this.',
+  // Design v113 item 5: untrusted_folder's own words (its case stays helperMissing for grouping; not a fault, so no report).
+  untrustedFolder: 'Optimus can’t use administrator rights from this copy, because its helper is in a folder other programs can change. Install Optimus with its installer.' };
 const CHECK_SENT = { cancelled: 'You cancelled the checks in Optimus’s administrator window.', noStart: 'Windows took too long to start the checks.', tooLong: 'The checks took too long and were stopped.' };
 test('adminFail: every case in the card, beside the chat (once) and the checks, with the right ending; Report a problem only for helperMissing and internal', () => {
-  assert.equal(JSON.stringify(OT.ADMIN_FAIL_KEYS.slice().sort()), JSON.stringify(Object.keys(SENT).sort()), 'the ten cases');
+  assert.equal(JSON.stringify(OT.ADMIN_FAIL_KEYS.slice().sort()), JSON.stringify(Object.keys(SENT).sort()), 'the ten cases and untrustedFolder');
   for (const [key, s] of Object.entries(SENT)) {
     const report = key === 'helperMissing' || key === 'internal';
     // The card's fix panel.
@@ -145,16 +147,18 @@ test('adminFail: every case in the card, beside the chat (once) and the checks, 
     assert.equal(!!button(card, 'Report a problem'), report, key + ' report');
     assert.ok(button(card, 'Fix for me'), key);
     assert.equal(button(card, 'Permissions'), null, key);
+    // What the host sends: the code and its case (untrusted_folder is the helperMissing case with its own words).
+    const sent = key === 'untrustedFolder' ? { code: 'untrusted_folder', adminCase: 'helperMissing' } : { code: 'x', adminCase: key };
     // Beside the chat: the can't-run banner says it once; the steps keep their lock and no note.
     const v = FIX.planView({ kind: 'fix', status: 'failed', steps: [{ n: 1, label: 'A' }, { n: 2, label: 'B' }] },
-      { state: 'failed', error: { code: 'x', adminCase: key }, steps: [{ n: 1, state: 'skipped' }, { n: 2, state: 'skipped' }] }, null, {});
+      { state: 'failed', error: sent, steps: [{ n: 1, state: 'skipped' }, { n: 2, state: 'skipped' }] }, null, {});
     assert.equal(v.state, 'cantrun', key); assert.equal(v.adminFail, key);
     assert.ok(v.steps.every((x) => x.state === 'blocked' && !x.note), key);
     const plan = OT.ApprovalCard({ title: 'Fix', steps: v.steps, state: 'cantrun', blockedWhy: OT.adminFail(key, 'plain') });
     assert.equal(text(plan).split(s).length, 2, key + ' once');
     assert.ok(text(plan).includes('This fix can’t run. Nothing was changed. ' + s), key);
     // The checks request.
-    const q = { state: 'failed', code: 'x', adminCase: key, checks: [{ label: 'Disk health', state: 'failed' }] };
+    const q = Object.assign({ state: 'failed', checks: [{ label: 'Disk health', state: 'failed' }] }, sent);
     const cv = FIX.checksView(q, 0);
     assert.equal(cv.state + '/' + cv.cause, 'failed/' + key);
     const ck = OT.AdminChecks({ state: cv.state, cause: cv.cause, ai: 'Claude', checks: cv.checks, onReport: noop });
@@ -294,7 +298,8 @@ test('diff pass vs v94: a question card’s Later sits on the Yes · No row (no 
   const res = OT.InsightCard({ category: 'performance', ai: 'Claude', text: 'x', options: ['Ask about this', 'Ignore', 'Intended'],
     fix: { state: 'nothing', ai: 'Claude', onClose: noop, onResolve: noop } });
   assert.equal(nodes(res).filter((n) => has(n, 'ot-insight-quiet')).length, 0);
-  // A plain card keeps its quieter row (Ignore, Later).
-  const plain = OT.InsightCard({ category: 'performance', ai: 'Claude', text: 'x', options: ['Ask about this', 'Ignore'], onLater: noop });
-  assert.deepEqual(buttons(nodes(plain).find((n) => has(n, 'ot-insight-quiet'))), ['Ignore', 'Later']);
+  // Design v113 (6.1) retired the quieter row: a plain report card is Got it · Hide · Later on its one row.
+  const plain = OT.InsightCard({ category: 'performance', ai: 'Claude', text: 'x', options: ['Ask about this', 'Ignore'], plainReport: true, onLater: noop });
+  assert.equal(nodes(plain).filter((n) => has(n, 'ot-insight-quiet')).length, 0);
+  assert.deepEqual(buttons(nodes(plain).find((n) => has(n, 'ot-insight-actions'))), ['Got it', 'Hide', 'Later']);
 });

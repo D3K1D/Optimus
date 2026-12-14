@@ -169,8 +169,9 @@ test('answer panels: one per question, newest first; restored answers wait in Hi
   assert.equal(answerKey(answers[3]), 't1:n2');
   v = answerPanels(answers, { deleted: { 't1:turn-a': true } });
   assert.deepEqual(v.history.map((r) => r.id), ['n2', 'n1']);
-  // No question kept (an answer from before agent.question): its first line titles the row.
-  assert.equal(answerPanels([{ id: 'z', taskId: 't', turnId: 'turn-z', text: 'Line one\nLine two', restored: true }], {}).history[0].title, 'Line one');
+  // No question kept (an answer from before agent.question): design v111 G titles a row from the question, never the answer,
+  // so the row reads the panel's own fallback title.
+  assert.equal(answerPanels([{ id: 'z', taskId: 't', turnId: 'turn-z', text: 'Line one\nLine two', restored: true }], {}).history[0].title, 'Answer');
   assert.deepEqual(answerPanels([], {}), { panels: [], history: [] });
 });
 

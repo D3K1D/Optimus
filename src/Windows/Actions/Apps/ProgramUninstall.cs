@@ -18,6 +18,19 @@ internal interface IUninstallEntries
     RawUninstallEntry? Read(string scope, string keyName);
 }
 
+/// <summary>A Windows Installer product as Windows Installer itself knows it (S-17), never as a registration says.</summary>
+internal sealed record MsiProduct(string? Name, string? Publisher);
+
+/// <summary>
+/// S-17: Windows Installer's own record of a product code. Read-only. A registration under the Uninstall keys can be
+/// written by any program of the user's (HKCU), so its name may hide what <c>msiexec /x {code}</c> really removes.
+/// </summary>
+internal interface IMsiProducts
+{
+    /// <summary>The product <paramref name="productCode"/> as installed, or null when Windows Installer has no such product.</summary>
+    MsiProduct? Find(string productCode);
+}
+
 /// <summary>A program file opened for reading with read sharing only: nobody can change, rename or delete it while it is held.</summary>
 internal interface IPinnedFile : IDisposable
 {
@@ -235,7 +248,7 @@ internal static class UninstallParser
 /// </summary>
 internal sealed class ProgramUninstallHandler(IUninstallEntries entries, IProgramFiles files, IUninstallLauncher launcher,
     ISecurityProducts? products = null, TimeSpan? poll = null, TimeSpan? maxWait = null, TimeSpan? settle = null, TimeProvider? time = null,
-    string? ownFolder = null) : IActionHandler
+    string? ownFolder = null, IMsiProducts? msiProducts = null) : IActionHandler
 {
     public const string Id = "program.uninstall";
     public const string CollectorId = "win.apps.installed";
@@ -273,6 +286,22 @@ internal sealed class ProgramUninstallHandler(IUninstallEntries entries, IProgra
     public bool TakesLease => false;
     public string? TargetKind => "installed program (from installed apps)";
     public bool WaitsForUser => true;
+
+    /// <summary>S-35: Windows Installer's name is missing or isn't the registration's: refused as an uninstaller Optimus doesn't start.</summary>
+    private static ActionResolution MsiNameRefused(string reason)
+    {
+        AppLog.Current.Warn($"uninstall: command refused reason={reason}", ErrorSites.UninstallCommandRefused);
+        return ActionResolution.Ineligible("unsupported", UnsupportedMessage, ManualUri);
+    }
+
+    /// <summary>S-35: two program names read as the same: case, and runs of spaces or control characters, aside.</summary>
+    internal static bool SameName(string? a, string? b)
+    {
+        static string N(string? s) => string.Join(' ', (s ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .Select(w => new string([.. w.Where(ch => !char.IsControl(ch))])).Where(w => w.Length > 0));
+        var x = N(a);
+        return x.Length > 0 && string.Equals(x, N(b), StringComparison.OrdinalIgnoreCase);
+    }
 
     public const string UnsupportedMessage = "Its uninstaller isn't a plain program Optimus can start. Uninstall it in Windows Settings.";
 
@@ -331,6 +360,36 @@ internal sealed class ProgramUninstallHandler(IUninstallEntries entries, IProgra
             AppLog.Current.Warn($"uninstall: protected reason={prot.Code} category={ProtectedCategory(prot.Reason)} command={parse.Refusal ?? "ok"}", ErrorSites.UninstallProtected);
             return ActionResolution.Ineligible(Protection.Protection.ProtectedCode, prot.Reason, ManualUri) with { IneligibleCategory = ProtectedCategory(prot.Reason) };
         }
+        // S-17: a Windows Installer uninstall removes what the product code names, whatever the registration calls it. Check it
+        // is installed, and run the protection check on Windows Installer's own name and publisher too. S-35: Windows
+        // Installer's name must be there and match the registration's, and it is the name the user is shown.
+        string? msiName = null;
+        if (msiProducts is not null && parse.Command is { Msi: true, ProductCode: { } productCode })
+        {
+            MsiProduct? product;
+            try { product = msiProducts.Find(productCode); }
+            catch (Exception ex)
+            {
+                AppLog.Current.Warn($"uninstall: Windows Installer read failed reason=read_failed ex={ex.GetType().Name}", ErrorSites.UninstallReadFailed);
+                return ActionResolution.Ineligible("read_failed", "Windows didn't list your programs.", ManualUri);
+            }
+            if (product is null)
+            {
+                AppLog.Current.Warn("uninstall: refused reason=msi_not_installed", ErrorSites.UninstallCommandRefused);
+                return ActionResolution.Ineligible("not_found", "That program isn't installed any more. Check again.", ManualUri);
+            }
+            if (string.IsNullOrWhiteSpace(product.Name))
+                return MsiNameRefused("msi_name_empty");
+            if (ProtectedTargets.Program(product.Name, product.Publisher, entry.KeyName,
+                    securityProducts: (products ?? NoSecurityProducts.Instance).Names()) is { } msiProt)
+            {
+                AppLog.Current.Warn($"uninstall: protected reason={msiProt.Code} category={ProtectedCategory(msiProt.Reason)} source=msi", ErrorSites.UninstallProtected);
+                return ActionResolution.Ineligible(Protection.Protection.ProtectedCode, msiProt.Reason, ManualUri) with { IneligibleCategory = ProtectedCategory(msiProt.Reason) };
+            }
+            if (!SameName(product.Name, entry.DisplayName))
+                return MsiNameRefused("msi_name_mismatch");
+            msiName = product.Name;
+        }
         if (parse.Command is not { } command)
         {
             AppLog.Current.Warn($"uninstall: command refused reason={parse.Refusal ?? "none"} msi={(entry.WindowsInstaller ? "yes" : "no")} expand={(entry.UninstallExpand ? "yes" : "no")}",
@@ -358,7 +417,7 @@ internal sealed class ProgramUninstallHandler(IUninstallEntries entries, IProgra
             return ActionResolution.Ineligible("changed_since", "The uninstaller changed since the preview. Preview again.", ManualUri);
         }
 
-        var label = Clean(entry.DisplayName, 100) ?? keyName;
+        var label = Clean(msiName ?? entry.DisplayName, 100) ?? keyName;
         var publisher = Clean(entry.Publisher, 80);
         var version = Clean(entry.Version, 40);
         long? bytes = entry.EstimatedSizeKb is { } kb ? kb * 1024L : null;

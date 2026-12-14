@@ -234,8 +234,10 @@ test('What\'s inside on a storage card: storage.tree {reportId, cardId}, then a 
   const first = app.calls.filter((c) => c.method === 'storage.tree');
   assert.equal(first.length, 1);
   assert.deepEqual(Object.keys(first[0].params).sort(), ['cardId', 'reportId']);
-  const head = () => byClass(box(), 'ot-why')[0];
-  assert.match(say(head()), /^What’s inside · (at least )?\d/);
+  // Design v111 B: a full-width row with the size at the right.
+  const head = () => byClass(box(), 'ot-contents-btn')[0];
+  assert.ok(say(head()).startsWith('What’s inside'));
+  assert.match(say(byClass(head(), 'ot-contents-size')[0]), /^(at least )?\d/);
   await app.click(head());
   assert.ok(say(box()).includes('Downloads'));
   let mark = app.calls.length;

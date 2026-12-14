@@ -12,7 +12,7 @@ public class StepGuardParseTests
     [Fact]
     public void TheVersionIsAConstantTheApprovalHashCovers()
     {
-        Assert.Equal("sg-3.5", new StepGuard().Version);
+        Assert.Equal("sg-3.9", new StepGuard().Version);
         Assert.Equal(StepGuard.CurrentVersion, ((IStepGuard)new StepGuard()).Version);
     }
 

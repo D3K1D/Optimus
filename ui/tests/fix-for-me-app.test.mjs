@@ -445,6 +445,9 @@ async function sideRequest(app, id = 'security.encryption') {
   return app.find(app.OT.AdminChecks).props;
 }
 const side = (app) => (app.find(app.OT.AdminChecks) || {}).props || null;
+// Design v112: a request beside the chat that was declined, expired or cancelled is one grey line (AdminRequestNote, no cause).
+const note = (app) => (app.find(app.OT.AdminRequestNote) || {}).props || null;
+const view = (app) => side(app) || note(app);
 // m9 §20.12: the fixture's failed checks end with broker_missing and its timeout as timeout; the host's case (adminCase)
 // is the cause: helperMissing and tooLong (design v93).
 for (const [mode, want] of [['complete', ['done', undefined]], ['failed', ['failed', 'helperMissing']], ['timeout', ['failed', 'tooLong']], ['declined', ['declined', undefined]]]) {
@@ -458,8 +461,8 @@ for (const [mode, want] of [['complete', ['done', undefined]], ['failed', ['fail
     await app.until(() => side(app).state === 'running', 'running');
     const rq = app.calls.filter((c) => c.method === 'checks.approve').pop().params.requestId;
     await app.inner.call('fixture.finishChecks', { requestId: rq });
-    await app.until(() => side(app).state === want[0], want[0]);
-    assert.equal(side(app).cause, want[1]);
+    await app.until(() => view(app).state === want[0], want[0]);
+    assert.equal(view(app).cause, want[1]);
   });
 }
 test('checks beside the chat: cancelled because permissions changed; cancelled because the AI changed', async () => {
@@ -468,8 +471,8 @@ test('checks beside the chat: cancelled because permissions changed; cancelled b
   const p = await app.inner.call('ai.getPermissions');
   const rec = JSON.parse(JSON.stringify(p.permissions)); rec.do.admin = false;
   await app.inner.call('ai.setPermissions', { idempotencyKey: key(), revision: p.permissions.revision, permissions: rec });
-  await app.until(() => side(app).state === 'cancelled', 'cancelled');
-  assert.equal(side(app).cause, 'permissions');
+  await app.until(() => note(app) && note(app).state === 'cancelled', 'cancelled');
+  assert.equal(side(app), null, 'the request itself is gone');
   const app2 = await startApp({ flag: true, admin: true });
   await sideRequest(app2);
   all(app2.tree).find((n) => n.type === app2.OT.ConnectionPill).props.onChange();
@@ -477,17 +480,17 @@ test('checks beside the chat: cancelled because permissions changed; cancelled b
   app2.find(app2.OT.LoginPanel).props.onConnect('chatgpt', 'ChatGPT');
   await app2.settle(400);
   if (app2.stage() === 'aiscan') { app2.find(app2.OT.AiScanPanel).props.onSkip(); await app2.settle(); }
-  await app2.until(() => side(app2) && side(app2).state === 'cancelled', 'cancelled');
-  assert.equal(side(app2).cause, 'ai');
+  await app2.until(() => note(app2) && note(app2).state === 'cancelled', 'cancelled');
+  assert.equal(side(app2), null, 'the request itself is gone');
 });
 test('checks beside the chat: Not now declines; a new question puts the ended request aside', async () => {
   const app = await startApp({ flag: true, admin: true });
   const p = await sideRequest(app);
   p.onDecline();
-  await app.until(() => side(app).state === 'declined', 'declined');
+  await app.until(() => note(app) && note(app).state === 'declined', 'declined');
   app.find(app.OT.PromptBox).props.onSubmit('Why is my PC slow?');
   await app.settle();
-  assert.equal(side(app), null);
+  assert.equal(view(app), null);
 });
 
 /* ---------- permissions ---------- */

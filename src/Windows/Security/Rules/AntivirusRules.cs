@@ -94,7 +94,7 @@ internal sealed class AvSignaturesStaleRule : IRule
                     "windowsdefender://threat",
                     "Open Windows Security › Virus & threat protection.",
                     "Under Virus & threat protection updates, choose Protection updates.",
-                    "Choose Check for updates.")));
+                    "Choose Check for updates.") with { Observation = QuickScanObservation(defender) }));
         }
 
         // Another product is primary: rely on what Security Center attests for it.
@@ -114,6 +114,17 @@ internal sealed class AvSignaturesStaleRule : IRule
                 $"Open {name}.",
                 "Look for an update or check-for-updates option.",
                 "Run the update, then scan again.")));
+    }
+
+    /// <summary>Design v113 (D, L): "Last quick scan: N days ago." from Defender's own quick-scan time (N ≥ 1); else null.</summary>
+    internal static string? QuickScanObservation(EvidenceItem status)
+    {
+        var at = J.Time(status.Value["quickScanEndAt"]);
+        var now = RuleKit.ObservedAt(status);
+        if (at is null || now is null || at > now) return null;
+        var days = (long)Math.Floor((now.Value - at.Value).TotalDays);
+        if (days < 1) return null;
+        return "Last quick scan: " + days.ToString(CultureInfo.InvariantCulture) + (days == 1 ? " day ago." : " days ago.");
     }
 
     internal static long? AgeDays(EvidenceItem status)

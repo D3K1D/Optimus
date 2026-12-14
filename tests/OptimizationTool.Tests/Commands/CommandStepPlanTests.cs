@@ -19,7 +19,7 @@ public sealed class CommandStepPlanTests
 
     /// <summary>
     /// The guard, faked by markers in the command text: BLOCK, TARGET (blocked by target), HARDWARE (blocked, never hardware),
-    /// DANGER, RED (deletesForGood), ADMIN (needs admin), RUN:&lt;path&gt; (starts a program from a literal path). Every
+    /// DANGER, AUTOSTART (danger with the autostart reason), NESTED (danger with the nested_shell reason), RED (deletesForGood), ADMIN (needs admin), RUN:&lt;path&gt; (starts a program from a literal path). Every
     /// command gets the registry tag, and an undo text "UNDO-NET" adds network.
     /// </summary>
     internal sealed class FakeGuard : IStepGuard
@@ -53,9 +53,12 @@ public sealed class CommandStepPlanTests
             var tier = command.Contains("HARDWARE", StringComparison.Ordinal) || command.Contains("BLOCK", StringComparison.Ordinal)
                        || (JoinedBlocked && joined.Contains('\n')) ? StepTier.Blocked
                 : command.Contains("TARGET", StringComparison.Ordinal) || Both("SETX", "USEX") ? StepTier.BlockedByTarget
-                : command.Contains("DANGER", StringComparison.Ordinal) || Both("LINK", "UNDER") || (JoinedDanger && from > 0) ? StepTier.Danger
+                : command.Contains("DANGER", StringComparison.Ordinal) || command.Contains("AUTOSTART", StringComparison.Ordinal) || command.Contains("NESTED", StringComparison.Ordinal)
+                  || Both("LINK", "UNDER") || (JoinedDanger && from > 0) ? StepTier.Danger
                 : StepTier.Allowed;
-            return new StepAssessment(tier, tier is StepTier.Blocked or StepTier.BlockedByTarget ? "test_rule" : null,
+            return new StepAssessment(tier, tier is StepTier.Blocked or StepTier.BlockedByTarget ? "test_rule"
+                    : tier == StepTier.Danger && command.Contains("AUTOSTART", StringComparison.Ordinal) ? StepReasons.Autostart
+                    : tier == StepTier.Danger && command.Contains("NESTED", StringComparison.Ordinal) ? StepReasons.NestedShell : null,
                 command.Contains("HARDWARE", StringComparison.Ordinal) ? "hardware" : null, tags, command.Contains("ADMIN", StringComparison.Ordinal), runs)
             {
                 Programs = programs,
@@ -315,6 +318,45 @@ public sealed class CommandStepPlanTests
         Assert.Equal("Disable-NetAdapter -Name Wi-Fi", r.Guard.Assessed.First());
         Assert.Contains("Enable-NetAdapter UNDO-NET", r.Guard.Assessed);
         SchemaTests.AssertValid("action-plan", plan);
+    }
+
+    [Fact]
+    public async Task Shape_Round2_ADangerStepCarriesTheGuardsReason_AndAnOverLongCommandIsNeverTooLong()
+    {
+        await using var r = await Start();
+        var plan = await Propose(r,
+            Cmd("Set-ItemProperty Run AUTOSTART"),
+            Cmd("Remove-Item $x DANGER"),
+            Cmd("Get-Date"),
+            new FixStepRequest("", null, null, null)
+            {
+                Command = new CommandStepInput("Long", "Prints a lot.", "Write-Output x", null, "no", false, PsParse.Unavailable, null, Ctx, CommandReasons.TooLarge),
+                Needs = [],
+            });
+        // Design v113 item 5: the reason the design has words for; any other danger keeps the old badge (no reason).
+        Assert.Equal(("danger", "autostart"), (StepOf(plan, 1).Str("tier"), StepOf(plan, 1).Str("dangerReason")));
+        Assert.Equal("danger", StepOf(plan, 2).Str("tier"));
+        Assert.Null(StepOf(plan, 2)["dangerReason"]);
+        Assert.Null(StepOf(plan, 3)["dangerReason"]);
+        Assert.Equal("tooLong", StepOf(plan, 4).Str("never"));
+        Assert.Equal(CommandReasons.TooLarge, StepOf(plan, 4)["refused"]!.Str("code"));
+        SchemaTests.AssertValid("action-plan", plan);
+    }
+
+    [Fact]
+    public async Task S37_ADangerReasonWithoutItsOwnWordsReadsAsAnUnknownChange_NotAsDeleting()
+    {
+        await using var r = await Start();
+        var plan = await Propose(r, Cmd("powershell -Command $x NESTED"), Cmd("Remove-Item $x DANGER"));
+        Assert.Equal(("danger", "unknown_change"), (StepOf(plan, 1).Str("tier"), StepOf(plan, 1).Str("dangerReason")));
+        Assert.Null(StepOf(plan, 2)["dangerReason"]); // an unknown target keeps "Can't tell what it deletes"
+        foreach (var why in new[] { StepReasons.NotShown, StepReasons.CommandName, StepReasons.DynamicMember, StepReasons.NestedShell, StepReasons.Alias })
+            Assert.Equal(StepReasons.UnknownChange, ActionService.DangerReason(View(why)));
+        Assert.Null(ActionService.DangerReason(View(StepReasons.TargetUnknown)));
+        Assert.Equal(StepReasons.Autostart, ActionService.DangerReason(View(StepReasons.Autostart)));
+
+        static StepGuardView View(string reason) =>
+            StepGuardView.Combine(new StepAssessment(StepTier.Danger, reason, null, [StepTags.Danger], false, null), null);
     }
 
     private sealed class FakeBin : OptimizationTool.Windows.Actions.Cleanup.IRecycleBin
@@ -1188,5 +1230,38 @@ public sealed class CommandStepPlanTests
         Assert.Contains("Remove-Item C:\\Users\\jamie\\old RED", r.Guard.Assessed); // the guard saw the real text
         Assert.Contains("Remove-Item C:\\Users\\jamie\\old RED", workers.Of(taskId).Parsed); // and so did the parser
         Assert.Equal(ActionService.HashChecklist(plan), plan.Str("planHash"));
+    }
+
+    [Fact]
+    public async Task Agent_S8_ACommandThatGrowsPastTheLimitWhenExpanded_IsRefused()
+    {
+        var workers = new RunCommandTests.FakeWorkers();
+        var o = AgentSetup.Options(null, new FakeProvider("anthropic_api"));
+        var agent = new AgentOptions
+        {
+            Providers = o.Providers, Credentials = o.Credentials, Project = o.Project, RetryDelay = o.RetryDelay, McpExecutablePath = o.McpExecutablePath,
+            CommandWorkers = workers, CommandIdentity = () => (new ScrubIdentity(["jamie"], ["DESKTOP-K7Q2"], [@"C:\Users\jamie"]), null),
+        };
+        await using var r = await Start(agent: agent, withModules: true);
+        var reportId = await AgentSetup.Report(r.C);
+        await AgentSetup.SetKey(r.C);
+        var grant = AgentSetup.Grant([]);
+        grant["changes"] = "fix";
+        var taskId = (await AgentSetup.StartTask(r.C, reportId, grant: grant)).Str("taskId");
+        // Under the limit as written (<pc> is 4 characters), far over it once <pc> becomes DESKTOP-K7Q2.
+        var written = "Write-Output '" + string.Join(" ", Enumerable.Repeat("<pc>", 800)) + "'";
+        Assert.True(written.Length <= Diagnostics.MaxStepCommand);
+        var args = new JsonObject
+        {
+            ["title"] = "Print the name", ["why"] = "To check it.",
+            ["steps"] = new JsonArray(
+                new JsonObject { ["kind"] = "command", ["title"] = "Short", ["what"] = "Prints the date.", ["command"] = "Get-Date", ["undo"] = "none", ["admin"] = false },
+                new JsonObject { ["kind"] = "command", ["title"] = "Long", ["what"] = "Prints the name.", ["command"] = written, ["undo"] = "none", ["admin"] = false }),
+        };
+        var result = await r.Host.Server.Engine.Agent.CallToolAsync(taskId, "propose_fix", args, "in_app", null, default);
+        Assert.Equal("refused", result["steps"]!.AsArray()[1].Str("status"));
+        Assert.Equal(CommandReasons.TooLarge, result["steps"]!.AsArray()[1].Str("code"));
+        Assert.NotEqual("refused", result["steps"]!.AsArray()[0].Str("status"));
+        Assert.DoesNotContain(workers.Of(taskId).Parsed, p => p.Contains("DESKTOP-K7Q2", StringComparison.Ordinal)); // never parsed
     }
 }

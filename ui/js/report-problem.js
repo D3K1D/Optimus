@@ -164,7 +164,7 @@
       h('div', { className: 'ot-rp-head' },
         h('h2', { id: 'ot-rp-t', className: 'text-headline' }, 'Report a problem'),
         p.onClose && h('button', { type: 'button', className: 'ot-rp-x', 'aria-label': 'Close', onClick: p.onClose }, h(Icon, { name: 'close', size: 18 }))),
-      h('p', { className: 'text-callout ot-muted' }, 'This is exactly what would be sent. It has no names, files or findings.'),
+      h('p', { className: 'text-callout ot-muted' }, 'This is exactly what would be sent. It has no names, files or findings. The error lines are what Optimus noted recently; they help find the cause, and you don’t need to fix them.'),
       building ? h('div', { className: 'ot-rp-box is-building text-mono-sm', role: 'status' }, h(Logo, { size: 16, mono: true, decorative: true, spin: true }), 'Building the report…')
         : h('pre', { className: 'ot-rp-box text-mono-sm', tabIndex: 0, role: 'region', 'aria-label': 'Report text' }, p.text || ''),
       p.trimmed && !building && h('p', { className: 'text-mono-sm ot-muted ot-rp-note' }, h(Icon, { name: 'alert', size: 14 }), 'Too long for GitHub’s link, so the page gets a shorter version. Copy gives you all of it.'),
@@ -195,25 +195,33 @@
         h(Button, { variant: 'ghost', size: 'sm', onClick: p.onDismiss }, 'Not now')));
   }
 
-  /* The logo in the top row opens a small app menu: always reachable, and the toolbar stays as it is. */
+  /* The logo in the top row opens a small app menu: always reachable, and the toolbar stays as it is. Design v113 (D-320):
+     `tools` [{icon, label, onClick, disabled?}]: under 640 px, while the toolbar has scrolled away, its tools head the menu,
+     with their icons, above a line. App addition: `disabled` (Summarize while a summary is shown). */
   function AppMenu(p) {
     var s = React.useState(!!p.open), open = s[0], setOpen = s[1];
     return h('div', { className: cx('ot-appmenu', p.className) },
       h('button', { type: 'button', id: 'ot-appmenu-btn', className: 'ot-appmenu-btn', 'aria-label': 'Optimus menu', 'aria-haspopup': 'true', 'aria-expanded': open, 'aria-controls': 'ot-appmenu-pop', onClick: function () { setOpen(!open); } },
         h(Logo, { size: 28, decorative: true }), h(Icon, { name: 'chevron', size: 14, className: 'ot-appmenu-chev' })),
       open && h(Popover, { id: 'ot-appmenu-pop', label: 'Optimus menu', toggleId: 'ot-appmenu-btn', onClose: function () { setOpen(false); }, className: 'ot-appmenu-pop' },
+        p.tools && p.tools.length > 0 && h('ul', { className: 'ot-menu-list ot-appmenu-tools', 'aria-label': 'Tools' }, p.tools.map(function (t) {
+          return h('li', { key: t.label }, h('button', { type: 'button', 'data-menu-item': true, className: 'ot-menu-item ot-menu-item-tool', disabled: !!t.disabled,
+            onClick: function () { setOpen(false); if (t.onClick) t.onClick(); } },
+            h(Icon, { name: t.icon, size: 18, className: 'ot-menu-icon' }), h('span', { className: 'ot-menu-title' }, t.label)));
+        })),
         h('ul', { className: 'ot-menu-list' },
           h('li', null, h('button', { type: 'button', 'data-menu-item': true, className: 'ot-menu-item ot-menu-item-2', onClick: function () { setOpen(false); if (p.onReport) p.onReport(); } },
             h(Icon, { name: 'alert', size: 20, className: 'ot-menu-icon' }),
             h('span', { className: 'ot-menu-text' }, h('span', { className: 'ot-menu-title' }, 'Report a problem'), h('span', { className: 'text-mono-sm ot-muted' }, 'Tell the developers what went wrong'))))),
-        p.version && h('div', { className: 'ot-appmenu-ver text-mono-sm ot-muted' }, 'Optimus ' + p.version)));
+        // R2-3 (design v114): the running app's version from the shell (shell.crashStatus); with none, just "Optimus".
+        h('div', { className: 'ot-appmenu-ver text-mono-sm ot-muted' }, 'Optimus' + (p.version ? ' ' + p.version : ''))));
   }
 
   /* ---------- state: useProblemReport ---------- */
   /** opts: { flash(word), version }. Returns { raise(cause, key, ai), ai (ref: the AI's name for the ai prompt),
       open (true while the panel shows), openReport(operation?) (opens the same preview the menu opens, e.g. from a
       message's Report a problem; operation is an optional kind such as 'fix', otherwise as from the menu),
-      menu(), prompt(), panel() }: the three pieces ready to place. */
+      menu(tools?), prompt(), panel() }: the three pieces ready to place (tools: AppMenu's). */
   function useProblemReport(backend, opts) {
     var s = React.useState({ prompt: null, panel: null, version: null }), st = s[0], setSt = s[1];
     var optsRef = React.useRef(opts); optsRef.current = opts;
@@ -239,7 +247,7 @@
       raise: function (cause, key) { return c.raise(cause, key, cause === 'ai' ? ai.current : null); },
       ai: ai, open: !!st.panel,
       openReport: function (operation) { return c.open(typeof operation === 'string' && operation ? operation : undefined); },
-      menu: function () { return h(AppMenu, { version: (optsRef.current && optsRef.current.version) || st.version, onReport: function () { c.open(); } }); },
+      menu: function (tools) { return h(AppMenu, { tools: tools || null, version: (optsRef.current && optsRef.current.version) || st.version, onReport: function () { c.open(); } }); },
       prompt: function (className) {
         return st.prompt && h(ProblemPrompt, { key: st.prompt.key, className: className, cause: st.prompt.cause, ai: st.prompt.ai, onReport: c.report, onDismiss: c.dismiss });
       },

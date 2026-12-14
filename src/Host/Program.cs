@@ -35,7 +35,14 @@ for (var i = 0; i < args.Length; i++)
         case "--fixture-speed": speed = double.Parse(Next(), CultureInfo.InvariantCulture); break;
         case "--sample-seconds": sampleSeconds = double.Parse(Next(), CultureInfo.InvariantCulture); break;
         case "--idle-exit-seconds": idleSeconds = double.Parse(Next(), CultureInfo.InvariantCulture); break;
-        case "--dev-allow-any-client" or "--dev-allow-any-agent": devAllowAnyClient = true; break; // old name kept as an alias
+        case "--dev-allow-any-client" or "--dev-allow-any-agent": // old name kept as an alias
+            if (DevFlags.Refusal(args[i]) is { } refused)
+            {
+                Console.Error.WriteLine(refused);
+                return 64;
+            }
+            devAllowAnyClient = true;
+            break;
         case "--enable-firewall-handler": enableFirewallHandler = true; break;
         case "--enable-admin-actions": enableAdminActions = true; break;
         case DevLogSwitch.Argument: break; // read by DevLogSwitch below
@@ -123,12 +130,15 @@ try
 }
 catch (DataTooNewException ex)
 {
-    // A newer Optimus migrated this data folder. One line, no stack trace; the shell shows "needs update" and stops relaunching.
+    // A newer Optimus migrated this data folder; the file is left exactly as it is. One line, no stack trace; the shell
+    // reads the refusal (code, file and app versions), shows "needs update" and stops relaunching.
     Log($"needs_update: database schema v{ex.Found} is newer than this build supports (v{ex.Supported}); update Optimus");
+    StartupRefusal.Write(dataDir, DataTooNewException.Code, ex.Found, ex.Supported);
     userLock.Dispose();
     mutex.ReleaseMutex();
     return HostExitCodes.NeedsUpdate;
 }
+StartupRefusal.Clear(dataDir); // the database opened: a refusal left by an earlier start no longer holds
 
 
 HostServer StartServer() => HostServer.Start(new HostOptions

@@ -201,7 +201,7 @@
       ],
       items: [
         { about: { name: 'Contoso GX 4070 graphics card driver' }, kind: 'bug',
-          title: 'This graphics driver version can make games and videos freeze for a moment after the PC wakes from sleep',
+          title: 'This graphics driver can make games and videos freeze briefly after the PC wakes from sleep.',
           what: 'Contoso lists driver 551.23 as causing short freezes in games and video after the PC wakes from sleep. It happens on GX 40 series cards, and this PC has one. The freezes stop after a restart and come back after the next sleep. Version 552.12 fixes it. You can update from the Contoso app or from Windows Update. Until then, restarting instead of using sleep avoids it. Nothing on this PC was tested for it.',
           sources: ['https://support.contoso.com/drivers/551-23/known-issues', 'https://www.contoso.com/drivers/552-12', 'https://forums.contoso.com/t/stutter-after-sleep/88121'] },
         { about: { name: 'Wingtip Wi-Fi 7 adapter driver' }, kind: 'update', title: 'A newer Wi-Fi driver fixes dropouts after sleep',
@@ -378,6 +378,16 @@
     s = fold(s.replace(/<[^>]{0,200}>/g, ' ').replace(/\b(?:[a-z][a-z0-9+.-]{1,15}:\/\/|www\.)\S+/gi, ' ').replace(/[<>]/g, ' ').replace(/`/g, '\''));
     if (s.length > max) { var cut = s.lastIndexOf(' ', max - 1); s = (cut > max / 2 ? s.slice(0, cut) : s.slice(0, max - 1)).replace(/\s+$/, '') + '…'; }
     return s || null;
+  }
+  // Host CheckupPolicy.Title (Design v113 6.7): at most 100 characters; longer, the last sentence end within the cap that
+  // leaves at least 40 characters, else the last whole word within 99 characters plus "…"; never mid-word (no space: dropped).
+  function sentenceEndAt(s, i) { return i >= 1 && /[.!?]/.test(s[i]) && /[A-Za-z0-9]/.test(s[i - 1]) && i + 2 < s.length && s[i + 1] === ' ' && /[A-Z0-9]/.test(s[i + 2]); }
+  function checkupTitle(raw) {
+    var s = cleanText(raw, 4096);
+    if (!s || s.length <= 100) return s;
+    for (var i = 99; i >= 39; i--) if (sentenceEndAt(s, i)) return s.slice(0, i + 1);
+    var sp = s.lastIndexOf(' ', 99), cut = sp > 0 ? s.slice(0, sp).replace(/[\s,;:\-–—]+$/, '') : '';
+    return cut ? cut + '…' : null;
   }
   function fileName(p) { var s = String(p || ''); var i = Math.max(s.lastIndexOf('\\'), s.lastIndexOf('/')); return i >= 0 ? s.slice(i + 1) : s; }
   // Host ResearchPolicy.Apply (rules 1–4): what may be applied to one finding, or null.
@@ -713,7 +723,7 @@
     // §6.8 host rules on one result: `about` is an entry sent in this call, a known kind, plain text, ≥ 1 observed source.
     function checkItem(it, sent, observed) {
       if (!it || typeof it !== 'object' || typeof it.about !== 'string' || !sent[it.about] || CHECKUP_KINDS.indexOf(it.kind) < 0) return null;
-      var title = cleanText(it.title, 100); if (!title) return null;
+      var title = checkupTitle(it.title); if (!title) return null;
       var urls = (Array.isArray(it.sources) ? it.sources : []).map(cleanUrl).filter(function (u, i, a) { return u && observed[u] && a.indexOf(u) === i; }).slice(0, 3);
       if (!urls.length) return null;
       return { entry: sent[it.about], kind: it.kind, title: title, what: cleanText(it.what, 400) || '', urls: urls };
@@ -748,7 +758,11 @@
           var cid = Object.keys(fu.cards).filter(function (x) { return fu.cards[x].checkupKey === key; })[0] || null;
           if (!cid && Object.keys(fu.cards).filter(function (x) { return fu.cards[x].checkup; }).length >= CK.REPORT_CARDS) return;   // ≤ 8 per report
           var fields = { category: KIND_CATEGORY[k.kind] || 'diagnostics', title: k.title, text: k.what || k.title, why: k.what || k.title,
-            checkup: { kind: k.kind, sources: sources, checkedAt: iso(now()) }, addedBy: run.by.label, aiTainted: true };
+            checkup: { kind: k.kind, sources: sources, checkedAt: iso(now()) }, addedBy: run.by.label, aiTainted: true,
+            // The host's FixRoute (src/Engine/Agent/FixRoute.cs): Fix for me only on drivers, Windows and background results,
+            // never on end-of-life or firmware ones.
+            fixRoute: ['drivers', 'windows', 'background'].indexOf(area) >= 0 && k.kind !== 'end_of_life' &&
+              !/\b(?:bios|uefi|firmware|microcode|smbios|agesa)\b/i.test(k.entry.name + ' ' + k.title) };
           if (cid) { Object.assign(fu.cards[cid], fields); fu.revision += 1; return; }
           cid = 'card-' + hs[i];
           fu.cards[cid] = Object.assign({ id: cid, findingId: null, evidenceIds: [], options: ['Ask about this', 'Ignore'], guide: null, preview: null, actionId: null,

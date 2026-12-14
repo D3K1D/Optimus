@@ -5,9 +5,11 @@ using OptimizationTool.Engine;
 
 namespace OptimizationTool.Windows.Reliability;
 
-/// <summary>One present PnP device. <see cref="InstanceId"/> is only hashed into the subject, never stored.</summary>
+/// <summary>One present PnP device. <see cref="InstanceId"/> is only hashed into the subject, never stored (a root-enumerated
+/// device without any name gives its device-type segment, see <see cref="PnpNormalizer.IdName"/>). <see cref="NameFrom"/>: which
+/// property <see cref="Name"/> came from (friendly | description | bus), null without a name.</summary>
 internal sealed record RawDevice(string InstanceId, string? Name, string? Class, string? Provider, string? DriverVersion, DateTimeOffset? DriverDate,
-    bool StatusRead, int ProblemCode);
+    bool StatusRead, int ProblemCode, string? NameFrom = null);
 
 internal sealed record RawDevices(IReadOnlyList<RawDevice> Devices, bool Truncated, int StatusFailures);
 
@@ -48,13 +50,16 @@ internal static class PnpReader
                 if (id is null) continue;
                 var ok = Native.CM_Get_DevNode_Status(out var status, out var problem, data.DevInst, 0) == Native.CR_SUCCESS;
                 if (!ok) statusFailures++;
-                list.Add(new RawDevice(id,
-                    String(set, ref data, Native.DEVPKEY_Device_FriendlyName) ?? String(set, ref data, Native.DEVPKEY_Device_DeviceDesc),
+                // The name Device Manager shows: the friendly name, else the driver's description, else (no driver yet) the bus's.
+                var (name, from) = String(set, ref data, Native.DEVPKEY_Device_FriendlyName) is { } fn ? (fn, "friendly")
+                    : String(set, ref data, Native.DEVPKEY_Device_DeviceDesc) is { } dd ? (dd, "description")
+                    : String(set, ref data, Native.DEVPKEY_Device_BusReportedDeviceDesc) is { } bd ? (bd, "bus") : ((string?)null, (string?)null);
+                list.Add(new RawDevice(id, name,
                     String(set, ref data, Native.DEVPKEY_Device_Class),
                     String(set, ref data, Native.DEVPKEY_Device_DriverProvider),
                     String(set, ref data, Native.DEVPKEY_Device_DriverVersion),
                     FileTime(set, ref data, Native.DEVPKEY_Device_DriverDate),
-                    ok, ok && (status & Native.DN_HAS_PROBLEM) != 0 ? problem : 0));
+                    ok, ok && (status & Native.DN_HAS_PROBLEM) != 0 ? problem : 0, from));
                 data = new Native.SP_DEVINFO_DATA { cbSize = Marshal.SizeOf<Native.SP_DEVINFO_DATA>() };
             }
         }
@@ -99,6 +104,27 @@ internal static class PnpNormalizer
 {
     private static readonly TimeSpan OldDriver = TimeSpan.FromDays(730);
 
+    /// <summary>Device-type segments Windows uses for many unrelated root devices: they name no device.</summary>
+    private static readonly HashSet<string> GenericIdNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "NET", "SYSTEM", "DISPLAY", "MEDIA", "IMAGE", "PORTS", "UNKNOWN", "DEVICE",
+    };
+
+    /// <summary>
+    /// The name a device with no friendly name, description or bus name still carries: for a device software created itself
+    /// (enumerator ROOT, such as a VPN's virtual adapter <c>ROOT\WINTUN\0000</c>), the device-type segment of its ID
+    /// (<c>WINTUN</c>). Hardware IDs (USB, PCI: vendor and product numbers), generic types (<c>ROOT\NET\0000</c>), legacy
+    /// entries and the instance part are never used. Null when there is none.
+    /// </summary>
+    internal static string? IdName(string instanceId)
+    {
+        var parts = instanceId.Split('\\');
+        if (parts.Length != 3 || !parts[0].Equals("ROOT", StringComparison.OrdinalIgnoreCase)) return null;
+        var type = parts[1];
+        if (type.StartsWith("LEGACY_", StringComparison.OrdinalIgnoreCase) || GenericIdNames.Contains(type)) return null;
+        return System.Text.RegularExpressions.Regex.IsMatch(type, "^[A-Za-z][A-Za-z0-9_.-]{1,39}$") ? type : null;
+    }
+
     /// <summary>
     /// Summary fact (counts by class, problem count, drivers older than 2 years) plus one fact per device with a problem code.
     /// Per-device facts for healthy devices are left out to keep evidence small; the summary carries their counts.
@@ -109,9 +135,13 @@ internal static class PnpNormalizer
         foreach (var d in raw.Devices.Where(d => d.ProblemCode != 0))
         {
             var name = R.Clean(d.Name, 80);
+            var nameFrom = name.Length > 0 ? d.NameFrom ?? "friendly" : null;
+            if (name.Length == 0 && IdName(d.InstanceId) is { } idName) (name, nameFrom) = (idName, "device_id");
             var v = new JsonObject
             {
                 ["name"] = name.Length > 0 ? name : null,
+                // friendly | description | bus | device_id (a root device's type from its ID, e.g. a virtual adapter's driver); null: none.
+                ["nameFrom"] = nameFrom,
                 ["class"] = R.Clean(d.Class, 40),
                 ["problemCode"] = d.ProblemCode,
                 ["provider"] = d.Provider is null ? null : R.Clean(d.Provider, 60),

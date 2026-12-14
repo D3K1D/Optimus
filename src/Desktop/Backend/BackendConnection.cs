@@ -50,6 +50,18 @@ public sealed class BackendConnection(BackendOptions options, AppLog log) : IBac
     /// <summary>Raised on the pipe read loop with the params of each events.notify.</summary>
     public event Action<JsonNode?>? EventReceived;
 
+    private JsonObject? _reason;
+
+    /// <summary>
+    /// Why the launched host refused to start, read from its <see cref="StartupRefusal"/> when it exits as
+    /// "needs_update": <c>{code: "data_newer_than_app", fileVersion, appVersion}</c>. Null otherwise, and again after a retry.
+    /// Set before the detail that goes with it is raised, so a state post that carries that detail sees it.
+    /// </summary>
+    public JsonObject? StartupReason
+    {
+        get { lock (_stateLock) return _reason?.DeepClone().AsObject(); }
+    }
+
     public (BackendState State, JsonNode? Detail) Current
     {
         get { lock (_stateLock) return (_state, _detail?.DeepClone()); }
@@ -205,6 +217,45 @@ public sealed class BackendConnection(BackendOptions options, AppLog log) : IBac
     private int _retryRequested;
     private readonly SemaphoreSlim _wake = new(0, 1);
 
+    /// <summary>Renderer-callable <c>shell.setNewerDataAside</c> (F-6): move a "newer data" set aside on the user's OK, then relaunch.</summary>
+    public const string SetNewerDataAsideMethod = "shell.setNewerDataAside";
+
+    /// <summary>
+    /// F-6: the way out of a "newer data" refusal (code <c>data_newer_than_app</c>) the user believes is wrong. Called only
+    /// after the user's explicit OK on the page. Allowed only while that refusal is in force; takes the data folder's
+    /// <see cref="SingleHostLock"/> so no host has the database open, moves the database set aside under one stamp
+    /// (<see cref="OptimizationTool.Engine.Store.SetAsideNewer"/>; nothing is deleted), clears the refusal and relaunches the host, which starts a
+    /// new database. Result: <c>{movedAside: true}</c>, or <c>{movedAside: false, reason}</c> with reason
+    /// <c>not_newer_data</c> (no such refusal now), <c>not_newer</c> (the files no longer read as newer), <c>in_use</c>
+    /// (a host or another program has them) or <c>unavailable</c> (no data folder).
+    /// </summary>
+    /// <summary>S-33: true only while the host's "newer data" refusal (code <c>data_newer_than_app</c>) is in force.</summary>
+    public bool NewerDataRefused =>
+        StartupReason?["code"] is JsonValue code && code.TryGetValue<string>(out var c) && c == "data_newer_than_app";
+
+    public JsonObject SetNewerDataAside()
+    {
+        if (!NewerDataRefused) return Refused("not_newer_data");
+        if (options.DataDir is not { } dataDir) return Refused("unavailable");
+        string? movedTo, refusal;
+        using (var hostLock = SingleHostLock.TryAcquire(SingleHostLock.NameForCurrentUser(dataDir)))
+        {
+            if (hostLock is null) return Refused("in_use");
+            (movedTo, refusal) = OptimizationTool.Engine.Store.SetAsideNewer(dataDir);
+        }
+        if (refusal is not null) return Refused(refusal);
+        log.Warn($"backend: the newer data set was moved aside on the user's OK ({System.IO.Path.GetFileName(movedTo)}); starting a new database", ErrorSites.BackendNeedsUpdate);
+        StartupRefusal.Clear(dataDir);
+        RetryNow();
+        return new JsonObject { ["movedAside"] = true };
+
+        JsonObject Refused(string reason)
+        {
+            log.Warn($"backend: newer data not moved aside reason={reason}", ErrorSites.BackendNeedsUpdate);
+            return new JsonObject { ["movedAside"] = false, ["reason"] = reason };
+        }
+    }
+
     /// <summary>
     /// The page's "Try again": relaunch the host at once. Clears the backoff, the failure count and a "needs_update"
     /// stop (the user may have updated in the meantime). No effect while connected.
@@ -230,6 +281,7 @@ public sealed class BackendConnection(BackendOptions options, AppLog log) : IBac
             {
                 log.Info("backend: retry requested");
                 _needsUpdate = false;
+                lock (_stateLock) _reason = null;
                 _failedLaunches = 0;
                 _nextLaunchAt = 0;
                 delay = TimeSpan.FromMilliseconds(100);
@@ -291,6 +343,8 @@ public sealed class BackendConnection(BackendOptions options, AppLog log) : IBac
         {
             if (!_needsUpdate) log.Warn("backend: the host needs a newer Optimus (its data was written by a newer version); not relaunching", ErrorSites.BackendNeedsUpdate);
             _needsUpdate = true;
+            var reason = options.DataDir is { } dataDir ? StartupRefusal.Read(dataDir, _hostLaunchedAt.AddSeconds(-1)) : null;
+            lock (_stateLock) _reason = reason;
             SetDetail(JsonValue.Create("needs_update"));
             return "needs_update";
         }

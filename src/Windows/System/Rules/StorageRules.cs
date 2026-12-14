@@ -43,9 +43,15 @@ internal sealed class SystemVolumeLowRule : IRule
                 HighPerfOnBatteryRule.PreviewOptions,
                 ["Open Settings › System › Storage.", "Review Temporary files and Cleanup recommendations.", "Remove what you don’t need."],
                 "ms-settings:storagesense",
-                ActionId),
+                ActionId) { Observation = SpaceObservation(vol, free, cap) },
             ActionEligibility: "preview_available"));
     }
+
+    /// <summary>Design v114 (card bodies): "&lt;free&gt; free of &lt;size&gt; on &lt;drive&gt;." Only when the volume names its drive letter.</summary>
+    internal static string? SpaceObservation(EvidenceItem vol, double free, double cap) =>
+        vol.Str("letter") is { Length: 1 } letter && char.IsAsciiLetter(letter[0])
+            ? $"{RuleKit.Gib(free)} GiB free of {RuleKit.Gib(cap)} GiB on {letter.ToUpperInvariant()}:."
+            : null;
 }
 
 /// <summary>Other fixed volumes under 10% free (tiny partitions under 1 GiB are ignored).</summary>
@@ -80,7 +86,7 @@ internal sealed class VolumeLowRule : IRule
                     $"Drive {letter}: has {RuleKit.Gib(free)} GiB free. Would you like to review what’s on it?",
                     RuleKit.Options,
                     ["Open Settings › System › Storage.", $"Choose Storage used on other drives, then {letter}:.", "Move or remove what you don’t need."],
-                    "ms-settings:storagesense")));
+                    "ms-settings:storagesense") { Observation = SystemVolumeLowRule.SpaceObservation(v, free, cap) }));
         }
         return findings.Count == 0 ? RuleResult.Clear() : RuleResult.Found([.. findings]);
     }

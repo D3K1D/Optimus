@@ -13,7 +13,7 @@ public class StepGuardSecurityTests
         Assert.Equal("security", StepTags.Security);
         Assert.Contains(StepTags.Security, StepTags.All);
         Assert.Contains(StepTags.Security, StepTags.Red);
-        Assert.Equal("sg-3.5", StepGuard.CurrentVersion);
+        Assert.Equal("sg-3.9", StepGuard.CurrentVersion);
     }
 
     [Theory]

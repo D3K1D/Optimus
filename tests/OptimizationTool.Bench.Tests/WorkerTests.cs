@@ -49,13 +49,37 @@ public class WorkerTests
         Assert.False(w.IsRunning);
     }
 
+    /// <summary>
+    /// The real CPU part honours stop: it replies "stopped" (not a result) long before its 43 s run would end. Stop is
+    /// sent once the part reports progress, so the kernels are running. The bound is loose on purpose: on a shared CI
+    /// runner the below-normal kernel threads can be starved by other test processes. The 1 s product bound is
+    /// checked on a dev PC by <see cref="Real_cpu_part_stops_within_one_second"/>.
+    /// </summary>
     [Fact]
+    public void Real_cpu_part_stops_on_request()
+    {
+        var sink = new EventSink();
+        using var w = new Worker(sink.Writer, BenchScale.Full);
+        Assert.True(w.Handle(RunCpu));
+        Assert.NotNull(sink.WaitFor("progress", TimeSpan.FromSeconds(10)));
+        w.Handle("""{"cmd":"stop"}""");
+        var stopped = sink.WaitFor("stopped", TimeSpan.FromSeconds(10));
+        Assert.NotNull(stopped);
+        Assert.Equal("cpu", stopped.Value.Ev.GetProperty("part").GetString());
+        Assert.DoesNotContain(sink.Events, e => e.GetProperty("ev").GetString() is "failed" or "result");
+        SpinWait.SpinUntil(() => !w.IsRunning, 2000);
+        Assert.False(w.IsRunning);
+    }
+
+    /// <summary>The 1 s stop bound (§4) on the real CPU kernels, measured from the stop command. Needs an idle machine.</summary>
+    [Fact]
+    [Trait("Category", "Live")]
     public void Real_cpu_part_stops_within_one_second()
     {
         var sink = new EventSink();
         using var w = new Worker(sink.Writer, BenchScale.Full);
         Assert.True(w.Handle(RunCpu));
-        Thread.Sleep(600);
+        Assert.NotNull(sink.WaitFor("progress", TimeSpan.FromSeconds(5)));
         var sw = Stopwatch.StartNew();
         w.Handle("""{"cmd":"stop"}""");
         Assert.NotNull(sink.WaitFor("stopped", TimeSpan.FromSeconds(1)));

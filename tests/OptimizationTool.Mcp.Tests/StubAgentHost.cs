@@ -32,6 +32,9 @@ public sealed class StubAgentHost : IAsyncDisposable
     /// <summary>M9: a client this host refuses at agent.pair (-32013 client_not_supported, with <see cref="RefusalMessage"/>).</summary>
     public string? RefusedClient { get; set; }
     public string RefusalMessage { get; set; } = "Optimus no longer works with this client.";
+    /// <summary>S-5: answer every connection's first request as an elevated host refusing a normal-rights client (the real
+    /// host's <see cref="ConnectionRefusal"/>), then close.</summary>
+    public bool RefuseAsElevated { get; set; }
     /// <summary>tool.call handler: (name, arguments) → a full JSON-RPC response body (`result` or `error` member).</summary>
     public Func<string, JsonNode?, JsonObject> ToolHandler { get; set; } = (name, args) => new JsonObject
     {
@@ -58,6 +61,11 @@ public sealed class StubAgentHost : IAsyncDisposable
             {
                 await server.WaitForConnectionAsync(ct);
                 Interlocked.Increment(ref Connections);
+                if (RefuseAsElevated)
+                {
+                    await ConnectionRefusal.AnswerAndCloseAsync(server, ConnectionRefusal.HostElevated, "Optimus is running as administrator.", TimeSpan.FromSeconds(5));
+                    continue;
+                }
                 _current = server;
                 while (!ct.IsCancellationRequested)
                 {

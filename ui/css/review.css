@@ -1,0 +1,182 @@
+/* Optimus: the 0.9.5 review fixes (design v111) and card details (v112). Ported from the "0.9.5 review fixes" section at the
+   end of design/design-system/components/bundle.css; app additions are marked. Loaded after the other component sheets. */
+
+/* 6, 30: the sea fades behind the content column (a third of its strength there), full strength only at the sides. */
+.ot-wave-canvas { -webkit-mask-image: linear-gradient(90deg, #000 0, rgba(0,0,0,.32) calc(50% - 560px), rgba(0,0,0,.32) calc(50% + 560px), #000 100%);
+  mask-image: linear-gradient(90deg, #000 0, rgba(0,0,0,.32) calc(50% - 560px), rgba(0,0,0,.32) calc(50% + 560px), #000 100%); }
+
+/* A: scan progress is its own panel under the Ask box and toolbar, never on the box. */
+.ot-scanstat.is-panel { max-width: 680px; margin-top: var(--space-6); padding: var(--space-5); align-items: stretch; gap: var(--space-4); box-sizing: border-box; }
+.ot-scanstat.is-panel .ot-scanstat-line { justify-content: space-between; flex-wrap: wrap; gap: var(--space-2) var(--space-3); }
+.ot-scanstat-title { min-width: 0; }
+.ot-scanstat-btns { display: inline-flex; gap: var(--space-2); margin-left: auto; }
+.ot-scanstat.is-panel .ot-scanstat-cats { justify-content: flex-start; }
+.ot-scanstat-hint { margin: 0; }
+/* 13: the Done list's found items wrap instead of cutting. */
+.ot-spec-row { align-items: start; }
+.ot-spec-found { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+
+/* 4: two buttons in a panel's foot wrap instead of running off the left edge. */
+.ot-choice-foot { flex-wrap: wrap; }
+@media (max-width: 400px) { .ot-choice-foot > .ot-btn { flex: 1 1 auto; } }
+
+/* 5: one evidence chip style everywhere. */
+.ot-evchip { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-height: 32px; padding: 0 12px; border: 1px solid var(--control-stroke); border-radius: var(--radius-pill);
+  background: var(--surface); color: var(--ink); font: inherit; font-size: 13px; cursor: pointer; vertical-align: middle; }
+.ot-evchip.is-inline { min-height: 28px; padding: 0 10px; margin: 2px 0 2px 4px; }
+.ot-evchip > .ot-icon { flex: none; color: var(--ink-muted); }
+.ot-evchip-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ot-evchip:hover { background: var(--tint-hover); }
+.ot-evchip:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.ot-cite { min-height: 32px; height: auto; border-style: solid; border-color: var(--control-stroke); background: var(--surface); color: var(--ink); }
+.ot-summary-inline li .ot-cite { height: auto; min-height: 28px; }
+/* App addition: the answers' and replies' chips (22 px in additions.css) take the inline size. */
+.ot-answer .ot-cite, .ot-reply .ot-cite { height: auto; min-height: 28px; }
+.ot-rrow-mark { display: grid; place-items: center; width: 20px; height: 20px; margin-top: 1px; color: var(--verified); }
+.ot-rrow-mark.is-gap { color: var(--ink-muted); }
+
+/* E, P: the deck line over the cards. */
+.ot-deck { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2) var(--space-3); width: 100%; min-height: 40px; }
+.ot-deck-text { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; min-width: 0; }
+.ot-deck-pills { display: inline-flex; flex-wrap: wrap; gap: var(--space-2); }
+.ot-deck-pill { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 12px; border: 1px solid var(--control-stroke); border-radius: var(--radius-pill); background: var(--surface); color: var(--ink); font: inherit; cursor: pointer; }
+.ot-deck-pill.is-new { border-color: var(--accent); }
+.ot-deck-pill:hover { background: var(--tint-hover); }
+.ot-deck-pill:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+/* App addition: the line sits over the deck, as wide as the cards. */
+.ot-flow-main > .ot-deck { max-width: 1352px; margin-top: var(--space-5); padding: 0 var(--space-1); box-sizing: border-box; }
+.ot-flow-main > .ot-deck + .ot-cards { margin-top: var(--space-3); }
+
+/* M, 11: No's menu under its button. */
+.ot-nomenu { position: relative; display: inline-flex; }
+.ot-nomenu .ot-popover.ot-nomenu-pop { left: 0; right: auto; margin: 0; width: max-content; min-width: 200px; max-width: min(300px, calc(100vw - 48px)); z-index: 6; }
+
+/* B, J, I, C: "What's inside" is a full-width disclosure row with a chevron, with room above the buttons. */
+.ot-contents { margin-bottom: var(--space-3); }
+.ot-contents-btn { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 40px; padding: 6px 10px; border: 1px solid var(--grid-major); border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--surface) 60%, transparent); color: var(--ink); font: inherit; text-align: left; cursor: pointer; }
+.ot-contents-btn:hover { background: var(--tint-hover); }
+.ot-contents-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.ot-contents-btn > .ot-icon:first-child { flex: none; color: var(--ink-muted); }
+.ot-contents-size { margin-left: auto; text-align: right; }
+.ot-contents-chev { flex: none; color: var(--ink-muted); transition: transform .2s; }
+.ot-contents-btn[aria-expanded="true"] .ot-contents-chev { transform: rotate(90deg); }
+.ot-contents-btn:disabled { cursor: default; }
+
+/* O: a card the AI researched as safe keeps its category name but drops the category colour. */
+.ot-insight.is-safe, .ot-cards > .ot-stage-slot:not(:first-child) > .ot-insight.is-safe { background: var(--glass-fill); border-color: var(--glass-stroke); }
+
+/* 3: a long plan's Run / Not now stay in view (solid surface, a line above it) until the plan's end scrolls in.
+   App: the foot is .ot-approval-foot in this build. */
+.ot-approval.is-awaiting > .ot-approval-foot { position: sticky; bottom: 0; z-index: 2; margin: 0 calc(-1 * var(--space-5)) calc(-1 * var(--space-5)); padding: var(--space-3) var(--space-5);
+  background: var(--surface); border-top: 1px solid var(--grid-major); border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
+.ot-approval.is-incard.is-awaiting > .ot-approval-foot, .ot-insight .ot-approval.is-awaiting > .ot-approval-foot { margin: 0; padding: var(--space-2) var(--space-3); border: 1px solid var(--grid-major); border-radius: var(--radius-md); box-shadow: var(--shadow-neu-xs); }
+.ot-plan-admin { display: inline-flex; align-items: center; gap: 6px; }
+.ot-plan-admin > .ot-icon { flex: none; }
+
+/* 9: the top row (logo menu, AI pill) stays at the top on a solid band; the toolbar joins it as icons once its own row
+   scrolls away. */
+.ot-flow-stage.has-top > .ot-flow-top { position: sticky; top: 0; z-index: 5; margin-top: -20px; padding: 16px 0 12px; flex-wrap: wrap; row-gap: var(--space-2); }
+/* The stage's 20 px top padding stays above a sticky row (Chrome sticks it inside the padding), so the band reaches up over
+   it; otherwise content scrolling under the row shows through a 20 px strip at the top. */
+/* App (R1-1): the band reaches the window's edges with shadows, not with a box wider than the row. The design's box
+   reached 50vw past the row, which made the stage (the page's scroller) scroll sideways; shadows add nothing that can be
+   scrolled. The first shadow is the band; the second shows 1 px under it as the line; clip-path keeps both to the band. */
+.ot-flow-stage.has-top > .ot-flow-top::before { display: block; left: 0; right: 0; top: -20px; height: calc(100% + 20px); background: var(--ground);
+  box-shadow: 0 -100vmax 0 100vmax var(--ground), 0 calc(1px - 100vmax) 0 100vmax var(--grid-major); clip-path: inset(0 -100vmax -1px); }
+/* App (R1-1): the stage scrolls up and down only. Nothing in it is meant to scroll sideways. */
+.ot-flow-stage { overflow-x: hidden; }
+.ot-toolwrap.is-compact { width: auto; max-width: none; margin: 0; container-type: normal; }
+.ot-toolwrap.is-compact .ot-toolbar { margin-top: 0; }
+.ot-toolwrap.is-compact .ot-tb-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.ot-toolwrap.is-compact .ot-toolbar .ot-btn { width: 36px; padding: 0; justify-content: center; }
+/* App: the in-flow toolbar keeps its place (no jump) while its copy is in the top row. */
+.ot-toolwrap.is-away { visibility: hidden; }
+.ot-toolwrap.is-compact .ot-popover { width: min(520px, calc(100vw - 32px)); left: 50%; right: auto; transform: translateX(-50%); }
+@media (max-width: 560px) { .ot-flow-top > .ot-toolwrap.is-compact { order: 3; width: 100%; } .ot-toolwrap.is-compact .ot-toolbar { justify-content: center; } }
+.ot-earlier { display: flex; align-items: center; gap: 8px; width: 100%; max-width: 680px; min-height: 44px; margin-top: var(--space-3); padding: 8px 14px; border: 1px solid var(--glass-stroke); border-radius: var(--radius-md);
+  background: var(--glass-fill-strong); color: var(--ink); font: inherit; text-align: left; cursor: pointer; box-sizing: border-box; }
+.ot-earlier:hover { background: var(--tint-hover); }
+.ot-earlier:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.ot-earlier-chev { flex: none; color: var(--ink-muted); }
+.ot-earlier-q { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 17: the reminder line under Continue (no second dialog). */
+.ot-perm-later { margin: 0; text-align: right; }
+/* 23: the Ask fields show the focus ring around the whole field. */
+.ot-ask:focus-within, .ot-prompt:focus-within { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+/* 27: ghost buttons carry an outline so they don't read as disabled. */
+.ot-btn-ghost { box-shadow: inset 0 0 0 1px var(--control-stroke); }
+.ot-btn-ghost:disabled { box-shadow: inset 0 0 0 1px var(--grid-major); }
+/* 15: no text under 12 px. */
+.ot-rrow-tag, .ot-tag { font-size: 12px; }
+/* 16: every switch shows the focus ring on its track. */
+.ot-toggle input:focus-visible + .ot-toggle-track { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { .ot-contents-chev { transition: none; } }
+
+/* F: ultrawide. The content column grows with the window up to 1440 px: cards keep a 3-card row and grow to 440 px
+   each, answers up to 960 px; then it stays centred. */
+@media (min-width: 1200px) {
+  .ot-cards { max-width: 1352px; }
+  .ot-flow-main > .ot-answer-panel, .ot-flow-main > .ot-earlier, .ot-flow-main > .ot-summary-inline, .ot-flow-main > .ot-guide-answer { max-width: 960px; }
+}
+
+/* v112: card details, newer data, administrator request note */
+.ot-details { display: flex; flex-direction: column; gap: var(--space-2); }
+.ot-details-line, .ot-details-device p { margin: 0; }
+.ot-details-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.ot-details-list li { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; }
+.ot-details-device { display: flex; flex-direction: column; gap: 2px; }
+.ot-newer { max-width: 520px; display: flex; flex-direction: column; gap: var(--space-4); }
+.ot-newer p { margin: 0; }
+/* F-6 (design v114): the Start fresh line and its result lines. */
+.ot-newer .ot-insight-alts { margin-top: calc(-1 * var(--space-2)); justify-content: flex-end; }
+.ot-newer-status { display: flex; gap: var(--space-2); align-items: flex-start; color: var(--ink-muted); }
+.ot-newer-status > svg { flex: none; margin-top: 2px; color: var(--accent); }
+.ot-newer-status.is-fail > svg { color: var(--threat, var(--accent)); }
+.ot-adminnote { display: flex; align-items: flex-start; gap: 6px; margin: 0; }
+.ot-adminnote > .ot-icon { flex: none; margin-top: 2px; }
+
+/* G: History's Delete asks first, in the row. */
+.ot-history-row.is-confirm { flex-wrap: wrap; justify-content: space-between; gap: var(--space-2); padding: 6px 8px; }
+.ot-history-acts { display: inline-flex; gap: var(--space-2); }
+
+/* ---------- Round 2 (design v113, components/RoundTwo/README.md) ---------- */
+/* R1-4: the "+N new" pill is the one notice; it rings once when new cards arrive. */
+.ot-deck-pill.is-arrived { animation: ot-new-ring 1.2s ease-out 1; }
+@keyframes ot-new-ring { from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent); } to { box-shadow: 0 0 0 10px transparent; } }
+@media (prefers-reduced-motion: reduce) { .ot-deck-pill.is-arrived { animation: none; } }
+/* 16: a permission row's grey line is a sentence: sans 13 px, not monospace. */
+.ot-perm-line { font-family: var(--font-sans); font-size: 13px; line-height: 18px; }
+/* D-320: the permission line is a sentence (sans 13 px, ink-muted); under 480 px Permissions goes under the text, left-aligned with it. */
+.ot-perm-sum { font-family: var(--font-sans); font-size: 13px; line-height: 18px; font-weight: 500; }
+@media (max-width: 479px) {
+  .ot-perm-sum { grid-template-columns: auto minmax(0, 1fr); row-gap: 2px; }
+  .ot-perm-sum .ot-perm-change { grid-column: 2; justify-self: start; margin: 0 0 0 -8px; }
+}
+/* D-320: under 640 px the sticky top row is one row: the toolbar stays in the page and its tools are in the logo menu
+   (above a line); the menus they open drop under the logo. */
+@media (max-width: 639px) { .ot-flow-top > .ot-toolwrap.is-compact { display: none; }
+  /* The logo menu (it holds the tools here) stays inside the page at 320 px. */
+  .ot-appmenu .ot-popover.ot-appmenu-pop { width: min(calc(100vw - 48px), 300px); } }
+.ot-appmenu-tools { border-bottom: 1px solid var(--grid-major); padding-bottom: 4px; margin-bottom: 4px; }
+.ot-menu-item-tool { align-items: center; }
+.ot-menu-item-tool > .ot-menu-icon { margin-top: 0; }
+.ot-topmenus { display: contents; }
+.ot-flow-top > .ot-topmenus .ot-popover { left: 0; right: auto; margin: 0; width: min(100%, 520px); transform: none; }
+/* D-320: under 480 px the report's groups and rows give their width to the text (the tick column is 20 px everywhere). */
+@media (max-width: 479px) {
+  .ot-sheet-scroll { padding-left: var(--space-3); padding-right: var(--space-3); }
+  .ot-rgroup { padding: var(--space-3); }
+  .ot-rrow { gap: var(--space-2); padding: 8px 4px; }
+}
+/* D-320, M: a question card's further options on one quiet line under Yes · No · Later. */
+.ot-insight-alts { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; margin: calc(-1 * var(--space-1)) 0 0; }
+.ot-alt-link { min-height: 32px; padding: 0 4px; border: 0; background: none; color: var(--accent); font: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; border-radius: var(--radius-sm); }
+.ot-alt-link:hover { background: var(--tint-hover); }
+.ot-alt-link:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+/* v113 (ReviewComplete): under 480 px a done-list row's state and Undo go under its text, so the row never runs past the panel. */
+@media (max-width: 479px) {
+  .ot-change-row { grid-template-columns: 20px minmax(0, 1fr); }
+  .ot-change-end { grid-column: 2; flex-wrap: wrap; }
+}

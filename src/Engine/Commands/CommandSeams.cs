@@ -86,6 +86,13 @@ public sealed record ClassifyContext(
 
     internal string? RunEnv(string name) => StepEnvironment is { } step ? step(name) : Env(name);
 
+    /// <summary>
+    /// S-follow: whether a file or folder is at a full drive path now (read-only). The guard's S-6 rule tags an overwrite
+    /// only when its target is there. Null: can't tell, so every overwrite is tagged (tests and any caller without a disk).
+    /// The host and the helper both set <see cref="GuardDisk.Exists"/>, so they read a plan the same way.
+    /// </summary>
+    public Func<string, bool>? ItemExists { get; init; }
+
     internal string WindowsFolder()
     {
         if (!string.IsNullOrEmpty(SystemRoot)) return SystemRoot.TrimEnd('\\');

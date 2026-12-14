@@ -155,6 +155,11 @@ public class SingleHostLockTests
             var file = await File.ReadAllTextAsync(OptimizationTool.Transport.Logging.AppLog.PathFor(dataDir, "host"));
             Assert.Contains($"needs_update: database schema v{Migrations.Latest + 1}", file);
             Assert.Contains(" start ", file);
+            // For the shell: the refusal's code with the file's and the app's versions.
+            var reason = StartupRefusal.Read(dataDir, DateTime.UtcNow.AddMinutes(-5))!;
+            Assert.Equal("data_newer_than_app", reason["code"]!.GetValue<string>());
+            Assert.Equal(Migrations.Latest + 1, reason["fileVersion"]!.GetValue<int>());
+            Assert.Equal(Migrations.Latest, reason["appVersion"]!.GetValue<int>());
         }
         finally
         {

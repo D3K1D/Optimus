@@ -32,6 +32,8 @@
   function neverOf(s) {
     if (!s || !s.refused) return null;
     if (s.never === 'hardware') return 'hardware';
+    // Design v113 item 5: a command over the length limit (the host's never "tooLong", refusal too_large).
+    if (s.never === 'tooLong' || s.refused.code === 'too_large') return 'tooLong';
     if (s.tier !== 'blocked' && s.tier !== 'blockedByTarget') return null;
     return HIDDEN_CODES[s.refused.code] ? 'hidden' : true;
   }
@@ -117,7 +119,9 @@
         command: command ? s.command || '' : undefined, undoCommand: command ? s.undoCommand || null : undefined, undo: undo, admin: !!s.admin,
         tags: stepTags(s.tags), needs: (s.needs || []).map(function (n) { return idxOf[n]; }).filter(function (i) { return i != null; }),
         never: neverOf(s) || undefined, refusedText: refusedText(s) || undefined,
-        danger: s.tier === 'danger' || (s.tags || []).indexOf(DANGER_TAG) >= 0 || undefined };
+        danger: s.tier === 'danger' || (s.tags || []).indexOf(DANGER_TAG) >= 0 || undefined,
+        // Design v113 item 5: why the guard made it danger (its badge and red line); absent: "Can't tell what it deletes".
+        dangerReason: s.tier === 'danger' && typeof s.dangerReason === 'string' ? s.dangerReason : undefined };
       if (!command) v.rows = (s.rows || []).map(function (r) { return [r.label, r.before, r.after]; });
       if (s.refused) v.ticked = false;
       if (entry.blockedAt != null && entry.blockedAt === s.n && !ran) v.blockedText = HOST_WORDS.blocked_in_sequence;
@@ -163,12 +167,22 @@
        unavailable action_active | scan_active | bench_active   busy | scan | benchmark
        unavailable blocked_in_sequence (n)  the step's own line (the host's sentence); without n, the footer
        unavailable parser_unavailable | admin_steps_later       the host's sentence in the footer
+       unavailable too_long (Design v113 item 5)  the "This plan can't run" banner; tooLongAt: the index of the first ticked
+                                                   step whose command is over the limit (steps, ticked: the plan's), else -1
        anything else (not_ticked, bad_ticks, no_restore_point, a shell error)   "Couldn’t start: Windows didn’t answer." */
+  var MAX_STEP_COMMAND = 4096;
   var BUSY_CAUSE = { action_active: 'busy', scan_active: 'scan', bench_active: 'benchmark' };
   var NO_ANSWER = 'Windows didn’t answer.';
-  function approvalError(r) {
+  function approvalError(r, steps, ticked) {
     var s = (r && r.status) || 'error', e = (r && r.error) || null;
     if (s === 'approved' || s === 'stale' || s === 'expired') return null;
+    if (e === 'too_long') {
+      var at = -1;
+      (steps || []).forEach(function (st, i) {
+        if (at < 0 && (!ticked || ticked.indexOf(st.n) >= 0) && typeof st.command === 'string' && st.command.length > MAX_STEP_COMMAND) at = i;
+      });
+      return { errorCause: null, error: null, blockedAt: null, tooLongAt: at };
+    }
     if (s === 'cancelled') return { errorCause: 'closed', error: null, blockedAt: null };
     if (s === 'unavailable' && BUSY_CAUSE[e]) return { errorCause: BUSY_CAUSE[e], error: null, blockedAt: null };
     if (s === 'unavailable' && e === 'blocked_in_sequence') {

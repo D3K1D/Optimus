@@ -336,6 +336,46 @@ internal sealed class StepGuardPaths
             || s.Contains(@"\Dnscache\Parameters", StringComparison.OrdinalIgnoreCase);
     }
 
+    // ---- Autostart places (S-2): what Windows starts on its own at the next sign-in or start.
+
+    private static readonly string[][] AutostartFolder = [["Start Menu", "Programs", "Startup"]];
+
+    /// <summary>A file in (or the folder itself of) a Startup folder, the user's or all users': Windows opens every file
+    /// there at sign-in.</summary>
+    public static bool Autostart(GuardPath p)
+    {
+        if (p.Kind != GuardPathKind.FileSystem) return false;
+        foreach (var f in AutostartFolder)
+            for (var i = 1; i + f.Length <= p.Segments.Count; i++)
+                if (Enumerable.Range(0, f.Length).All(k => SegmentMatch(p.Segments[i + k], f[k]))) return true;
+        return false;
+    }
+
+    private static readonly string[] RunKeys = ["Run", "RunOnce", "RunOnceEx", "RunServices", "RunServicesOnce"];
+
+    /// <summary>
+    /// Whether a registry value written at <paramref name="p"/> with the name <paramref name="name"/> (null: not known) is a
+    /// command Windows starts later: any value of a Run or RunOnce key (HKCU, HKLM, HKU\*, 32-bit view, the Explorer policy),
+    /// Winlogon's Shell and Userinit, and an Image File Execution Options Debugger.
+    /// </summary>
+    public static bool AutostartValue(GuardPath p, string? name)
+    {
+        if (p.Kind != GuardPathKind.Registry || p.Segments.Count < 2) return false;
+        var segs = p.Segments.Skip(p.Segments[0] == "HKU" ? 2 : 1).ToList();
+        if (p.Segments[0] is not ("HKCU" or "HKLM" or "HKU")) return false;
+        if (segs.Count > 1 && SegmentMatch(segs[1], "Wow6432Node")) segs.RemoveAt(1);
+        bool Starts(params string[] want) => segs.Count >= want.Length && want.Select((w, i) => SegmentMatch(segs[i], w)).All(x => x);
+        bool Is(params string[] want) => segs.Count == want.Length && Starts(want);
+        bool Named(params string[] names) => name is null || names.Any(n => SegmentMatch(name, n));
+        foreach (var run in RunKeys)
+            if (Is("Software", "Microsoft", "Windows", "CurrentVersion", run)) return true;
+        if (Is("Software", "Microsoft", "Windows", "CurrentVersion", "Policies", "Explorer", "Run")) return true;
+        if (Is("Software", "Microsoft", "Windows NT", "CurrentVersion", "Winlogon")) return Named("Shell", "Userinit");
+        if (segs.Count == 6 && Starts("Software", "Microsoft", "Windows NT", "CurrentVersion", "Image File Execution Options"))
+            return Named("Debugger");
+        return false;
+    }
+
     private static readonly Regex Short83 = new(@"^([^~]{1,6})~[0-9]+(\.[^.]{0,3})?$", RegexOptions.CultureInvariant);
 
     internal static bool HasWildcard(string s) => s.IndexOfAny(['*', '?', '[']) >= 0;

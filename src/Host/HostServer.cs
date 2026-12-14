@@ -96,6 +96,8 @@ public sealed class HostServer : IAsyncDisposable
     private readonly Action<string> _log;
     private readonly PipeSecurity _security;
     private readonly (SecurityIdentifier User, uint Session) _self;
+    /// <summary>S-5: this host's integrity level RID; a client below it is refused.</summary>
+    private readonly uint _selfIntegrity;
     private readonly CancellationTokenSource _stop = new();
     private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ConcurrentDictionary<Connection, byte> _connections = new();
@@ -117,6 +119,7 @@ public sealed class HostServer : IAsyncDisposable
         _engine = engine;
         _log = options.Log ?? (_ => { });
         _self = ClientIdentity.Current();
+        _selfIntegrity = ClientIdentity.CurrentIntegrity();
         _security = CreateSecurity(_self.User);
     }
 
@@ -245,6 +248,15 @@ public sealed class HostServer : IAsyncDisposable
         {
             AppLog.Current.Warn($"rpc: client refused pid={client.ProcessId} reason=other_user_or_session", ErrorSites.HostClientRefused);
             await pipe.DisposeAsync().ConfigureAwait(false);
+            return;
+        }
+        // S-5: an elevated host (Optimus run as administrator) accepts only clients at its own integrity level or above.
+        if (!ClientIdentity.IntegrityAllowed(client.Integrity, _selfIntegrity))
+        {
+            AppLog.Current.Warn($"rpc: client refused pid={client.ProcessId} reason=lower_integrity", ErrorSites.HostClientRefused);
+            // The client is told why (its first request gets the error), so the MCP bridge can tell the AI client.
+            await ConnectionRefusal.AnswerAndCloseAsync(pipe, ConnectionRefusal.HostElevated,
+                "Optimus is running as administrator and accepts only clients that run as administrator too.", TimeSpan.FromSeconds(5)).ConfigureAwait(false);
             return;
         }
 

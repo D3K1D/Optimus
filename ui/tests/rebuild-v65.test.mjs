@@ -99,12 +99,13 @@ test('the fixture’s fix plans carry each step’s handler trade-offs, so the c
   assert.deepEqual(nodes(line).filter((n) => n.type === 'li').map(text), STARTUP_BOTH);
 });
 
-test('rendering: one → “Trade-off: …” line; several → “Trade-offs:” and a list; mono and muted, after the rows, before the badges', () => {
+test('rendering: one → “Trade-off: …” line; several → “Trade-offs:” and a list; plain and muted, after the rows, before the badges', () => {
   const v = FIX.planView(fix, null);
   const tree = OT.ApprovalCard({ title: 'Quieter startup', state: v.state, steps: v.steps, onApprove: noop, onDecline: noop });
   const lines = nodes(tree).filter((n) => has(n, 'ot-plan-tradeoff'));
   assert.equal(lines.length, 2);
-  lines.forEach((n) => assert.ok(has(n, 'text-mono-sm') && has(n, 'ot-muted')));
+  // Design v111 item 25: sentences in plans are plain text (no monospace).
+  lines.forEach((n) => assert.ok(has(n, 'text-callout') && has(n, 'ot-muted') && !has(n, 'text-mono-sm')));
   assert.equal(lines[0].type, 'p');
   assert.equal(text(lines[0]), 'Trade-off: Ads in apps are no longer personalised by this ID.');
   assert.equal(nodes(lines[0]).filter((n) => n.type === 'ul').length, 0);

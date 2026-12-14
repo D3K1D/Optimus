@@ -60,6 +60,11 @@ internal sealed class HostBridge(BridgeOptions options) : IAsyncDisposable
     public const string NotRunningMessage =
         "Optimus isn't running. Open Optimus to connect, then call this tool again.";
 
+    /// <summary>S-5: the host runs as administrator and this bridge doesn't, so the host refused it (code host_elevated).</summary>
+    public const string HostElevatedMessage =
+        "Optimus is running as administrator and this AI client isn't, so Optimus refused the connection. "
+        + "Ask the user to close Optimus and open it normally (not as administrator), then call this tool again.";
+
     private static readonly HashSet<string> PairingLostReasons =
         ["not_paired", "unpaired", "pairing_required", "pairing_unknown", "pairing_expired", "unknown_pairing"];
 
@@ -170,10 +175,17 @@ internal sealed class HostBridge(BridgeOptions options) : IAsyncDisposable
         catch (Exception e) when (e is JsonRpcException or IOException or OperationCanceledException && !ct.IsCancellationRequested)
         {
             await rpc.DisposeAsync().ConfigureAwait(false);
-            AppLog.Current.Warn($"hello failed: {(e is JsonRpcException j ? j.Code.ToString() : e.GetType().Name)}", ErrorSites.McpHelloFailed);
-            throw e is JsonRpcException { Code: -32010 }
-                ? new HostUnavailableException("unavailable", "This Optimus version doesn't support Claude Code yet. Update Optimus.")
-                : new HostUnavailableException("unavailable", "Optimus refused the connection. Use the bridge installed with the app, then call this tool again.");
+            AppLog.Current.Warn($"hello failed: {(e is JsonRpcException j ? j.Code.ToString() : e.GetType().Name)}"
+                + (e is JsonRpcException { ErrorData: JsonObject d } && d["reason"] is JsonValue r && r.TryGetValue<string>(out var why) && why == ConnectionRefusal.HostElevated ? " reason=host_elevated" : ""),
+                ErrorSites.McpHelloFailed);
+            throw e switch
+            {
+                JsonRpcException { Code: -32010 } => new HostUnavailableException("unavailable", "This Optimus version doesn't support Claude Code yet. Update Optimus."),
+                JsonRpcException { Code: ConnectionRefusal.Code, ErrorData: JsonObject data } when data["reason"] is JsonValue reason
+                    && reason.TryGetValue<string>(out var code) && code == ConnectionRefusal.HostElevated
+                    => new HostUnavailableException(ConnectionRefusal.HostElevated, HostElevatedMessage),
+                _ => new HostUnavailableException("unavailable", "Optimus refused the connection. Use the bridge installed with the app, then call this tool again."),
+            };
         }
 
         AppLog.Current.Info("connected");

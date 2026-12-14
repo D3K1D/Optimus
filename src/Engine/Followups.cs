@@ -59,8 +59,23 @@ internal sealed class Followups(Store store, Fixture fixture)
         card["actionParameters"] = draft.Card.ActionParameters?.DeepClone();
         // m9 §20.2: the changes that usually fit this card (a hint for the fix turn; never shown to the renderer).
         if ((draft.Card.Suggests ?? way?.Suggests) is { Count: > 0 } suggests) card["suggests"] = Json.Array(suggests);
+        // The facts behind the card text (counts with the items they count, error meanings, device names): shown as data.
+        if (draft.Card.Details is { Count: > 0 } details) card["details"] = details.DeepClone();
+        // Design v113 (D, L): the rule's own extra fact as the card body; never the title or the text repeated.
+        if (ObservationOf(draft) is { } observation) card["observation"] = observation;
         OfferIntended(card, finding.Text("ruleId"));
         return card;
+    }
+
+    /// <summary>The draft's observation, trimmed; null when empty or when it only repeats the card's title or text.</summary>
+    internal static string? ObservationOf(FindingDraft draft)
+    {
+        var o = draft.Card.Observation?.Trim();
+        if (string.IsNullOrEmpty(o)) return null;
+        static string Plain(string s) => s.Trim().TrimEnd('.', '?', '!', '…').Trim();
+        var plain = Plain(o);
+        return plain.Length == 0 || string.Equals(plain, Plain(draft.Title), StringComparison.OrdinalIgnoreCase)
+            || string.Equals(plain, Plain(draft.Card.Text), StringComparison.OrdinalIgnoreCase) ? null : o;
     }
 
     private static JsonObject Base(string reportId, JsonObject finding, string title, string text, JsonNode options, JsonNode? guide, string? settingsUri) => new()
@@ -93,7 +108,8 @@ internal sealed class Followups(Store store, Fixture fixture)
         {
             var disposition = Dispositions.Active(db, card.Text("fingerprint"), card.Text("ruleId"), card.Text("severity"));
             if (disposition is null) queue.Add(card.Text("id"));
-            else decisions.Add(new JsonObject { ["cardId"] = card.Text("id"), ["status"] = disposition.Text("status"), ["via"] = "disposition" });
+            // carried: hidden by an earlier decision when the deck was built (never on screen in this report; see Counts).
+            else decisions.Add(new JsonObject { ["cardId"] = card.Text("id"), ["status"] = disposition.Text("status"), ["via"] = "disposition", ["carried"] = true });
         }
 
         var state = new JsonObject
@@ -271,30 +287,104 @@ internal sealed class Followups(Store store, Fixture fixture)
             Dispositions.Clear(db, finding);
 
             var (revision, state) = Load(db, reportId);
-            var cards = state["cards"]!.AsArray().Select(c => c!.AsObject()).ToList();
-            var reentering = Decisions(state).Select(d => d!.AsObject())
-                .Where(d => d.Text("via") == "disposition")
-                .Select(d => cards.First(c => c.Text("id") == d.Text("cardId")))
-                .Where(c => Dispositions.Active(db, c.Text("fingerprint"), c.Text("ruleId"), c.Text("severity")) is null)
-                .OrderBy(c => c.Text("findingId") == findingId ? 0 : 1)
-                .Select(c => c.Text("id")).ToList();
-            // Design v96: a card that comes back from "resolved" is a plain card: its fix attempt ends and its opinion and note go
-            // (as fix.dismiss), so Resolved is not offered again until the AI looks again. An attempt still in progress is kept.
-            var wasResolved = Decisions(state).Where(d => d.Text("via") == "disposition" && d.Text("status") == Dispositions.Resolved)
-                .Select(d => d.Text("cardId")).ToHashSet();
-            foreach (var cardId in reentering.Where(wasResolved.Contains))
-            {
-                if (FixAttempts.Current(db, cardId) is { } attempt && !FixAttempts.Active(db, cardId) && FixAttempts.CheckRequestOf(db, attempt.Id) is null)
-                    FixAttempts.Dismiss(db, attempt);
-                var card = cards.First(c => c.Text("id") == cardId);
-                foreach (var field in new[] { "note", "noteBy", "noteTaskId", "noteTainted" }) card.Remove(field);
-            }
-            foreach (var cardId in reentering) SetDecision(state, cardId, "restored", via: null);
-            var queue = IdList(Queue(state));
-            SetQueue(state, reentering.Concat(queue.Where(id => !reentering.Contains(id))));
+            Reenter(db, state, findingId);
             return Save(db, reportId, revision, state);
         }));
         return result;
+    }
+
+    /// <summary>A decision that set the card aside to come back: Later in this report, or the finding's Snooze (a disposition).</summary>
+    private static bool IsSnoozed(JsonNode? decision) => decision.Text("status") is "later" or "snoozed";
+
+    /// <summary>
+    /// UI review E/P: followup.snoozed {reportId} → {reportId, revision, cards: [{cardId, findingId, title, category, status, until}]}:
+    /// the report's cards set aside with Later (status later, until null) or whose finding is snoozed (status snoozed, until the
+    /// disposition's end, null once it has ended), in the order they were set aside.
+    /// </summary>
+    public JsonNode Snoozed(JsonObject p)
+    {
+        var reportId = P.Req(p, "reportId", 64);
+        return store.Read(db =>
+        {
+            var (revision, state) = Load(db, reportId);
+            var queue = IdList(Queue(state)).ToHashSet(StringComparer.Ordinal);
+            var cards = new JsonArray();
+            foreach (var d in Decisions(state).Where(d => IsSnoozed(d) && !queue.Contains(d.Text("cardId"))))
+            {
+                var card = Card(state, d.Text("cardId"));
+                var status = d.Text("status");
+                cards.Add(new JsonObject
+                {
+                    ["cardId"] = card.Text("id"),
+                    ["findingId"] = card.Text("origin") != "ai" && card.Text("findingId") is { Length: > 0 } fid ? fid : null,
+                    ["title"] = card.Text("title"), ["category"] = card.Text("category"), ["status"] = status,
+                    ["until"] = status == "snoozed"
+                        ? Dispositions.Active(db, card.Text("fingerprint"), card.Text("ruleId"), card.Text("severity")) is { } active && active.Text("status") == "snoozed"
+                            ? active["expiresAt"]?.DeepClone() : null
+                        : null,
+                });
+            }
+            return (JsonNode)new JsonObject { ["reportId"] = reportId, ["revision"] = revision, ["cards"] = cards };
+        });
+    }
+
+    /// <summary>
+    /// UI review E/P: followup.unsnooze {idempotencyKey, reportId, cardId} → the followup.get view. A card put off with Later
+    /// comes back to the front of the queue (as followup.respond restore); a card whose finding is snoozed has that
+    /// disposition cleared and re-enters as finding.clearDisposition does (its card first). Any other card: -32013 not_snoozed.
+    /// </summary>
+    public JsonNode Unsnooze(JsonObject p)
+    {
+        var key = P.IdempotencyKey(p);
+        var reportId = P.Req(p, "reportId", 64);
+        var cardId = P.Req(p, "cardId", 64);
+        var (result, _) = store.Write(db => Idempotency.Run(db, "followup.unsnooze", key, p, () =>
+        {
+            var (revision, state) = Load(db, reportId);
+            var card = Card(state, cardId);
+            var decision = Decisions(state).FirstOrDefault(d => d.Text("cardId") == cardId)?.AsObject();
+            if (decision is null || !IsSnoozed(decision) || IdList(Queue(state)).Contains(cardId))
+                throw RpcError.State("not_snoozed", "That card is not snoozed.");
+            if (decision.Text("status") == "snoozed")
+            {
+                var findingId = card.Text("findingId");
+                Dispositions.Clear(db, FindFinding(db, reportId, findingId));
+                Reenter(db, state, findingId);
+            }
+            else
+            {
+                SetDecision(state, cardId, "restored", via: null);
+                SetQueue(state, new[] { cardId }.Concat(IdList(Queue(state)).Where(x => x != cardId)));
+            }
+            return Save(db, reportId, revision, state);
+        }));
+        return result;
+    }
+
+    /// <summary>After a disposition is cleared: every card it hid re-enters the queue (the finding's card first), restored.</summary>
+    private static void Reenter(Db db, JsonObject state, string findingId)
+    {
+        var cards = state["cards"]!.AsArray().Select(c => c!.AsObject()).ToList();
+        var reentering = Decisions(state).Select(d => d!.AsObject())
+            .Where(d => d.Text("via") == "disposition")
+            .Select(d => cards.First(c => c.Text("id") == d.Text("cardId")))
+            .Where(c => Dispositions.Active(db, c.Text("fingerprint"), c.Text("ruleId"), c.Text("severity")) is null)
+            .OrderBy(c => c.Text("findingId") == findingId ? 0 : 1)
+            .Select(c => c.Text("id")).ToList();
+        // Design v96: a card that comes back from "resolved" is a plain card: its fix attempt ends and its opinion and note go
+        // (as fix.dismiss), so Resolved is not offered again until the AI looks again. An attempt still in progress is kept.
+        var wasResolved = Decisions(state).Where(d => d.Text("via") == "disposition" && d.Text("status") == Dispositions.Resolved)
+            .Select(d => d.Text("cardId")).ToHashSet();
+        foreach (var cardId in reentering.Where(wasResolved.Contains))
+        {
+            if (FixAttempts.Current(db, cardId) is { } attempt && !FixAttempts.Active(db, cardId) && FixAttempts.CheckRequestOf(db, attempt.Id) is null)
+                FixAttempts.Dismiss(db, attempt);
+            var card = cards.First(c => c.Text("id") == cardId);
+            foreach (var field in new[] { "note", "noteBy", "noteTaskId", "noteTainted" }) card.Remove(field);
+        }
+        foreach (var cardId in reentering) SetDecision(state, cardId, "restored", via: null);
+        var queue = IdList(Queue(state));
+        SetQueue(state, reentering.Concat(queue.Where(id => !reentering.Contains(id))));
     }
 
     private static JsonObject FindFinding(Db db, string reportId, string findingId) =>
@@ -694,6 +784,7 @@ internal sealed class Followups(Store store, Fixture fixture)
         var existing = Decisions(state).FirstOrDefault(d => d.Text("cardId") == cardId)?.AsObject();
         if (existing is null) Decisions(state).Add(existing = new JsonObject { ["cardId"] = cardId });
         existing["status"] = status;
+        existing.Remove("carried"); // decided in this report
         if (via is null) existing.Remove("via"); else existing["via"] = via;
     }
 
@@ -861,6 +952,33 @@ internal sealed class Followups(Store store, Fixture fixture)
         return false;
     }
 
+    /// <summary>
+    /// UI review E/P: the deck's counts. shown: the cards on screen (the queue's first three); newFromCheckup: check-up cards
+    /// queued behind them that were never decided (arrived from the online check-up, not yet on screen); waiting: the other
+    /// queued cards behind the shown ones; snoozed: cards set aside with Later or a finding's Snooze; reviewed: cards decided
+    /// in this report (not snoozed, not hidden by an earlier decision when the deck was built); toReview (Design v113 6.2, the
+    /// "n to review"): shown + waiting + snoozed. New check-up cards are not counted until +N new brings them on screen.
+    /// </summary>
+    internal static JsonObject Counts(JsonObject state, IReadOnlyList<string> queue)
+    {
+        var byId = state["cards"]!.AsArray().OfType<JsonObject>().ToDictionary(c => c.Text("id"), StringComparer.Ordinal);
+        var decided = Decisions(state).OfType<JsonObject>().ToDictionary(d => d.Text("cardId"), StringComparer.Ordinal);
+        var queued = queue.ToHashSet(StringComparer.Ordinal);
+        var shown = Math.Min(VisibleCards, queue.Count);
+        var fresh = queue.Skip(VisibleCards).Count(id => byId.TryGetValue(id, out var c) && c["checkup"] is JsonObject && !decided.ContainsKey(id));
+        var off = decided.Values.Where(d => !queued.Contains(d.Text("cardId"))).ToList();
+        var snoozed = off.Count(IsSnoozed);
+        return new JsonObject
+        {
+            ["shown"] = shown,
+            ["waiting"] = queue.Count - shown - fresh,
+            ["newFromCheckup"] = fresh,
+            ["snoozed"] = snoozed,
+            ["reviewed"] = off.Count(d => !IsSnoozed(d) && d["carried"]?.GetValue<bool>() != true),
+            ["toReview"] = queue.Count - fresh + snoozed,
+        };
+    }
+
     private static JsonObject View(Db db, string reportId, (long Revision, JsonObject State) loaded)
     {
         var (revision, state) = loaded;
@@ -872,7 +990,15 @@ internal sealed class Followups(Store store, Fixture fixture)
             var stored = Card(state, id);
             var view = (JsonObject)stored.DeepClone();
             var sourceTaskId = view["aiTaskId"]?.GetValue<string>(); // m5 §5: the task that added an AI card (its evidence lives there)
+            // UI review M: Fix for me only where Optimus has a way to fix it (derived on read from the stored card, before
+            // the check-up key is removed).
+            view["fixRoute"] = Agent.FixRoute.Has(stored);
             foreach (var field in Internal) view.Remove(field);
+            // UI review N: a check-up source's title is cleaned when read too (cards stored before the rules).
+            if (view["checkup"] is JsonObject ck && ck["sources"] is JsonArray cks)
+                foreach (var src in cks.OfType<JsonObject>())
+                    if (src["domain"] is JsonValue dv && dv.TryGetValue<string>(out var dom) && dom.Length > 0)
+                        src["title"] = Agent.ResearchPolicy.DisplayTitle(src["title"] is JsonValue tv && tv.TryGetValue<string>(out var t) ? t : null, dom);
             view["settingsUri"] ??= null;
             // M5: every card says where it came from; an AI note (plain, untrusted text) and the label of who wrote it.
             view["origin"] ??= "report";
@@ -895,12 +1021,21 @@ internal sealed class Followups(Store store, Fixture fixture)
         var card = queue.Count > 0 ? CardView(queue[0]) : null;
         // v1.4: the next ≤ 2 queued cards; respond and dispositions accept any of the three.
         var upcoming = new JsonArray(queue.Skip(1).Take(VisibleCards - 1).Select(id => (JsonNode?)CardView(id)).ToArray());
+        var counts = Counts(state, queue);
         return new JsonObject
         {
             ["reportId"] = reportId,
             ["revision"] = revision,
             ["total"] = cards.Count,
             ["pendingCount"] = queue.Count,
+            ["counts"] = counts,
+            // UI review E/P: the first shown card's number and the total its "n / N" counts to (cards reviewed in this
+            // report, shown and waiting; snoozed and new check-up cards are not in it, so it holds still while they arrive).
+            ["position"] = new JsonObject
+            {
+                ["first"] = counts["reviewed"]!.GetValue<int>() + 1,
+                ["total"] = counts["reviewed"]!.GetValue<int>() + counts["shown"]!.GetValue<int>() + counts["waiting"]!.GetValue<int>(),
+            },
             ["card"] = card,
             ["upcoming"] = upcoming,
             ["decisions"] = new JsonArray(Decisions(state).Select(d => (JsonNode?)new JsonObject

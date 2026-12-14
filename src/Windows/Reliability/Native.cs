@@ -68,6 +68,8 @@ internal static class Native
     public static readonly DEVPROPKEY DEVPKEY_Device_DeviceDesc = new(DeviceGuid, 2);
     public static readonly DEVPROPKEY DEVPKEY_Device_Class = new(DeviceGuid, 9);
     public static readonly DEVPROPKEY DEVPKEY_Device_FriendlyName = new(DeviceGuid, 14);
+    /// <summary>The name the bus reports (USB, PCI): what Device Manager shows for a device with no driver yet.</summary>
+    public static readonly DEVPROPKEY DEVPKEY_Device_BusReportedDeviceDesc = new(new Guid("540b947e-8b40-45bc-a8a2-6a0b894cbda2"), 4);
 
     [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern IntPtr SetupDiGetClassDevsW(IntPtr classGuid, string? enumerator, IntPtr hwndParent, int flags);
@@ -87,6 +89,13 @@ internal static class Native
 
     [DllImport("cfgmgr32.dll")]
     public static extern int CM_Get_DevNode_Status(out int status, out int problemNumber, int devInst, int flags);
+
+    // ---- Error messages (kernel32) ----
+    public const int FORMAT_MESSAGE_IGNORE_INSERTS = 0x200;
+    public const int FORMAT_MESSAGE_FROM_SYSTEM = 0x1000;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    public static extern int FormatMessageW(int flags, IntPtr source, uint messageId, int languageId, char[] buffer, int size, IntPtr arguments);
 
     // ---- Displays (user32) ----
     public const int ENUM_CURRENT_SETTINGS = -1;

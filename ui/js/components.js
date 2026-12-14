@@ -87,10 +87,8 @@
   }
 
   /* Hex-character ocean: rows of hex digits recede to a horizon, displaced by travelling swells.
-     Crests brighten to foam; error codes surface in the swell, ride it, and fade. */
+     Crests brighten to foam. Hex characters only (design v111). */
   var HEX = '0123456789ABCDEF';
-  var ERRS = ['0xC0000005', 'ERR_TIMEOUT', '0x80070005', 'KERNEL_POWER_41', '0xC000021A', 'E_ACCESSDENIED', 'WHEA_UNCORRECTABLE',
-    '0x8024402C', 'DPC_WATCHDOG', 'IO_DEVICE_ERROR', '0x00000133', 'BUGCHECK 0x9F', 'SVC_FAILED', '0x80004005'];
   var SWELLS = [
     { kx: 0.0055, kz: 0.52, a: 1.0, w: 1.05, p: 0 },
     { kx: -0.0105, kz: 0.36, a: 0.5, w: 1.55, p: 1.7 },
@@ -244,12 +242,9 @@
         var rv = reveal && !reduce ? Math.min(1, t / 2.2) : 1, TIDE = 90, tide = H - (1 - Math.pow(1 - rv, 3)) * (H + TIDE * 2);
         if (ctx) ctx.clearRect(0, 0, c.width, c.height); else G.n = 0;
         var words = wordsRef.current;
-        if (reduce) { if (!errors.length) for (var s = 0; s < 6; s++) spawn(t, ERRS[s % ERRS.length], 'err'); }
-        else {
-          if (words.length && t - lastWord > 0.3 && errors.length < 18) { lastWord = t; spawn(t, words[wordIdx++ % words.length], 'data'); }
-          if (t - lastSpawn > (words.length ? 1.6 : 0.7) && errors.length < 18) { lastSpawn = t; spawn(t, ERRS[(Math.random() * ERRS.length) | 0], 'err'); }
-          errors = errors.filter(function (e) { return t - e.born < e.life; });
-        }
+        // Design v111 (review 6, 30): hex only. No error words (a worried user reads them as real errors) and no scan
+        // words (behind cards they look like clipped text). `words` is kept for compatibility and ignored.
+        errors.length = 0;
         for (var j = 0; j < rows.length; j++) {
           if (rows[j].y + 40 < tide) continue;
           var row = rows[j], A = row.A, sc = A.fs / 20, drift = ts * (4 + row.d * 10), base = Math.floor(drift / row.step), frac = drift - base * row.step;
@@ -390,7 +385,7 @@
 
   function Toggle(p) {
     return h('label', { className: cx('ot-toggle', p.disabled && 'is-disabled', p.className) },
-      h('input', { type: 'checkbox', role: 'switch', 'aria-label': p.ariaLabel, checked: !!p.checked, disabled: p.disabled, onChange: function (e) { if (p.onChange) p.onChange(e.target.checked); } }),
+      h('input', { type: 'checkbox', role: 'switch', 'aria-label': p.ariaLabel, 'aria-describedby': p.describedBy, checked: !!p.checked, disabled: p.disabled, onChange: function (e) { if (p.onChange) p.onChange(e.target.checked); } }),
       h('span', { className: 'ot-toggle-track', 'aria-hidden': true }, h('span', { className: 'ot-toggle-knob' })),
       p.label && h('span', { className: 'text-callout' }, p.label));
   }
@@ -520,39 +515,39 @@
     { id: 'history', icon: 'history', title: 'Past reports and benchmarks', on: true },
     { id: 'names', icon: 'grid', title: 'Share app and device names', on: false },
     // Display only, not a setting.
-    { id: 'secrets', icon: 'lock', title: 'Names and secrets', fixed: 'Never', line: 'Your name, the PC’s name, passwords and keys stay hidden.' }
+    { id: 'secrets', icon: 'lock', title: 'Names and secrets', fixed: 'Never', line: 'Your name, the PC’s name, passwords and keys stay hidden. Wi-Fi names and IP addresses are shared.' }
   ];
   var PERM_DO = [
     { id: 'checks', icon: 'terminal', title: 'Look around with read-only commands', on: true, when: ['Uses only Optimus’s own scans', 'Only reads, never changes. You see each one.'] },
     { id: 'change', icon: 'list', title: 'Make changes you approve', on: true, when: ['Explains only. You make the changes.', 'Shows a checklist first. Nothing runs until you approve.'] },
     // design v75 (AdminRights): off and never pre-selected; disabled with its grey line while not available (adminUnavailable).
-    { id: 'admin', icon: 'key', title: 'Use administrator rights', on: false, when: [null, 'Windows asks each time.'] },
+    { id: 'admin', icon: 'key', title: 'Use administrator rights', on: false, when: ['Off. Steps that need it are left out.', 'Can ask to run things as administrator. Windows asks you each time.'] },
     { id: 'web', icon: 'globe', title: 'Look things up online', on: false, web: true, when: [null, 'Sends the names, makers and versions of what’s on this PC · uses your AI plan'] }
   ];
   function permDefaults() { var o = {}; PERM_SEE.concat(PERM_DO).forEach(function (r) { if (!r.fixed) o[r.id] = r.on; }); return o; }
   // The toggles' linking lives in connection-state.js (permSet, tested there; loaded after this file, used at click time).
   function permSet(cur, id, val) { return window.OptTool.permSet(cur, id, val); }
 
+  // v113 (16): the hidden native input is the switch; it is named by the row's title and described by its grey line
+  // (a sentence, so sans 13 px). Rows that can't change (Always, Never) have no input.
   function PermRow(p) {
     var r = p.row, on = !!p.value, line = p.line !== undefined ? p.line : r.line ? r.line : r.when ? r.when[on ? 1 : 0] : null;
+    var lineId = 'ot-perm-line-' + r.id;
     return h('div', { className: cx('ot-perm-row', r.fixed && 'is-fixed', p.disabled && 'is-off') },
       h('span', { className: 'ot-perm-icon', 'aria-hidden': true }, h(Icon, { name: r.icon, size: 18 })),
       h('span', { className: 'ot-perm-text' },
         h('span', { className: 'text-callout ot-perm-title' }, r.title),
-        line && h('span', { className: 'text-mono-sm ot-muted ot-perm-line' }, line)),
+        line && h('span', { id: lineId, className: 'ot-muted ot-perm-line' }, line)),
       r.fixed ? h('span', { className: cx('ot-perm-fixed text-mono-sm', r.fixed === 'Never' ? 'is-never' : 'is-always') }, h(Icon, { name: r.fixed === 'Never' ? 'lock' : 'check', size: 14, strokeWidth: 2.25 }), r.fixed)
-        : h(Toggle, { checked: on && !p.disabled, disabled: p.disabled, label: h('span', { className: 'ot-sr' }, r.title), onChange: function (v) { p.onChange(r.id, v); } }));
+        : h(Toggle, { checked: on && !p.disabled, disabled: p.disabled, ariaLabel: r.title, describedBy: line ? lineId : undefined, onChange: function (v) { p.onChange(r.id, v); } }));
   }
 
   // The permissions content: full page after "Choose your AI" (frosted, on the sea) and compact when an outside window pairs.
   // App addition: `busy` (while the choice is saved).
-  // design v70: Continue first opens the note over the blurred page (its Continue goes on; Esc closes it); `skipNote`
-  // goes straight on, `noteOpen` opens it at once (demos).
+  // Design v111 (review 17): no second dialog. Continue goes on; until the note was seen (`skipNote` false) the page
+  // carries the line "You can change these any time from the AI pill." under its buttons.
   function PermissionsPanel(p) {
     var s = React.useState(p.initial || permDefaults()), v = s[0], setV = s[1];
-    var nt = React.useState(!!p.noteOpen), note = nt[0], setNote = nt[1];
-    var noteBtn = React.useRef(null);
-    React.useEffect(function () { if (note && noteBtn.current) noteBtn.current.focus(); }, [note]);
     var agent = p.agent || (p.compact ? 'Claude Code' : 'Claude'), explain = !!p.explainOnly;
     function set(id, val) { setV(function (cur) { return permSet(cur, id, val); }); }
     function rows(list, isDo) {
@@ -586,18 +581,8 @@
       groups,
       h('div', { className: 'ot-login-actions' },
         p.onBack && h(Button, { variant: 'ghost', icon: 'back', className: 'ot-login-back', onClick: p.onBack }, 'Back'),
-        h(Button, { variant: 'primary', iconRight: 'chevron', disabled: !!p.busy, onClick: function () { if (p.skipNote) done(); else setNote(true); } }, 'Continue')),
-      // The choices are saved only from the note's Continue, so Esc leaves the page as it was, still editable.
-      note && h('div', { className: 'ot-perm-note-layer', onKeyDown: function (e) {
-          if (e.key !== 'Escape') return;
-          e.stopPropagation(); setNote(false);
-          // Focus goes back to the page's Continue.
-          var back = e.currentTarget.parentNode && e.currentTarget.parentNode.querySelector(':scope > .ot-login-actions .ot-btn-primary'); if (back) back.focus();
-        } },
-        h(GlassPanel, { strong: true, className: 'ot-perm-notecard', role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'ot-perm-note-t' },
-          h('p', { id: 'ot-perm-note-t', className: 'text-callout' }, 'You can change these settings any time from the AI pill.'),
-          h('div', { className: 'ot-login-actions' },
-            h('button', { ref: noteBtn, type: 'button', className: 'ot-btn ot-btn-primary ot-btn-md', disabled: !!p.busy, onClick: function () { setNote(false); done(); } }, 'Continue', h(Icon, { name: 'chevron', size: 18 }))))));
+        h(Button, { variant: 'primary', iconRight: 'chevron', disabled: !!p.busy, onClick: done }, 'Continue')),
+      !p.skipNote && h('p', { className: 'text-callout ot-muted ot-perm-later' }, 'You can change these any time from the AI pill.'));
   }
   function PermissionsStep(p) {
     return h('div', { className: cx('ot-login', p.className) },
@@ -622,11 +607,12 @@
     return parts.join(' · ');
   }
   function PermissionsSummary(p) {
-    // Icon, text and Change stay on one row; only the text wraps.
-    return h('div', { className: cx('ot-perm-sum text-mono-sm', p.className) },
+    // Icon, text and Permissions on one row (only the text wraps); under 480 px Permissions goes under the text (v113 D-320).
+    // The text is a sentence: plain sans 13 px, not monospace.
+    return h('div', { className: cx('ot-perm-sum', p.className) },
       h(Icon, { name: 'eye', size: 14 }),
       h('span', { className: 'ot-perm-sum-text' }, p.text || permSummaryText(p.values, p.explainOnly)),
-      h('button', { type: 'button', className: 'ot-perm-change', onClick: p.onChange }, 'Change'));
+      h('button', { type: 'button', className: 'ot-perm-change', onClick: p.onChange }, 'Permissions'));   // design v111 item 10
   }
 
   var STEP = {
@@ -703,7 +689,7 @@
      States: awaiting → applying → verified | partial | stopped | failed, ineligible (which step and why), and expired
      (stale or lapsed before approval: a plain line and Dismiss). */
   var STEP_BADGES = {
-    admin: { text: 'Admin', icon: 'key' },
+    admin: { text: 'Administrator', icon: 'key' },
     irreversible: { text: 'Can’t be undone', icon: 'lock', risk: true },
     unsaved: { text: 'May lose unsaved work', icon: 'alert', risk: true },
     program: { text: 'Runs a program', icon: 'terminal' },
@@ -713,7 +699,8 @@
     slow: { text: 'Takes a while', icon: 'clock' }
   };
   var STATE_ALIAS = { ask: 'awaiting', running: 'applying', done: 'verified' };
-  var ASTEP = { done: 'Verified', running: 'Applying', queued: 'Next', failed: 'Failed', skipped: 'Not run', undone: 'Undone', unclear: 'Unclear', blocked: 'Blocked' };
+  // Design v111 (review 26): Verified only on the header; a finished step shows its tick, no word.
+  var ASTEP = { done: '', running: 'Applying', queued: 'Next', failed: 'Failed', skipped: 'Not run', undone: 'Undone', unclear: 'Unclear', blocked: 'Blocked' };
   var ASTEP_NOTE = { unclear: 'Optimus couldn’t confirm this worked.' };
   // Why an approval couldn't start (design RebuildCases, v53); the free-text error is only the fallback.
   var START_ERRORS = {
@@ -867,21 +854,22 @@
             h('span', { className: 'text-mono-sm ot-muted', 'aria-live': 'polite' }, [s.progress.text, s.progress.pct != null ? s.progress.pct + '%' : null].filter(Boolean).join(' · ')),
             s.progress.pct != null ? h('div', { className: 'ot-track ot-track-thin', role: 'progressbar', 'aria-label': s.label || s.title, 'aria-valuenow': s.progress.pct, 'aria-valuemin': 0, 'aria-valuemax': 100 }, h('span', { style: { width: s.progress.pct + '%' } }))
               : h('div', { className: 'ot-track ot-track-thin is-indeterminate', role: 'progressbar', 'aria-label': s.label || s.title, 'aria-valuetext': s.progress.text || 'Running' }, h('span', null))),
-          st === 'awaiting' && (single || s.undoNote) && canUndo(s) && h('p', { className: 'text-mono-sm ot-muted ot-plan-undo' }, h(Icon, { name: 'undo', size: 12 }), s.undoNote || 'You can undo this afterwards.'),
-          st === 'awaiting' && s.settings && h('p', { className: 'text-mono-sm ot-muted ot-plan-undo' }, h(Icon, { name: 'sliders', size: 12 }), 'Optimus can’t undo this one. You can change it back in Settings.'),
+          st === 'awaiting' && (single || s.undoNote) && canUndo(s) && h('p', { className: 'text-callout ot-muted ot-plan-undo' }, h(Icon, { name: 'undo', size: 12 }), s.undoNote || 'You can undo this afterwards.'),
+          st === 'awaiting' && s.settings && h('p', { className: 'text-callout ot-muted ot-plan-undo' }, h(Icon, { name: 'sliders', size: 12 }), 'Optimus can’t undo this one. You can change it back in Settings.'),
           s.rows && s.rows.length > 0 && h('div', { className: 'ot-plan-rows' }, s.rows.slice(0, 4).map(row)),
           (function () {
             // One trade-off: one line. Several: "Trade-offs:" and a short list (v66).
             var to = [].concat(s.tradeoff || []).filter(Boolean);
-            if (!to.length) return null;
-            if (to.length === 1) return h('p', { className: 'text-mono-sm ot-muted ot-plan-tradeoff' }, 'Trade-off: ' + to[0]);
-            return h('div', { className: 'text-mono-sm ot-muted ot-plan-tradeoff' }, 'Trade-offs:', h('ul', null, to.map(function (x, k) { return h('li', { key: k }, x); })));
+            // Design v111 (review 26): a finished step folds its trade-offs away.
+            if (!to.length || (live && (ss === 'done' || ss === 'undone'))) return null;
+            if (to.length === 1) return h('p', { className: 'text-callout ot-muted ot-plan-tradeoff' }, 'Trade-off: ' + to[0]);
+            return h('div', { className: 'text-callout ot-muted ot-plan-tradeoff' }, 'Trade-offs:', h('ul', null, to.map(function (x, k) { return h('li', { key: k }, x); })));
           })(),
           s.badges && s.badges.length > 0 && h('div', { className: 'ot-plan-badges' }, s.badges.map(function (b) {
             var d = STEP_BADGES[b]; if (!d) return null;
             return h('span', { key: b, className: cx('ot-step-badge text-mono-sm', d.risk && 'is-risk') }, h(Icon, { name: d.icon, size: 12, strokeWidth: 2.25 }), d.text);
           })),
-          s.why && !live && h('p', { className: 'text-mono-sm ot-muted ot-plan-why' }, 'Why: ' + s.why),
+          s.why && !live && h('p', { className: 'text-callout ot-muted ot-plan-why' }, 'Why: ' + s.why),
           live && s.settings && ss === 'done' && h('p', { className: 'text-mono-sm ot-muted' }, 'Optimus can’t undo this one. Change it back in Settings.'),
           live && note && (ss === 'failed' || ss === 'blocked' || ss === 'unclear') && h('p', { className: cx('text-callout', ss === 'unclear' ? 'ot-muted' : 'ot-plan-fail') }, note)),
         end && h('span', { className: 'ot-plan-end' }, end));
@@ -902,7 +890,9 @@
     else if (st === 'awaiting') foot = h('div', { className: 'ot-approval-actions' },
       p.onBack && h(Button, { variant: 'ghost', icon: 'back', className: 'ot-plan-back', onClick: p.onBack }, 'Back'),
       p.waiting ? h('span', { className: 'text-mono-sm ot-muted ot-plan-count', 'aria-live': 'polite' }, 'Approve in the Windows window that opened.')
-        : startError(p) ? h('span', { className: 'text-callout ot-plan-fail ot-plan-count', role: 'alert' }, startError(p)) : null,
+        : startError(p) ? h('span', { className: 'text-callout ot-plan-fail ot-plan-count', role: 'alert' }, startError(p))
+          // Design v111 (review 8): an administrator plan says Windows will ask, with the key icon.
+          : steps.some(function (s, k) { return !offSteps[k] && (s.badges || []).indexOf('admin') >= 0; }) ? h('span', { className: 'text-callout ot-muted ot-plan-count ot-plan-admin' }, h(Icon, { name: 'key', size: 14 }), 'Windows asks once for administrator rights.') : null,
       h(Button, { variant: 'ghost', disabled: p.waiting, onClick: p.onDecline }, p.errorCause === 'cancelled' ? 'Close' : p.inCard ? 'Not now' : 'Decline'),
       p.errorCause !== 'cancelled' && h(Button, { variant: 'primary', icon: p.waiting ? null : startError(p) ? 'repeat' : 'check', disabled: p.waiting || (needsTick && !ticked),
         onClick: function () { if (p.onApprove) p.onApprove(steps.map(function (x, k) { return k; }).filter(function (k) { return !offSteps[k]; })); } },
@@ -1184,7 +1174,8 @@
           h('div', { key: prov, className: 'text-callout ot-fade' }, cur.shares))),
       h('div', { className: 'ot-login-actions' },
         p.onBack && h(Button, { variant: 'ghost', icon: 'back', className: 'ot-login-back', onClick: p.onBack }, 'Back'),
-        h(Button, { variant: 'ghost', onClick: function () { if (p.onLater) p.onLater(); else go('local'); } }, 'Later'),
+        // design v111 item 29: opened again (from the pill) the chooser has Back only; Later is for the first run.
+        !(p.noLater && p.onBack) && h(Button, { variant: 'ghost', onClick: function () { if (p.onLater) p.onLater(); else go('local'); } }, 'Later'),
         !cur ? h(Button, { variant: 'primary', iconRight: 'chevron', disabled: true }, 'Connect')
           : prov === 'claude' ? nativePrimary()
           // design v73: ChatGPT signing in: “Waiting for browser…” (disabled, turning gears); plan limit or not
@@ -1303,7 +1294,8 @@
       // design v94 rescan: a later scan (the first look done): an ordinary question after the scan.
       saved ? h('p', { className: 'ot-promptbox-saved text-mono-sm', role: 'status' }, h(Icon, { name: 'check', size: 12, strokeWidth: 2.5 }),
         p.local ? 'Saved. Optimus puts what matches it first.' : p.rescan ? 'Saved. ' + ai + ' answers it after the scan.' : 'Saved. ' + ai + ' answers it with the first look.')
-        : p.waiting && h('p', { className: 'ot-promptbox-saved text-mono-sm is-hint' }, p.local ? 'Optimus puts what matches it first.' : ai + ' answers after the scan.'));
+        // Design v111 (review A, 14): during a scan the hint is in the scan panel (noHint), never under the box.
+        : p.waiting && !p.noHint && h('p', { className: 'ot-promptbox-saved text-mono-sm is-hint' }, p.local ? 'Optimus puts what matches it first.' : ai + ' answers after the scan.'));
   }
 
   /* ---------- Starters: three at a time below the box, all of them a tap away ---------- */
@@ -1349,6 +1341,8 @@
 
   // A single plain-language progress line with Stop, then the category pills and the bar.
   // While a long sampling check runs (current.skippable), the line counts down and offers Skip.
+  // Design v111 (review A): its own glass panel under the Ask box and toolbar, where the cards will appear; never on the box.
+  // hint: the AI's line ("Claude answers after the scan."), inside the panel in plain text.
   function ScanStatus(p) {
     var cats = p.cats || SCAN_CATS, done = p.done || 0, pct = Math.round(Math.min(done, cats.length) / cats.length * 100);
     var cur = p.current && p.current.skippable ? p.current : null;
@@ -1363,17 +1357,19 @@
     }, [cur && cur.collectorId, cur && cur.remainingSeconds]);
     var line = cur ? (cur.label || 'Measuring') + (left != null ? ' · ' + left + ' s' : '…')
       : done >= cats.length ? 'Building the report…' : 'Checking ' + cats[Math.min(done, cats.length - 1)].label.toLowerCase() + '…';
-    return h('div', { className: cx('ot-scanstat', p.className) },
+    return h(GlassPanel, { strong: true, as: 'section', className: cx('ot-scanstat', 'is-panel', p.className), 'aria-label': 'Scan' },
       h('div', { className: 'ot-scanstat-line' },
-        h('span', { className: 'text-callout', 'aria-live': cur ? 'off' : 'polite' }, line),
-        cur && p.onSkip && h(Button, { variant: 'ghost', size: 'sm', icon: 'chevron', disabled: p.skipping === cur.collectorId, onClick: function () { p.onSkip(cur.collectorId); } }, 'Skip'),
-        p.onStop && h(Button, { variant: 'ghost', size: 'sm', icon: 'stop', onClick: p.onStop }, 'Stop')),
+        h('span', { className: 'text-headline ot-scanstat-title', 'aria-live': cur ? 'off' : 'polite' }, line),
+        h('span', { className: 'ot-scanstat-btns' },
+          cur && p.onSkip && h(Button, { variant: 'ghost', size: 'sm', icon: 'chevron', disabled: p.skipping === cur.collectorId, onClick: function () { p.onSkip(cur.collectorId); } }, 'Skip'),
+          p.onStop && h(Button, { variant: 'ghost', size: 'sm', icon: 'stop', onClick: p.onStop }, 'Stop'))),
       h('div', { className: 'ot-scanstat-cats' }, cats.map(function (c, i) {
         var st = i < done ? 'done' : i === done ? 'running' : 'queued';
         return h('span', { key: c.id, className: 'ot-scanstat-cat text-mono-sm is-' + st },
           h('span', { className: 'ot-spec-dot', 'aria-hidden': true }, st === 'done' && h(Icon, { name: 'check', size: 12, strokeWidth: 2.75 })), c.label);
       })),
-      h('div', { className: 'ot-track ot-track-rainbow', role: 'progressbar', 'aria-valuenow': pct, 'aria-valuemin': 0, 'aria-valuemax': 100 }, h('span', { style: { width: pct + '%' } })));
+      h('div', { className: 'ot-track ot-track-rainbow', role: 'progressbar', 'aria-label': 'Scan progress', 'aria-valuenow': pct, 'aria-valuemin': 0, 'aria-valuemax': 100 }, h('span', { style: { width: pct + '%' } })),
+      p.hint && h('p', { className: 'text-callout ot-muted ot-scanstat-hint' }, p.hint));
   }
 
   // Stable category IDs from the contract; display names exactly as specified. Colours map separately.
@@ -1384,7 +1380,7 @@
     privacy_telemetry: { label: 'Privacy & Telemetry', icon: 'eye' },
     diagnostics: { label: 'Diagnostics', icon: 'pulse' },
     customization: { label: 'System Customization & Tweaks', icon: 'sliders' },
-    misc: { label: 'Misc.', icon: 'dots' }
+    misc: { label: 'Other', icon: 'dots' }
   };
 
   // One follow-up at a time: an everyday question, one observation, "Why am I seeing this?", and only the
@@ -1516,6 +1512,9 @@
   // When administrator rights can't be used (design v93). report: Report a problem is offered.
   var ADMIN_FAIL = {
     helperMissing: { text: 'Optimus can’t use administrator rights on this PC. Reinstalling Optimus may fix it.', report: true },
+    // Design v113 item 5, untrusted_folder: the helper sits in a folder that isn't administrator-only (a copied, unzipped or
+    // source build). Not a fault, so no Report a problem. why: its Why am I seeing this? line.
+    untrustedFolder: { text: 'Optimus can’t use administrator rights from this copy, because its helper is in a folder other programs can change. Install Optimus with its installer.' },
     windowsBlocked: { text: 'Windows didn’t allow administrator rights here.' },
     promptDeclined: { text: 'You said no at Windows’ prompt.' },
     cancelled: { text: 'You cancelled it in Optimus’s administrator window.', check: 'You cancelled the checks in Optimus’s administrator window.' },
@@ -1613,6 +1612,17 @@
 
 
   var DISPOSE = { Intended: 1, Ignore: 1, Hide: 1 };
+  // v113 (D-320, M): options that are never a question card's own action (Yes).
+  var NOT_OWN = ['Ignore', 'Hide', 'Intended', 'Later', 'Ask about this', 'Done'];
+  // M / D-320 (design CardAlts): options after a card's own action sit on one quiet line under the button row,
+  // "Or: Quick scan", as underlined accent links, never between No and Later.
+  function CardAlts(p) {
+    return h('p', { className: 'ot-insight-alts text-callout' }, h('span', { className: 'ot-muted' }, 'Or:'),
+      p.options.map(function (o, i) {
+        return h(React.Fragment, { key: o }, i > 0 && h('span', { className: 'ot-muted', 'aria-hidden': true }, '·'),
+          h('button', { type: 'button', className: 'ot-alt-link', onClick: function () { if (p.onOption) p.onOption(o); } }, o));
+      }));
+  }
   var AI_LEAD = { Explain: 1, 'Show me how': 1 };   // design v108: the AI's options that lead a card together
   var FIX_MODES = { preview: 1, running: 1, verified: 1, failed: 1, ineligible: 1 };
   // A click on the card itself (not on one of its controls) makes it the main card.
@@ -1635,22 +1645,28 @@
     if (resolving) opts = opts.filter(function (o) { return o !== 'Ignore' && o !== 'Hide' && o !== 'Intended'; });
     // design v89 QuestionCards: Yes (the card's own change, else Fix for me) and No (= Ignore); Intended left out.
     var asks = !!p.question;
-    var own = asks ? opts.filter(function (o) { return o === 'Preview change' || o === 'View steps'; })[0] : null;
+    // v113 (D-320, M): Yes runs the card's first own option (Update definitions, View steps, Preview change, …).
+    var own = asks ? opts.filter(function (o) { return NOT_OWN.indexOf(o) < 0; })[0] : null;
     var nw = React.useState(false), noWhy = nw[0], setNoWhy = nw[1];
     if (asks) opts = opts.filter(function (o) { return o !== own && o !== 'Intended'; });
     // No is the card's Ignore (Hide on an AI card).
     var noOpt = asks ? (opts.indexOf('Ignore') >= 0 ? 'Ignore' : opts.indexOf('Hide') >= 0 ? 'Hide' : null) : null;
     // Fix for me is first and primary unless the card's first option is its own action (Preview change, View steps, …).
     var hasFix = !asks && !!p.fixAvailable && rowsShown, fixFirst = hasFix && (!opts.length || opts[0] === 'Ask about this' || !!DISPOSE[opts[0]]);
+    // v113 (D-320, M): further options go on one quiet "Or:" line under Yes · No · Later; nothing sits between No and Later.
+    // v113 (6.1): a plain report card (the page says so: no question, no own action).
+    var plain = !asks && !!p.plainReport;
+    var alts = asks ? opts.filter(function (o) { return !DISPOSE[o] && o !== 'Ask about this' && o !== 'Later' && o !== 'Done'; }) : [];
     function questionRow() {
       var canFix = !own && !!p.fixAvailable, ai = p.ai || 'Claude';
       var btns = [
         (own || canFix) && h(Button, { key: 'yes', variant: 'primary', size: 'sm', icon: 'check', disabled: canFix && p.fixAvailable === 'busy',
           onClick: function () { if (own) option(own); else if (p.fixAvailable === 'nochanges') setNoWhy(!noWhy); else if (p.onFix) p.onFix(); } }, 'Yes'),
-        noOpt && h(Button, { key: 'no', variant: 'neu', size: 'sm', icon: 'close', 'aria-expanded': noOpt === 'Ignore' && p.ignoreChoices ? ignoring : undefined, onClick: function () { option(noOpt); } }, 'No')
-      ].concat(opts.filter(function (o) { return !DISPOSE[o] && o !== 'Ask about this'; }).map(function (o) {
-        return h(Button, { key: o, variant: 'neu', size: 'sm', icon: o === 'Open settings' ? 'link' : undefined, onClick: function () { option(o); } }, o);
-      }), [p.onLater && h(Button, { key: 'later', variant: 'neu', size: 'sm', onClick: p.onLater }, 'Later')]);   // design v89 order: Yes · No · … · Later, one row
+        // Design v111 (review M, 11): No opens its menu under itself (Hide this · Ask again in 30 days · Hide all …).
+        noOpt && h(NoMenu, { key: 'no', id: 'ot-no-' + (p.cardKey || key), choices: p.noChoices || (noOpt === 'Ignore' ? p.ignoreChoices : null),
+          onNo: p.onNo || p.onIgnore, onPlain: function () { option(noOpt); } }),
+        p.onLater && h(Button, { key: 'later', variant: 'ghost', size: 'sm', onClick: p.onLater }, 'Later')
+      ];   // design v111 order: Yes · No · Later, one row; v113: nothing between No and Later
       if (canFix && p.fixAvailable === 'busy') btns.push(h('span', { key: 'n', className: 'text-mono-sm ot-muted ot-fix-note' }, ai + ' is working on another fix.'));
       if (canFix && p.fixAvailable === 'nochanges' && noWhy) btns.push(h('span', { key: 'w', className: 'ot-fix-note ot-fix-why text-callout', role: 'status' }, ai + ' can’t suggest changes yet.',
         h('button', { type: 'button', className: 'ot-perm-change', onClick: p.onPermissions }, 'Permissions')));
@@ -1670,7 +1686,8 @@
     // m9 §21 phase 6 (design v100 AIFoundCards): an AI-made card shows its own sources; Why am I seeing this? only when it
     // also cites report evidence.
     var noWhyBtn = !!p.found && !(p.evidence || []).length;
-    return h('section', { className: cx('ot-insight', 'cat-' + key, p.leaving && 'is-leaving', p.onFocus && 'is-focusable', p.className), 'aria-label': c.label,
+    // Design v111 (review O): a card the AI researched as considered safe drops its category colour (is-safe).
+    return h('section', { className: cx('ot-insight', 'cat-' + key, p.research && p.research.verdict === 'safe' && 'is-safe', p.leaving && 'is-leaving', p.onFocus && 'is-focusable', p.className), 'aria-label': c.label,
       'data-card': p.cardKey || undefined, onClick: onCard },
       h('div', { className: 'ot-insight-head' },
         h('span', { className: 'ot-insight-tags' },
@@ -1680,20 +1697,21 @@
           p.isNew && h('span', { className: 'ot-new-tag text-mono-sm' }, 'New'),
           p.found && h('span', { className: 'ot-found-tag text-mono-sm' }, h(Icon, { name: 'spark', size: 12 }), 'Found by ' + (p.found.by || p.ai || 'Claude'))),
         h('span', { className: 'ot-insight-meta' },
-          p.total ? h('span', { className: 'text-mono-sm ot-muted' }, p.index + ' / ' + p.total) : null,
           // The open card folds only by this, Escape, or opening another card (a click elsewhere leaves it open).
           p.onCollapse && h(Button, { variant: 'ghost', size: 'sm', icon: 'collapse', className: 'ot-insight-fold', 'aria-label': 'Collapse', title: 'Collapse', onClick: p.onCollapse }))),
       h('p', { className: 'text-headline ot-insight-claim' }, p.text),
       p.found && h(window.OptTool.FoundBlock, { found: p.found, ai: p.ai, onCite: p.onCite }),
       p.research && p.research.verdict !== 'running' && h(Expand, { contentKey: rOpen ? 'research' : 'none' }, rOpen ? h(ResearchNote, Object.assign({ id: rid }, p.research)) : null),
       p.observation && h('p', { className: 'text-callout ot-insight-obs' }, p.observation),
+      // Design v112: the host's card.details (ports, Windows error meanings, the device) in words.
+      p.details && h(CardDetails, { details: p.details }),
       p.note && h('div', { className: 'ot-note text-callout' }, h(Icon, { name: 'spark', size: 14 }),
         h('span', null, p.noteBy && h('span', { className: 'ot-note-by text-mono-sm' }, p.noteBy), p.note)),
       !noWhyBtn && h('button', { type: 'button', className: 'ot-why text-callout', 'aria-expanded': why, onClick: function () { if (!why && p.onWhy) p.onWhy(); if (p.onWhyToggle) p.onWhyToggle(!why); setWhy(!why); } },
         h(Icon, { name: 'report', size: 14 }), 'Why am I seeing this?'),
       h(Expand, { contentKey: why ? 'why' : 'none' }, why ? h('div', { className: 'ot-why-body' }, (p.evidence || []).map(function (ev) {
         return h('div', { key: ev.id, className: 'ot-why-row' },
-          h('div', { className: 'text-mono-sm ot-muted', title: ev.id }, [ev.label || ev.id, ev.source, ev.observedAt].filter(Boolean).join(' · '),
+          h('div', { className: 'text-mono-sm ot-muted' }, [ev.source, ev.observedAt].filter(Boolean).join(' · '),
             ev.against && h('span', { className: 'ot-tag' }, 'Against')),
           h('div', { className: ev.missing ? 'text-callout ot-muted' : 'text-callout' }, ev.display),
           p.onCite && !ev.missing && h('button', { type: 'button', className: 'ot-cite text-mono-sm', onClick: function () { p.onCite(ev.id); } }, h(Icon, { name: 'report', size: 12 }), 'Open in report'));
@@ -1709,9 +1727,18 @@
         onPick: function (label) { var c = p.pick.choices.filter(function (x) { return x.label === label; })[0]; if (c) p.pick.onPick(c.evidenceId); }, onBack: p.pick.onBack }),
       change && h(ApprovalCard, Object.assign({ className: 'ot-insight-fix' }, change)),
       fixShown && h(FixPanel, Object.assign({ ai: p.ai }, p.fix)),
-      // Things to do on one row; deciding about the card (Intended, Ignore, Later) on a quieter row of its own.
-      // "Ask about this" is the field below, so it isn't repeated as a button.
-      rowsShown && h('div', { className: 'ot-insight-actions' }, asks ? questionRow() : (function () {
+      // v113 (6.1): a report card that asks nothing and has no own action: Got it · Hide (menu) · Later; Fix for me takes
+      // Got it's place. Otherwise one row: the card's own actions, then deciding about it (Ignore, Intended) and Later,
+      // quiet (the separate quiet row is retired). "Ask about this" is the field below, so it isn't repeated as a button.
+      rowsShown && h('div', { className: 'ot-insight-actions' }, asks ? questionRow() : plain ? [
+        p.fixAvailable ? h(FixButton, { key: 'fix', availability: p.fixAvailable, ai: p.ai, primary: true, onFix: p.onFix, onPermissions: p.onPermissions })
+          : h(Button, { key: 'got', variant: 'primary', size: 'sm', icon: 'check', onClick: function () { option('Got it'); } }, 'Got it'),
+        h(NoMenu, { key: 'hide', id: 'ot-hide-' + (p.cardKey || key), label: 'Hide', icon: 'eye', choices: p.hideChoices || HIDE_CHOICES, onNo: p.onIgnore }),
+        p.onLater && h(Button, { key: 'later', variant: 'ghost', size: 'sm', onClick: p.onLater }, 'Later')
+      ] : (function () {
+        // v114: a card with its own action and a Hide menu (p.onNo) ends with its own buttons · Hide · Later; the quiet
+        // Ignore and Intended buttons are retired there.
+        var hideMenu = !!p.onNo && !resolving && mode === 'idle';
         var shown = opts.filter(function (o) { return !DISPOSE[o] && o !== 'Ask about this'; });
         var btns = shown.map(function (o, i) {
           return h(Button, { key: o, variant: i === 0 && !fixFirst ? 'primary' : 'neu', size: 'sm', icon: o === 'Open settings' ? 'link' : undefined, onClick: function () { option(o); } }, o);
@@ -1719,14 +1746,15 @@
         // design v108: Explain and Show me how stay together when they lead, so Fix for me follows both.
         var lead = 0; while (lead < shown.length && AI_LEAD[shown[lead]]) lead++;
         if (hasFix) btns.splice(fixFirst ? 0 : Math.max(lead, 1), 0, h(FixButton, { key: 'fix', availability: p.fixAvailable, ai: p.ai, primary: fixFirst, onFix: p.onFix, onPermissions: p.onPermissions }));
+        if (hideMenu) btns.push(h(NoMenu, { key: 'hide', id: 'ot-hide-' + (p.cardKey || key), label: 'Hide', icon: 'eye', choices: p.hideChoices || HIDE_CHOICES, onNo: p.onNo }));
+        else opts.filter(function (o) { return DISPOSE[o]; }).forEach(function (o) {
+          btns.push(h(Button, { key: o, variant: 'ghost', size: 'sm', 'aria-expanded': o === 'Ignore' && p.ignoreChoices ? ignoring : undefined, onClick: function () { option(o); } }, o));
+        });
+        if (p.onLater) btns.push(h(Button, { key: 'later', variant: 'ghost', size: 'sm', onClick: p.onLater }, 'Later'));
         return btns;
       })()),
-      // A question card has no quieter row (design v89): Later sits with Yes and No; anything left to decide stays here.
-      // An empty row isn't drawn (Resolved leaves Ignore and Intended out): the design has no gap there.
-      rowsShown && (opts.some(function (o) { return DISPOSE[o] && o !== noOpt; }) || (!asks && !!p.onLater)) && h('div', { className: 'ot-insight-quiet' }, opts.filter(function (o) { return DISPOSE[o] && o !== noOpt; }).map(function (o) {
-        return h(Button, { key: o, variant: 'ghost', size: 'sm', 'aria-expanded': o === 'Ignore' && p.ignoreChoices ? ignoring : undefined, onClick: function () { option(o); } }, o);
-      }), !asks && p.onLater && h(Button, { key: 'later', variant: 'ghost', size: 'sm', onClick: p.onLater }, 'Later')),
-      rowsShown && p.ignoreChoices && h(Expand, { contentKey: ignoring ? 'ignore' : 'none' }, ignoring ? h('div', { className: 'ot-ignore-choice', role: 'group', 'aria-label': 'Ignore' },
+      rowsShown && alts.length > 0 && h(CardAlts, { options: alts, onOption: option }),
+      rowsShown && !plain && !(p.onNo && !asks) && p.ignoreChoices && h(Expand, { contentKey: ignoring ? 'ignore' : 'none' }, ignoring ? h('div', { className: 'ot-ignore-choice', role: 'group', 'aria-label': 'Ignore' },
         p.ignoreChoices.map(function (c) {
           return h('button', { key: c.id, type: 'button', className: 'ot-suggest-chip is-small', title: c.title || undefined, onClick: function () { setIgnoring(false); if (p.onIgnore) p.onIgnore(c.id); } }, c.label);
         })) : null),
@@ -1741,7 +1769,7 @@
       (p.reply || p.replyBusy) && h('div', { key: 'reply', className: cx('ot-reply text-callout', !p.reply && 'is-busy') },
         p.reply ? h(Icon, { name: 'spark', size: 16 }) : h(Logo, { size: 16, spin: true, decorative: true, className: 'ot-busy-logo' }),
         h('span', null, p.reply ? h(RichText, { text: p.reply }) : h('span', { className: 'ot-muted' }, p.replyBusy),
-          (p.replyCites || []).map(function (c) { return h('button', { key: c.id, type: 'button', className: 'ot-cite text-mono-sm', title: c.id, onClick: function () { if (p.onCite) p.onCite(c.id); } }, c.label); }),
+          (p.replyCites || []).length > 0 && h(CiteChips, { cites: p.replyCites, onCite: p.onCite }),
           p.reply && p.onReplyConnect && h(Button, { variant: 'ghost', size: 'sm', icon: 'spark', className: 'ot-reply-connect', onClick: p.onReplyConnect }, 'Connect AI'))),
       p.reply && h(SourceList, { key: 'src', sources: p.replySources, max: 8, onOpenSource: p.onOpenSource }),
       p.reply && p.onReplyBenchmark && h('div', { key: 'bench', className: 'ot-answer-acts' }, h(Button, { variant: 'neu', size: 'sm', icon: 'gauge', onClick: p.onReplyBenchmark }, 'Run benchmark'))
@@ -1769,19 +1797,25 @@
           // design CheckupCard isNew (v54): the small accent tag until the card has been on screen.
           p.isNew && h('span', { className: 'ot-new-tag text-mono-sm' }, 'New')),
         h('span', { className: 'ot-insight-meta' },
-          p.total ? h('span', { className: 'text-mono-sm ot-muted' }, p.index + ' / ' + p.total) : null,
           p.onCollapse && h(Button, { variant: 'ghost', size: 'sm', icon: 'collapse', className: 'ot-insight-fold', 'aria-label': 'Collapse', title: 'Collapse', onClick: p.onCollapse }))),
       h('div', { className: 'ot-checkup-title' },
-        c.kind && CHECKUP_KINDS.indexOf(c.kind) >= 0 && h('span', { className: 'ot-checkup-kind text-mono-sm' }, c.kind),
+        // Design v111 (review N, O): the kind tag only when it differs from the card's category.
+        c.kind && CHECKUP_KINDS.indexOf(c.kind) >= 0 && c.kind !== cat.label && h('span', { className: 'ot-checkup-kind text-mono-sm' }, c.kind),
         h('p', { className: 'text-headline ot-insight-claim' }, c.title)),
       c.text && h('p', { className: 'text-callout ot-insight-obs' }, c.text),
       h(SourceList, { sources: c.sources, onOpenSource: p.onOpenSource }),
-      h('p', { className: 'text-mono-sm ot-muted ot-checkup-fixed' }, 'Nothing was changed.'),
       p.fix && p.fix.state && h(FixPanel, Object.assign({ ai: p.ai }, p.fix)),
+      // Design v111 (review M): the same row as every card. Fix for me only when Optimus can make the change (the host's
+      // fixRoute); otherwise Show me how (BIOS, firmware, an app update). No opens its menu; Later moves it back.
       (!(p.fix && p.fix.state) || FIX_OPINION[p.fix.state]) && h('div', { className: 'ot-insight-actions' },
-        p.fixAvailable && h(FixButton, { key: 'fix', availability: p.fixAvailable, ai: p.ai, primary: true, onFix: p.onFix, onPermissions: p.onPermissions }), opts.map(function (o, i) {
-          return h(Button, { key: o, variant: i === 0 && !p.fixAvailable ? 'neu' : 'ghost', size: 'sm', onClick: function () { if (p.onOption) p.onOption(o); } }, o);
-        })),
+        p.fixAvailable ? h(FixButton, { key: 'fix', availability: p.fixAvailable, ai: p.ai, primary: true, onFix: p.onFix, onPermissions: p.onPermissions })
+          : p.onGuide && h(Button, { key: 'guide', variant: 'primary', size: 'sm', icon: 'sliders', onClick: p.onGuide }, 'Show me how'),
+        opts.filter(function (o) { return o !== 'Ask about this' && o !== 'Hide' && o !== 'Ignore' && o !== 'Later' && !(o === 'Show me how' && p.onGuide && !p.fixAvailable); }).map(function (o) {
+          return h(Button, { key: o, variant: 'neu', size: 'sm', onClick: function () { if (p.onOption) p.onOption(o); } }, o);
+        }),
+        h(NoMenu, { key: 'no', id: 'ot-no-' + (p.cardKey || key), choices: p.noChoices, onNo: p.onNo,
+          onPlain: function () { if (p.onOption) p.onOption(opts.indexOf('Hide') >= 0 ? 'Hide' : 'Ignore'); } }),
+        p.onLater && h(Button, { key: 'later', variant: 'ghost', size: 'sm', onClick: p.onLater }, 'Later')),
       cardReply(p),
       h(AskField, { placeholder: 'Ask about this…', onSend: p.onAsk, focusToken: p.askToken, restore: p.askRestore, onFocusIn: p.onAskFocus, onFocusOut: p.onAskBlur }));
   }
@@ -2068,7 +2102,6 @@
     return h('div', { className: 'ot-peek-wrap', onClick: p.onClose },
       h(GlassPanel, { strong: true, className: 'ot-peek ot-enter', role: 'dialog', 'aria-label': 'Evidence', onClick: function (x) { x.stopPropagation(); } },
         h('div', { className: 'ot-peek-head' },
-          p.label && h('span', { className: 'ot-cite text-mono-sm' }, p.label),
           h('span', { className: 'text-caption ot-muted' }, e ? e.source : 'Evidence'),
           h(Button, { variant: 'ghost', size: 'sm', icon: 'close', 'aria-label': 'Close', onClick: p.onClose })),
         e ? h('div', { className: 'text-callout' }, e.display)
@@ -2102,12 +2135,24 @@
     return h(React.Fragment, null, out);
   }
 
-  // Citation chips: the first six, then "+N" to show the rest.
+  // design v111 item 5: citation chips are EvidenceChips with the source's plain name, never an id. Cites from the same
+  // source join as one chip with a count ("System event log · 3", it opens the first). More than three in a row: two, then
+  // "+N more", which shows the rest.
+  function citeGroups(list) {
+    var out = [], at = {};
+    (list || []).forEach(function (c) {
+      if (!c) return;
+      var label = c.label || 'Source';
+      if (at[label] != null) { out[at[label]].count++; return; }
+      at[label] = out.length; out.push({ id: c.id, label: label, kind: c.kind, count: 1 });
+    });
+    return out;
+  }
   function CiteChips(p) {
-    var s = React.useState(false), all = s[0], setAll = s[1], list = p.cites || [], shown = all ? list : list.slice(0, 6);
+    var s = React.useState(false), all = s[0], setAll = s[1], list = citeGroups(p.cites), shown = all || list.length <= 3 ? list : list.slice(0, 2);
     return h(React.Fragment, null, shown.map(function (c) {
-      return h('button', { key: c.id, type: 'button', className: 'ot-cite text-mono-sm', title: c.id, onClick: function () { if (p.onCite) p.onCite(c.id); } }, c.label);
-    }), !all && list.length > 6 && h('button', { type: 'button', className: 'ot-cite text-mono-sm', onClick: function () { setAll(true); } }, '+' + (list.length - 6)));
+      return h(EvidenceChip, { key: c.id, inline: p.inline !== false, label: c.label, kind: c.kind, count: c.count, onClick: function () { if (p.onCite) p.onCite(c.id); } });
+    }), shown.length < list.length && h('button', { type: 'button', className: 'ot-evchip is-inline text-callout', onClick: function () { setAll(true); } }, '+' + (list.length - 2) + ' more'));
   }
 
   // Assistant answers to report-wide questions: plain text, citation chips, one progress line.
@@ -2195,6 +2240,17 @@
       document.addEventListener('pointerdown', away);
       return function () { window.removeEventListener('keydown', onKey, true); document.removeEventListener('pointerdown', away); };
     }, []);
+    // Design v111 (review 22): with `anchor` (the button's id) the menu opens under that button, kept inside its row.
+    React.useLayoutEffect(function () {
+      var el = p.anchor && document.getElementById(p.anchor), pop = ref.current && ref.current.parentNode, wrap = pop && pop.offsetParent;
+      if (!el || !wrap || !el.getBoundingClientRect) return;
+      var wr = wrap.getBoundingClientRect(), tr = el.getBoundingClientRect(), w = pop.offsetWidth;
+      // A menu wider than its own wrapper (a card's Hide or No menu) is kept inside the card instead, so it never runs past the
+      // window's edge (keepInView would then scroll the stage sideways at 320 px).
+      var card = w > wr.width && el.closest && el.closest('[data-card], .ot-insight'), br = card ? card.getBoundingClientRect() : wr;
+      pop.style.left = (Math.max(br.left, Math.min(tr.left + tr.width / 2 - w / 2, br.right - w)) - wr.left) + 'px'; pop.style.right = 'auto'; pop.style.margin = '0';
+      var k = window.OptTool && window.OptTool.keepInView; if (k) k(pop);
+    }, []);
     function onKeyDown(e) {
       var list = items(), at = list.indexOf(document.activeElement), next = menuStep ? menuStep(e.key, at, list.length) : -1;
       if (next < 0) return;
@@ -2215,17 +2271,23 @@
       })) : h('p', { className: 'text-callout ot-muted ot-menu-empty' }, 'No suggestions'));
   }
 
-  // History: earlier answers, newest first (question and time). Open brings the panel back; the bin deletes it.
+  // History: earlier answers, newest first (question and time). Open brings the panel back; Delete asks first
+  // (design v111, review G: "Delete this chat?" · Cancel / Delete).
   function HistoryList(p) {
-    var rows = p.rows || [];
+    var rows = p.rows || [], c = React.useState(null), confirm = c[0], setConfirm = c[1];
     return h(Popover, { id: p.id, label: 'History', toggleId: p.toggleId, onClose: p.onClose, className: 'ot-history' },
       rows.length ? h('ul', { className: 'ot-menu-list' }, rows.map(function (r) {
+        if (confirm === r.key) return h('li', { key: r.key, className: 'ot-history-row is-confirm', role: 'group', 'aria-label': 'Delete this chat?' },
+          h('span', { className: 'text-callout ot-history-ask' }, 'Delete this chat?'),
+          h('span', { className: 'ot-history-acts' },
+            h(Button, { variant: 'ghost', size: 'sm', 'data-menu-item': true, onClick: function () { setConfirm(null); } }, 'Cancel'),
+            h(Button, { variant: 'primary', size: 'sm', icon: 'trash', 'data-menu-item': true, onClick: function () { setConfirm(null); p.onDelete(r); } }, 'Delete')));
         return h('li', { key: r.key, className: 'ot-history-row' },
           h('button', { type: 'button', 'data-menu-item': true, className: cx('ot-menu-item', r.open && 'is-on'), title: r.title, 'aria-current': r.open ? 'true' : undefined, onClick: function () { p.onOpen(r); } },
             h('span', { className: 'ot-history-title' }, r.title),
             h('span', { className: 'text-mono-sm ot-muted ot-history-when' }, r.running ? 'Now' : r.when || '')),
-          !r.keep && h(Button, { variant: 'ghost', size: 'sm', icon: 'trash', className: 'ot-history-del', 'aria-label': 'Delete: ' + r.title, title: 'Delete', disabled: r.running,
-            onClick: function () { p.onDelete(r); } }));
+          !r.keep && h(Button, { variant: 'ghost', size: 'sm', icon: 'trash', className: 'ot-history-del', 'aria-label': 'Delete', title: 'Delete', disabled: r.running,
+            onClick: function () { setConfirm(r.key); } }));
       })) : h('p', { className: 'text-callout ot-muted ot-menu-empty' }, 'Nothing yet'));
   }
 
@@ -2259,6 +2321,8 @@
   var PILL_STATES = {
     connected: { tone: 'ok', word: 'Connected' },
     live: { tone: 'live', word: 'Working…', primary: 'Activity', extra: 'Stop', noDisconnect: true, noChange: true },
+    // Design v111 (review 18): a plan or a question waits for the user; Working… only while the AI is running.
+    waiting: { tone: 'warn', word: 'Waiting for you', primary: 'Activity', noDisconnect: true, noChange: true },
     checking: { tone: 'muted', word: 'Checking…', noDisconnect: true },
     reconnecting: { tone: 'muted', word: 'Reconnecting…', hint: 'Optimus is reconnecting to its background service.', noChange: true, noPermissions: true, noDisconnect: true },
     signin: { tone: 'warn', word: 'Not signed in', primary: 'Sign in', noDisconnect: true },
@@ -2360,7 +2424,8 @@
       h('div', { className: 'ot-choice-foot' }, h(Button, { variant: 'ghost', onClick: p.onClose }, 'Not now')));
   }
 
-  var COV_LABEL = { complete: 'Checked', partial: 'Partly checked', none: 'Not checked' };
+  // Design v111 (review 21): coverage words.
+  var COV_LABEL = { complete: 'Checked', partial: 'Some parts not checked', none: 'Not checked' };
   var DETAIL_ROWS = 4;
   // The full report, full screen on grid paper, sliding up over the sea. Rows are evidence grouped by category.
   function ReportSheet(p) {
@@ -2389,7 +2454,8 @@
       // design v89/v91 (ResolvedCard): a decided row keeps its place, its title muted, with a tag and Bring back.
       var dec = r.decision, decText = dec && (dec.kind === 'resolved' ? 'Resolved by ' + (dec.by || 'Claude') : dec.kind === 'intended' ? 'Intended' : 'Ignored');
       return h('div', { key: r.id, 'data-row': r.id, className: cx('ot-rrow', r.gap && 'is-gap', r.info && 'is-info', dec && 'is-decided', p.highlight === r.id && 'is-hit') },
-        h('span', { className: 'text-mono-sm ot-muted', title: r.id }, r.label || r.id),
+        // Design v111 (review 21): a tick or a gap mark, never an id.
+        h('span', { className: cx('ot-rrow-mark', r.gap && 'is-gap'), title: r.gap ? 'Not checked' : 'Checked' }, h(Icon, { name: r.gap ? 'gap' : 'check', size: 14, strokeWidth: 2.25 })),
         h('span', { className: 'ot-rrow-main' },
           h('span', { className: 'text-callout ot-rrow-title' }, r.title, r.isNew && h('span', { className: 'ot-tag is-new' }, 'New'),
             r.research && h(ResearchTag, { verdict: r.research, className: 'ot-rrow-research' }),
@@ -2420,7 +2486,7 @@
               g.main.map(row),
               !g.main.length && !g.info.length && h('div', { className: 'ot-rrow is-empty' }, h('span', null),
                 h('span', { className: 'text-callout ot-muted' }, g.cov && g.cov.status === 'none' ? 'Not checked' : 'Nothing found')),
-              g.info.length > 0 && h('div', { className: 'ot-rsub text-caption ot-muted' }, 'Details', h('span', null, g.info.length)),
+              g.info.length > 0 && h('div', { className: 'ot-rsub text-caption ot-muted' }, 'All ' + g.info.length + ' details'),
               info.map(row),
               g.info.length > DETAIL_ROWS && h(Button, { variant: 'ghost', size: 'sm', className: 'ot-rmore', 'aria-expanded': !!all,
                 onClick: function () { var n = Object.assign({}, open); n[g.k] = !all; setOpen(n); } }, all ? 'Show less' : 'Show all'));
@@ -2438,10 +2504,11 @@
             p.checkups.map(function (c) {
               var srcs = c.sources || [], first = srcs[0];
               return h('div', { key: c.id, 'data-row': c.id, className: cx('ot-rrow is-checkup', p.highlight === c.id && 'is-hit') },
-                h('span', { className: 'text-mono-sm ot-muted' }, c.id),
+                h('span', { className: 'ot-rrow-mark', 'aria-hidden': true }, h(Icon, { name: 'globe', size: 14 })),
                 h('span', { className: 'ot-rrow-main' },
                   h('span', { className: 'text-callout ot-rrow-title' }, c.kind && h('span', { className: 'ot-checkup-kind text-mono-sm' }, c.kind), c.title),
-                  c.text && h('span', { className: 'text-callout ot-muted ot-rrow-clamp' }, c.text)),
+                  // v113 (N): a check-up's title and summary wrap in full, never line-clamped.
+                  c.text && h('span', { className: 'text-callout ot-muted ot-rrow-sum' }, c.text)),
                 h('span', { className: 'text-mono-sm ot-muted ot-rrow-src' },
                   first ? (p.onOpenSource ? h('button', { type: 'button', className: 'ot-rrow-srcbtn', onClick: function () { p.onOpenSource(first.sourceId); } }, first.site) : first.site) : 'AI check-up',
                   srcs.length > 1 ? ' +' + (srcs.length - 1) : '', h('br'), c.time));
@@ -2460,14 +2527,12 @@
     return 'Only checked ' + andList(done) + ' online. It will try the rest again later.';
   }
 
-  // The toolbar's status chip (design Toolbar v55: researching / checking / newCheckups / checkupStatus / researchStatus).
+  // The toolbar's status chip (design Toolbar v55: researching / checking / checkupStatus / researchStatus). v113 (R1-4):
+  // new check-up cards are no longer a chip state; the deck line's "+N new" pill is the one notice.
   // The app draws its own toolbar buttons, so only the chip is ported; toolbarChip (connection-state.js) picks which one.
   function ToolbarStatus(p) {
     if (p.researching || p.checking) return h('div', { className: 'ot-tb-status text-mono-sm', role: 'status' }, h(Logo, { size: 14, mono: true, spin: true, decorative: true }),
       p.checking === 'setup' ? 'Getting online lookups ready…' : p.checking ? 'Checking online for known problems…' : (p.researching === true || !p.researching[1]) ? 'Researching…' : 'Researching ' + p.researching[0] + ' of ' + p.researching[1] + '…');
-    if (p.newCheckups > 0) return h('div', { className: 'ot-tb-status is-new text-mono-sm', role: 'status' }, h(Icon, { name: 'globe', size: 14 }),
-      p.newCheckups + ' new from the online check-up',
-      p.onShowNew && h('button', { type: 'button', className: 'ot-tb-status-btn', onClick: p.onShowNew }, 'Show'));
     if (p.checkupStatus) return h('div', { className: cx('ot-tb-status text-mono-sm', p.checkupStatus !== 'none' && 'is-quiet'), role: 'status' },
       h(Icon, { name: p.checkupStatus === 'none' ? 'check' : p.checkupStatus === 'unavailable' ? 'gap' : 'alert', size: 14 }),
       p.checkupStatus === 'none' ? 'Checked online · nothing new found'
@@ -2507,6 +2572,174 @@
         h(Button, { variant: 'primary', size: 'sm', disabled: !v, onClick: function () { if (p.onPick) p.onPick(v); } }, 'Preview')));
   }
 
+  /* ---------- Design v111 (0.9.5 review): evidence chips, the card deck line, No's menu, earlier answers ---------- */
+  /* An evidence chip: the source's plain name, never an id ("e1", "gap-1"). One style everywhere (answers, cards,
+     report); 32 px tall, 28 px inside a line of text. kind picks the icon. Long names cut at 32 characters with the
+     full name as the tooltip. count: "Events · 3". App addition: `title` overrides the tooltip (the evidence id). */
+  var EV_ICON = { scan: 'report', log: 'list', command: 'terminal', reading: 'gauge', web: 'globe', file: 'folder' };
+  function EvidenceChip(p) {
+    var label = p.label || 'Source', short = label.length > 32 ? label.slice(0, 31).replace(/\s+\S*$/, '') + '…' : label;
+    return h('button', { type: 'button', className: cx('ot-evchip text-callout', p.inline && 'is-inline', p.className), title: short !== label ? label : undefined,
+        'aria-label': 'Source: ' + label + (p.count > 1 ? ', ' + p.count : ''), onClick: p.onClick },
+      h(Icon, { name: EV_ICON[p.kind] || 'report', size: 14 }),
+      h('span', { className: 'ot-evchip-label' }, short),
+      p.count > 1 && h('span', { className: 'ot-muted' }, ' · ' + p.count));
+  }
+
+  /* The line over the card deck: how many cards there are, that more come as these are finished, new cards from the
+     online check-up and the cards put off with Later. After Later it reads "Moved to later." with Undo for 6 s. */
+  function DeckLine(p) {
+    var shown = p.shown || 0, total = Math.max(p.total || 0, shown);
+    return h('div', { className: cx('ot-deck', p.className), role: 'status' },
+      p.moved ? h('span', { className: 'ot-deck-text' }, h('span', { className: 'text-callout' }, p.moved.text || 'Moved to later.'),
+          p.moved.onUndo && h(Button, { variant: 'ghost', size: 'sm', icon: 'undo', onClick: p.moved.onUndo }, 'Undo'))
+        : h('span', { className: 'ot-deck-text' }, h('strong', { className: 'text-callout' }, shown + ' of ' + total + ' shown'),
+          total > shown && h('span', { className: 'text-callout ot-muted' }, 'More appear as you finish these.')),
+      (p.newCount > 0 || p.laterCount > 0) && h('span', { className: 'ot-deck-pills' },
+        // v113 (R1-4): the one notice of new check-up cards. Named like its tooltip; rings once when cards arrive (justArrived).
+        p.newCount > 0 && h('button', { type: 'button', className: cx('ot-deck-pill text-callout is-new', p.justArrived && 'is-arrived'), title: p.newCount + ' new from the online check-up',
+          'aria-label': 'Show ' + p.newCount + ' new from the online check-up', onClick: p.onShowNew }, h(Icon, { name: 'globe', size: 14 }), '+' + p.newCount + ' new'),
+        p.laterCount > 0 && h('button', { type: 'button', className: 'ot-deck-pill text-callout', onClick: p.onShowLater }, h(Icon, { name: 'clock', size: 14 }), p.laterCount + ' for later')));
+  }
+
+  /* No on a card. With choices it opens a short menu under itself (Hide this · Ask again in 30 days · Hide all …);
+     without, it is a plain No (onPlain). App addition: `expanded` reports the menu's state to the card. */
+  var NO_CHOICES = [{ id: 'finding', label: 'Hide this' }, { id: 'snooze', label: 'Ask again in 30 days' }, { id: 'rule', label: 'Hide all like this' }];
+  // v113 (6.1): a plain report card's Hide menu (eye icon): Hide this · I set this on purpose (intended) · Ask again in 30 days.
+  var HIDE_CHOICES = [{ id: 'finding', label: 'Hide this' }, { id: 'intended', label: 'I set this on purpose' }, { id: 'snooze', label: 'Ask again in 30 days' }, { id: 'rule', label: 'Hide all like this' }];
+  function NoMenu(p) {
+    var s = React.useState(!!p.open), open = s[0], setOpen = s[1], id = p.id || 'ot-no', choices = p.choices === true ? NO_CHOICES : p.choices;
+    var word = p.label || 'No', icon = p.icon || 'close';
+    if (!choices || !choices.length) return h(Button, { variant: 'neu', size: 'sm', icon: icon, onClick: p.onPlain }, word);
+    return h('span', { className: 'ot-nomenu' },
+      h(Button, { id: id + '-btn', variant: 'neu', size: 'sm', icon: icon, 'aria-haspopup': 'true', 'aria-expanded': open, 'aria-controls': id,
+        onClick: function () { setOpen(!open); } }, word),
+      open && h(Popover, { id: id, label: word, toggleId: id + '-btn', anchor: id + '-btn', className: 'ot-nomenu-pop', onClose: function () { setOpen(false); } },
+        h('ul', { className: 'ot-menu-list' }, choices.map(function (c) {
+          return h('li', { key: c.id }, h('button', { type: 'button', 'data-menu-item': true, className: 'ot-menu-item', title: c.title,
+            onClick: function () { setOpen(false); if (p.onNo) p.onNo(c.id); } }, h('span', { className: 'ot-menu-title' }, c.label)));
+        }))));
+  }
+
+  /* An earlier answer, folded to one row once a newer one arrives: the question the user asked and when. Only the
+     newest answer stays open; the row opens the old one in place. */
+  function EarlierAnswer(p) {
+    return h('button', { type: 'button', className: cx('ot-earlier', p.className), 'aria-expanded': false, onClick: p.onOpen },
+      h(Icon, { name: 'chevron', size: 14, className: 'ot-earlier-chev' }),
+      h('span', { className: 'text-callout ot-earlier-q' }, p.question),
+      p.time && h('span', { className: 'text-mono-sm ot-muted' }, p.time));
+  }
+
+  /* ---------- Design v112: card details (ports, Windows error codes, devices), newer data, administrator requests ---------- */
+  // One plain sentence per meaning key (contracts followup.schema.json, details.errors[].meaning).
+  var ERROR_MEANINGS = {
+    access_denied: 'Windows wasn’t allowed to change a file it needed.', another_install_running: 'Another install was running at the same time.',
+    app_in_use: 'The app was open, so Windows couldn’t update it.', disk_full: 'The drive was too full.', download_failed: 'The download didn’t finish.',
+    file_in_use: 'A file it needed was in use.', file_not_found: 'A file it needed was missing.', install_failed: 'The install stopped partway.',
+    no_connection: 'The PC wasn’t connected to the internet.', not_applicable: 'This update doesn’t apply to this PC.', not_found: 'Windows couldn’t find what the update needed.',
+    out_of_memory: 'The PC ran low on memory.', package_dependency: 'It needs another update or app first.', path_not_found: 'A folder it needed was missing.',
+    restart_needed: 'Windows needs a restart to finish it.', server_busy: 'Microsoft’s server was busy. It usually works later.', service_disabled: 'A Windows service it needs is turned off.',
+    source_files_missing: 'Windows’ own setup files for it are missing or damaged.', timed_out: 'It took too long and stopped.'
+  };
+  // One plain sentence per device problem key (details.device.problem).
+  var DEVICE_PROBLEMS = {
+    being_removed: 'Windows is removing it.', cannot_start: 'It can’t start.', device_reported_problem: 'It reported a problem of its own.', disabled: 'It’s turned off in Windows.',
+    disabled_by_firmware: 'It’s turned off in the PC’s BIOS.', driver_blocked: 'Windows blocked its driver.', driver_failed: 'Its driver stopped working.',
+    driver_missing_or_corrupt: 'Its driver is missing or damaged.', driver_service_disabled: 'Its driver is turned off.', no_driver: 'It has no driver.', not_configured: 'It isn’t set up.',
+    not_connected: 'It isn’t connected.', not_present: 'It isn’t plugged in right now.', registry_problem: 'Its Windows settings are damaged.', reinstall_driver: 'Its driver needs to be installed again.',
+    resource_conflict: 'It clashes with another device.', restart_needed: 'Windows needs a restart to finish setting it up.', unsigned_driver: 'Its driver isn’t signed, so Windows won’t load it.'
+  };
+  function andJoin(a) { return a.length < 2 ? a.join('') : a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1]; }
+  /* The facts under a card's sentence, from card.details. ports: "Listens on TCP 47984, 47989 and 48010." (more than shown:
+     "… and 6 more."). errors: one row per code, its plain meaning and how often; an unknown code shows Windows' own text.
+     The code itself is only in Why am I seeing this?. device: the name, its kind and the problem in words. */
+  function CardDetails(p) {
+    var d = p.details || {}, rows = [];
+    if (d.ports && d.ports.shown && d.ports.shown.length) {
+      var more = (d.ports.total || 0) - d.ports.shown.length, list = d.ports.shown.map(String);
+      rows.push(h('p', { key: 'p', className: 'text-callout ot-details-line' }, 'Listens on ' + String(d.ports.protocol || 'tcp').toUpperCase() + ' ' + (more > 0 ? list.join(', ') + ' and ' + more + ' more' : andJoin(list)) + '.'));
+    }
+    if (d.errors && d.errors.length) rows.push(h('ul', { key: 'e', className: 'ot-details-list' }, d.errors.slice().sort(function (a, b) { return (b.count || 0) - (a.count || 0); }).map(function (e, i) {
+      var said = ERROR_MEANINGS[e.meaning] || (e.text ? 'Windows says: ' + e.text : 'Windows gave an error Optimus doesn’t know.');
+      return h('li', { key: i, className: 'text-callout' }, h('span', null, said), e.count > 1 && h('span', { className: 'text-mono-sm ot-muted' }, e.count + ' times'));
+    })));
+    if (d.device) {
+      var raw = d.device.nameFrom === 'device_id';
+      rows.push(h('div', { key: 'd', className: 'ot-details-device' },
+        h('p', { className: 'text-callout' }, h('strong', null, raw ? '“' + d.device.name + '” device' : d.device.name), d.device['class'] ? ' · ' + d.device['class'] : ''),
+        DEVICE_PROBLEMS[d.device.problem] && h('p', { className: 'text-callout' }, DEVICE_PROBLEMS[d.device.problem]),
+        raw && h('p', { className: 'text-callout ot-muted' }, 'Windows gives it no friendly name; this is its type.')));
+    }
+    return rows.length ? h('div', { className: 'ot-details' }, rows) : null;
+  }
+
+  /* Data saved by a newer Optimus (code data_newer_than_app): the app doesn't start and leaves the files alone. No version
+     numbers (they are schema numbers). Get the newest version opens the download page; Close quits.
+     F-6 (design v114): "Or: Start fresh" calls p.onSetAside() → Promise<{movedAside, reason?}> (shell.setNewerDataAside). The
+     shell asks first with Windows' own Yes/No box (S-10), which replaces the page's confirm, so the line goes straight to the
+     shell and reads "Moving…" while it waits. reason "declined" (No at Windows' box) goes back to the start. Moved: the success
+     line, then the loading screen takes over. A refusal shows the design's confirm panel ("Start fresh?") with its line. */
+  var NEWER_ASIDE_FAIL = {
+    in_use: { text: 'Your data is in use, so nothing was moved. Close other Optimus windows, then try again.' },
+    not_newer: { text: 'Your data no longer reads as newer, so nothing was moved.', retry: true },
+    not_newer_data: { text: 'There’s nothing to move now.', retry: true },
+    unavailable: { text: 'Optimus can’t find its data folder, so nothing was moved.', retry: true }
+  };
+  function NewerDataScreen(p) {
+    var s = React.useState(p.aside || 'start'), st = s[0], setSt = s[1];
+    var pn = React.useState(false), panel = pn[0], setPanel = pn[1];
+    var fail = NEWER_ASIDE_FAIL[st], moving = st === 'moving', confirm = panel || st === 'moved' || !!fail;
+    function move() {
+      if (moving) return;
+      setSt('moving');
+      Promise.resolve(p.onSetAside ? p.onSetAside() : { movedAside: false, reason: 'unavailable' }).then(function (r) {
+        if (r && r.movedAside) { setSt('moved'); return; }
+        if (r && r.reason === 'declined') { setSt('start'); return; }
+        setPanel(true); setSt(r && NEWER_ASIDE_FAIL[r.reason] ? r.reason : 'unavailable');
+      }, function () { setPanel(true); setSt('unavailable'); });
+    }
+    // Cancel (and Try again) leave the result panel; p.onCancel lets the page stop holding this screen.
+    function back() { setPanel(false); setSt('start'); if (p.onCancel) p.onCancel(); }
+    return h('div', { className: cx('ot-login', p.className) },
+      h(WaveBackground, { speed: 0.5, reveal: false }),
+      h('div', { className: 'ot-login-scroll' }, h(GlassPanel, { strong: true, className: 'ot-login-panel ot-frost ot-newer', role: 'alertdialog', 'aria-labelledby': 'ot-newer-t' },
+        h('div', { className: 'ot-brand' }, h(Logo, { size: 30 }), h('span', { className: 'text-callout' }, 'Optimus')),
+        !confirm ? [
+          h('h1', { key: 't', id: 'ot-newer-t', className: 'text-title-2' }, 'Your data is from a newer Optimus'),
+          h('p', { key: 'a', className: 'text-body' }, 'A newer version of Optimus saved your reports and settings. This version can’t open them, so it left them as they are. Nothing was changed.'),
+          h('p', { key: 'b', className: 'text-body' }, 'Install the newest Optimus to keep using them.'),
+          h('div', { key: 'c', className: 'ot-login-actions' },
+            p.onClose && h(Button, { variant: 'ghost', disabled: moving, onClick: p.onClose }, 'Close'),
+            h(Button, { variant: 'primary', icon: 'globe', disabled: moving, onClick: p.onGetNewest }, 'Get the newest version')),
+          moving
+            ? h('p', { key: 'd', className: 'ot-insight-alts text-callout', role: 'status' }, h('span', { className: 'ot-muted' }, 'Or:'),
+                h('button', { type: 'button', className: 'ot-alt-link', disabled: true }, 'Moving…'))
+            : h(CardAlts, { key: 'd', options: ['Start fresh'], onOption: move })
+        ] : [
+          h('h1', { key: 't', id: 'ot-newer-t', className: 'text-title-2' }, 'Start fresh?'),
+          h('p', { key: 'a', className: 'text-body' }, 'Your reports and settings are kept and moved aside, and Optimus starts fresh. Nothing is deleted.'),
+          st === 'moved' && h('p', { key: 'm', className: 'text-callout ot-newer-status', role: 'status' }, h(Icon, { name: 'check', size: 16 }), 'Moved aside. Optimus is starting fresh.'),
+          fail && h('p', { key: 'f', className: 'text-callout ot-newer-status is-fail', role: 'alert' }, h(Icon, { name: 'alert', size: 16 }), fail.text),
+          st !== 'moved' && h('div', { key: 'c', className: 'ot-login-actions' },
+            h(Button, { variant: 'ghost', disabled: moving, onClick: back }, 'Cancel'),
+            fail && fail.retry
+              ? h(Button, { variant: 'primary', onClick: function () { back(); if (p.onRetry) p.onRetry(); } }, 'Try again')
+              : h(Button, { variant: 'primary', disabled: moving, onClick: move }, moving ? 'Moving…' : 'Start fresh'))
+        ]
+      )));
+  }
+
+  /* An administrator request in an answer, once it is no longer waiting (waiting shows the request itself). */
+  var ADMIN_REQUEST = {
+    declined: function (ai) { return 'You declined the administrator check. ' + ai + ' went on without it.'; },
+    expired: function () { return 'The administrator check timed out before you answered. Ask again to run it.'; },
+    cancelled: function () { return 'The administrator check was cancelled. Nothing ran.'; }
+  };
+  function AdminRequestNote(p) {
+    var f = ADMIN_REQUEST[p.state]; if (!f) return null;
+    return h('p', { className: cx('text-callout ot-muted ot-adminnote', p.className), role: 'status' }, h(Icon, { name: 'key', size: 14 }), f(p.ai || 'Claude'));
+  }
+
   window.OptTool = Object.assign(window.OptTool || {}, {
     Logo: Logo, GridBackground: GridBackground, WaveBackground: WaveBackground, GlassPanel: GlassPanel, NeuCard: NeuCard, Expand: Expand,
     Button: Button, Icon: Icon, ProviderOption: ProviderOption, SegmentedControl: SegmentedControl,
@@ -2518,6 +2751,8 @@
     LoginPanel: LoginPanel, LoginScreen: LoginScreen, ProviderDetails: ProviderDetails,
     PermissionsStep: PermissionsStep, PermissionsPanel: PermissionsPanel, PermissionsSummary: PermissionsSummary,
     ResearchTag: ResearchTag, ResearchNote: ResearchNote, SourceList: SourceList,
+    EvidenceChip: EvidenceChip, CiteChips: CiteChips, DeckLine: DeckLine, NoMenu: NoMenu, HIDE_CHOICES: HIDE_CHOICES, EarlierAnswer: EarlierAnswer, CardDetails: CardDetails, NewerDataScreen: NewerDataScreen, AdminRequestNote: AdminRequestNote,
+    ERROR_MEANINGS: ERROR_MEANINGS, DEVICE_PROBLEMS: DEVICE_PROBLEMS,
     FailedAnswer: FailedAnswer, failWord: failWord, adminFail: adminFail, ADMIN_FAIL_KEYS: Object.keys(ADMIN_FAIL), TASK_END: TASK_END,
     // m9 §20.7: ApprovalCard's "why it couldn't start" line, reused by the removal cards (js/removal.js).
     approvalStartError: startError,

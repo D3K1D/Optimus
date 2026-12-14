@@ -265,10 +265,12 @@
     var panels = list.filter(function (x) { return shown(x.a); }).map(function (x) { return x.a; });
     var history = list.filter(function (x) { return x.a.q || x.a.text; }).map(function (x) {
       var a = x.a;
-      return { id: a.id, key: answerKey(a), title: a.q || firstLine(a.text), at: a.at || null, open: shown(a), running: isPending(a) };
+      // Design v111 (review G): the entry is titled with the user's question (first line, cut at 60 characters), never the answer.
+      return { id: a.id, key: answerKey(a), title: questionTitle(a.q), at: a.at || null, open: shown(a), running: isPending(a) };
     });
     return { panels: panels, history: history };
   }
+  function questionTitle(q) { var s = String(q || '').split('\n')[0].trim(); if (!s) return 'Answer'; return s.length > 60 ? s.slice(0, 59).replace(/\s+\S*$/, '') + '…' : s; }
   function firstLine(t) { var s = String(t || '').split('\n')[0].trim(); return s.length > 120 ? s.slice(0, 117) + '…' : s; }
 
   // Arrow keys in a menu list: the next index to focus (wrapping), or -1 for a key the list doesn't handle.
@@ -292,8 +294,10 @@
   // The loading screen's state for a backend state and the shell's detail code (protocol-v1 §7), or 'ready' when it goes.
   // "incompatible" also dismisses it: the app's own "Update Optimus" notice covers that case.
   var LOAD_FOR_DETAIL = { needs_update: 'update', other_session: 'session', cant_start: 'failed' };
-  function loadingState(state, detail) {
-    if (state === 'ready' || state === 'incompatible') return 'ready';
+  // Design v112 (review 1): data saved by a newer Optimus also dismisses it: the app shows its own NewerDataScreen.
+  function newerData(reason) { return !!(reason && reason.code === 'data_newer_than_app'); }
+  function loadingState(state, detail, reason) {
+    if (state === 'ready' || state === 'incompatible' || (detail === 'needs_update' && newerData(reason))) return 'ready';
     return LOAD_FOR_DETAIL[detail] || 'starting';
   }
   var UPDATE_URL = 'https://github.com/D3K1D/Optimus/releases/latest';
@@ -308,15 +312,15 @@
       close: function () { window.close(); }
     });
     var off = null;
-    function apply(state, detail) {
-      var next = loadingState(state, detail);
+    function apply(state, detail, reason) {
+      var next = loadingState(state, detail, reason);
       if (next !== 'ready') { loading.set(next); return; }
       if (off) { off(); off = null; }
       var paint = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : function (f) { setTimeout(f, 16); };
       paint(function () { paint(function () { loading.ready(); }); });
     }
-    off = backend.onState(function (state, info) { apply(state, info && info.detail); });
-    if (typeof backend.known !== 'function' || backend.known()) apply(backend.state(), backend.detail ? backend.detail() : null);
+    off = backend.onState(function (state, info) { apply(state, info && info.detail, info && info.reason); });
+    if (typeof backend.known !== 'function' || backend.known()) apply(backend.state(), backend.detail ? backend.detail() : null, backend.reason ? backend.reason() : null);
     return function () { if (off) off(); };
   }
 
@@ -424,15 +428,15 @@
 
   /* ---------- M9 §6–§7: researched reports and the local guide answer ---------- */
   // The toolbar's one chip (design Toolbar v51, CheckupStatus / ResearchStatus): the Toolbar props for the chip to show,
-  // or null. One at a time, in the designer's priority: running → new check-up cards → check-up result → research status.
+  // or null. One at a time, in the designer's priority: running → check-up result → research status. v113 (R1-4): new
+  // check-up cards are announced only by the deck line's "+N new" pill, so they are no chip state.
   //   running   the check-up ({checking: true}), the first-ever lookups ({checking: 'setup'}), or research
   //             ({researching: [n, m]}, n = the subject being worked on, so the first reads "1 of 3").
-  //   new       {newCheckups: n}: check-up cards added since the user last saw the deck (o.newCheckups).
   //   check-up  {checkupStatus: 'none' | 'failed' | 'unavailable' | 'partial', missed?, ai?}: done with no cards is
   //             'none'; done with cards shows no chip (the cards are the result). missed: the area KEYS the partial run
   //             did not check (design Toolbar v55 builds the sentence); all five missed reads as 'failed'.
   //   research  {researchStatus: 'failed' | 'unavailable', ai?}.
-  // r: research.get (+ research.state events); o: { newCheckups, ai }.
+  // r: research.get (+ research.state events); o: { ai }.
   // The check-up's five inventory areas (m9 §6.10); unknown ids from the host are dropped, never shown.
   var CHECKUP_AREA_IDS = ['hardware', 'drivers', 'windows', 'programs', 'background'];
   function toolbarChip(r, o) {
@@ -445,7 +449,6 @@
       // A run that has not counted its subjects yet: "Researching…" (design Toolbar researching: true).
       return total ? { researching: [Math.min((r.done || 0) + 1, total), total] } : { researching: true };
     }
-    if (o.newCheckups > 0) return { newCheckups: o.newCheckups };
     if (ck) {
       if (ck.status === 'done' && !(ck.cards || []).length) return { checkupStatus: 'none' };
       if (ck.status === 'failed') return { checkupStatus: 'failed' };
@@ -490,6 +493,40 @@
     if (!reportId || !list.length) return Promise.resolve(null);
     return Promise.resolve().then(function () { return call('followup.front', { reportId: reportId, cardIds: list }); })
       .then(function (v) { return v && v.reportId === reportId ? v : null; }, function () { return null; });
+  }
+  // UI review E/P: the shown cards' numbers. fu: the followup view. → {first, total}: the i-th card in the host's order is
+  // first + i of total. The host's position leaves snoozed (Later, Snooze) and new check-up cards out, so the total holds
+  // still while check-up cards arrive and drops after Later. An older host without it: the earlier count (all cards).
+  function cardPosition(fu) {
+    if (!fu) return { first: 1, total: 0 };
+    if (fu.position && typeof fu.position.first === 'number' && typeof fu.position.total === 'number') return { first: fu.position.first, total: fu.position.total };
+    return { first: fu.total - fu.pendingCount + 1, total: fu.total };
+  }
+  // UI review E/P: the "n to review" number: the cards on screen and waiting behind them (the rest of the "n / N" count), live
+  // from the followup view; new check-up cards are counted apart (counts.newFromCheckup). fallback: before a view is read.
+  // Design v113 6.2: "n to review" is the host's counts.toReview = shown + waiting + snoozed (the cards for later included);
+  // new check-up cards keep their own "+N new" until it is pressed.
+  function toReviewCount(fu, fallback) {
+    if (!fu) return fallback || 0;
+    var c = fu.counts;
+    if (c && typeof c.shown === 'number' && typeof c.waiting === 'number') return c.shown + c.waiting + (c.snoozed || 0);
+    return fu.pendingCount;
+  }
+  // Design v111/v112 DeckLine: shown, the total to review (as toReviewCount) and the cards for later. onScreen: the cards
+  // drawn (an older host without counts).
+  function deckCounts(fu, onScreen) {
+    var c = fu && fu.counts, shown = c && typeof c.shown === 'number' ? c.shown : onScreen || 0;
+    return { shown: shown, total: Math.max(shown, toReviewCount(fu, 0)), later: c && typeof c.snoozed === 'number' ? c.snoozed : 0 };
+  }
+  // UI review E/P: the snoozed cards of a report (followup.snoozed) and bringing one back (followup.unsnooze → the followup
+  // view). call: (method, params) → Promise. listSnoozed resolves to [] on an older host (-32601) or any failure.
+  function listSnoozed(call, reportId) {
+    if (!reportId) return Promise.resolve([]);
+    return Promise.resolve().then(function () { return call('followup.snoozed', { reportId: reportId }); })
+      .then(function (v) { return v && v.reportId === reportId && Array.isArray(v.cards) ? v.cards : []; }, function () { return []; });
+  }
+  function unsnooze(call, reportId, cardId, key) {
+    return Promise.resolve().then(function () { return call('followup.unsnooze', { idempotencyKey: key, reportId: reportId, cardId: cardId }); });
   }
   // Claude Code's state in the picker → the design's one grey line (LoginScreen claudeNote, v53), or null.
   // cs: shell.clientStatus as the page keeps it (null or known:false: the status could not be read).
@@ -635,6 +672,8 @@
     var out = { state: 'connected', kind: PANEL_KIND[kind] || 'api' };
     if (s.backend === 'reconnecting') { out.state = 'reconnecting'; return out; }
     if (working) { out.state = 'live'; return out; }
+    // design v111 item 18: a plan the AI asked for waits for the user's answer: “Waiting for you”.
+    if (s.waiting) { out.state = 'waiting'; return out; }
     var row = connectionState(s).row, e = s.entry || {};
     out.state = (out.kind === 'chatgpt' ? PANEL_ROW_PLAN[row] : out.kind === 'api' ? PANEL_ROW_KEY[row] : null) || PANEL_ROW[row] || 'manual';
     if (out.state === 'connected' && e.status === 'connected' && e.detail === 'not_saved') out.notSaved = true;
@@ -648,23 +687,70 @@
   function permSkipNote(rec) { return !rec || rec.set !== false; }
 
   // research.get items → findingId → the design's ResearchNote props {verdict:'safe'|'look', summary, unsigned, sources}.
+  // design v111 N: the AI check-up summary is shown whole up to 280 characters, cut only at the end of a sentence (never
+  // "…" mid-sentence). Longer: the sentences that fit; if even the first is longer, the first sentence whole.
+  function researchSummary(text) {
+    var t = typeof text === 'string' ? text.replace(/\s+/g, ' ').trim() : '';
+    if (t.length <= 280) return t;
+    var ends = /[.!?](?=\s|$)/g, m, cut = -1, first = -1;
+    while ((m = ends.exec(t))) { if (first < 0) first = m.index + 1; if (m.index + 1 <= 280) cut = m.index + 1; else break; }
+    return cut > 0 ? t.slice(0, cut) : first > 0 ? t.slice(0, first) : t;
+  }
+  // design v111 N: a source shows a cleaned title: no forum buttons ("- Mark as New"), no ids, sentence case when the
+  // title is all capitals. A title the host capped (it ends in "…", ResearchPolicy.MaxTitle) keeps its part before the last
+  // ": ", " - " or " | " when that part is at least 12 characters, so it doesn't end mid-word.
+  // Design v113 6.6, as the host's SourceTitles: a trailing " | Site" or " - Site" repeating the source's site (domain),
+  // a leading "Re:" and runs of spaces go; over 80 characters it ends at its last whole word with "…", never mid-word.
+  var SOURCE_TITLE_MAX = 80;
+  function siteLabel(domain) {
+    var l = String(domain || '').toLowerCase().split('.');
+    if (l.length < 2) return l[0] || '';
+    var i = l.length - 2;
+    if (l.length >= 3 && l[l.length - 1].length === 2 && l[i].length <= 3) i--;
+    return l[i];
+  }
+  function cutTitle(t) {
+    if (t.length <= SOURCE_TITLE_MAX) return t;
+    var sp = t.lastIndexOf(' ', SOURCE_TITLE_MAX - 1);
+    var s = sp > 0 ? t.slice(0, sp).replace(/[\s,;:\-–—|·]+$/, '') : '';
+    return s ? s + '…' : '';
+  }
+  function sourceTitle(title, domain) {
+    var t = String(title || '')
+      .replace(/\s*[-–|:]?\s*(Mark as New|Mark as Read|Bookmark|Subscribe|Mute|Printer Friendly Page)\b/gi, '')
+      .replace(/\s*[(\[]?\b(?:ID|KB ID|Thread ID|Post ID)[:#]?\s*\d{3,}[)\]]?/gi, '')
+      .replace(/\s*#\d{3,}\b/g, '')
+      .replace(/\s*[-–|]\s*$/, '').replace(/\s+/g, ' ').trim();
+    if (t && /[A-Z]/.test(t) && t === t.toUpperCase()) t = t.charAt(0) + t.slice(1).toLowerCase();
+    if (t.slice(-1) === '…') {
+      var sep = /\s*[:|]\s+|\s+[-–]\s+/g, m, at = -1;
+      while ((m = sep.exec(t))) at = m.index;
+      if (at >= 12) t = t.slice(0, at);
+    }
+    t = t.replace(/^(?:re\s*:\s*)+/i, '').replace(/\s+/g, ' ').trim();
+    var site = siteLabel(domain), tail = /\s+[|\-–—]\s+([^|\-–—]+)$/.exec(t);
+    if (site.length >= 2 && tail && tail[1].toLowerCase().replace(/[^a-z0-9]/g, '').indexOf(site) >= 0 && tail.index > 0) t = t.slice(0, tail.index);
+    return cutTitle(t) || (domain ? String(domain) : String(title || ''));
+  }
   function researchNotes(view) {
     var out = {};
     ((view && view.items) || []).forEach(function (it) {
       if (!it || !it.findingId || (it.verdict !== 'considered_safe' && it.verdict !== 'worth_a_look')) return;
-      out[it.findingId] = { verdict: it.verdict === 'considered_safe' ? 'safe' : 'look', summary: typeof it.summary === 'string' ? it.summary : '',
-        unsigned: it.basis === 'name_only', sources: (it.sources || []).slice(0, 3) };
+      out[it.findingId] = { verdict: it.verdict === 'considered_safe' ? 'safe' : 'look', summary: researchSummary(it.summary),
+        unsigned: it.basis === 'name_only', sources: (it.sources || []).slice(0, 3).map(function (s) { return s && typeof s.title === 'string' ? Object.assign({}, s, { title: sourceTitle(s.title, s.domain) }) : s; }) };
     });
     return out;
   }
   // §6.8: a check-up card (followup card with `checkup:{kind, sources}`) → the design's InsightCard `checkup` prop
-  // {kind?, title, text?, sources}; null for any other card. An unknown kind shows no kind chip.
+  // {kind?, title, text?, sources}; null for any other card. An unknown kind shows no kind chip. Design v111 N: the text
+  // is whole up to 280 characters, cut only at a sentence end (researchSummary); source titles are cleaned (sourceTitle).
   var CHECKUP_KIND = { bug: 'Bug', security: 'Security', end_of_life: 'End of life', conflict: 'Conflict', update: 'Update' };
   function checkupOf(card) {
     if (!card || !card.checkup || typeof card.checkup !== 'object') return null;
-    var text = card.text && card.text !== card.title ? card.text : null;
+    var text = card.text && card.text !== card.title ? researchSummary(card.text) : null;
     return { kind: CHECKUP_KIND[card.checkup.kind], title: card.title || '', text: text,
-      sources: (Array.isArray(card.checkup.sources) ? card.checkup.sources : []).filter(function (s) { return s && s.sourceId; }).slice(0, 3) };
+      sources: (Array.isArray(card.checkup.sources) ? card.checkup.sources : []).filter(function (s) { return s && s.sourceId; }).slice(0, 3)
+        .map(function (s) { return typeof s.title === 'string' ? Object.assign({}, s, { title: sourceTitle(s.title, s.domain) }) : s; }) };
   }
   // §6.8: the report sheet's "AI check-up" group (design ReportSheet `checkups`, v51): every check-up card of the report,
   // hidden ones included, in deck order → {id: "ck-1", kind?, title, text?, sources: [{sourceId, site}], time}.
@@ -712,12 +798,12 @@
 
   var api = { connectionState: connectionState, routeAsk: routeAsk, taskEnded: taskEnded, turnsFromHistory: turnsFromHistory,
     runningTurn: runningTurn, reconcileAnswers: reconcileAnswers, answerKey: answerKey, answerPanels: answerPanels, menuStep: menuStep,
-    backendNotice: backendNotice, loadingState: loadingState, wireLoading: wireLoading, keepInView: keepInView, citeKind: citeKind, citeRegistry: citeRegistry, citeLabel: citeLabel,
-    permDefaults: permDefaults, permToggles: permToggles, permRecord: permRecord, permissionLine: permissionLine, permSet: permSet, grantFromToggles: grantFromToggles,
+    backendNotice: backendNotice, loadingState: loadingState, newerData: newerData, UPDATE_URL: UPDATE_URL, wireLoading: wireLoading, keepInView: keepInView, citeKind: citeKind, citeRegistry: citeRegistry, citeLabel: citeLabel,
+    questionTitle: questionTitle, permDefaults: permDefaults, permToggles: permToggles, permRecord: permRecord, permissionLine: permissionLine, permSet: permSet, grantFromToggles: grantFromToggles,
     isAiKind: isAiKind, permissionsGate: permissionsGate, nextAfterProvider: nextAfterProvider,
     aiName: aiName, pickerTile: pickerTile, storedValue: storedValue, tileKind: tileKind, kindTile: kindTile, retiredProvider: retiredProvider, retiredLanding: retiredLanding, retiredRedirect: retiredRedirect,
-    toolbarChip: toolbarChip, newCheckupIds: newCheckupIds, deckOrder: deckOrder, frontCards: frontCards, claudeNote: claudeNote, tileStatus: tileStatus,
-    chatgptState: chatgptState, claudeConnected: claudeConnected, connectLabel: connectLabel, pickerPrimary: pickerPrimary, pillPanelState: pillPanelState, permSkipNote: permSkipNote, checkupRow: checkupRow, researchNotes: researchNotes, checkupOf: checkupOf, researchFromState: researchFromState, isAppQuestion: isAppQuestion,
+    toolbarChip: toolbarChip, newCheckupIds: newCheckupIds, deckOrder: deckOrder, frontCards: frontCards, cardPosition: cardPosition, toReviewCount: toReviewCount, deckCounts: deckCounts, listSnoozed: listSnoozed, unsnooze: unsnooze, claudeNote: claudeNote, tileStatus: tileStatus,
+    chatgptState: chatgptState, claudeConnected: claudeConnected, connectLabel: connectLabel, pickerPrimary: pickerPrimary, pillPanelState: pillPanelState, permSkipNote: permSkipNote, checkupRow: checkupRow, researchNotes: researchNotes, researchSummary: researchSummary, sourceTitle: sourceTitle, checkupOf: checkupOf, researchFromState: researchFromState, isAppQuestion: isAppQuestion,
     askTarget: askTarget, switchStops: switchStops, staleStart: staleStart, notChosen: notChosen };
   if (root) {
     root.OptTool = root.OptTool || {};

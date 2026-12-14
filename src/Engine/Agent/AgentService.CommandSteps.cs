@@ -53,6 +53,10 @@ public sealed partial class AgentService
                 catch (PlaceholderExpansionException e) { refusal = e.Code; }
                 if (refusal is null && (CommandClassifier.ForbiddenCharacter(text) is not null || undo is not null && CommandClassifier.ForbiddenCharacter(undo) is not null))
                     refusal = CommandReasons.ForbiddenCharacter;
+                // S-8: the length limit is checked again on the text as it will run; a placeholder can expand to a longer
+                // value, and a window that shows the command must never have to cut it.
+                if (refusal is null && (text.Length > Diagnostics.MaxStepCommand || undo is not null && undo.Length > Diagnostics.MaxStepCommand))
+                    refusal = CommandReasons.TooLarge;
                 var parse = PsParse.Unavailable;
                 PsParse? undoParse = null;
                 ClassifyContext? context = null;
@@ -60,7 +64,7 @@ public sealed partial class AgentService
                 {
                     parse = await ParseAsync(worker, text, session, ct).ConfigureAwait(false);
                     if (undo is not null) undoParse = await ParseAsync(worker, undo, session, ct).ConfigureAwait(false);
-                    context = new ClassifyContext(CommandManifest.Default, worker.Offered, Now);
+                    context = new ClassifyContext(CommandManifest.Default, worker.Offered, Now) { ItemExists = GuardDisk.Exists };
                 }
                 result.Add(step with
                 {

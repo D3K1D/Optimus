@@ -174,6 +174,8 @@ public class SettingsAndInventoryTests
         var f = Assert.Single(res.Findings);
         Assert.Equal("low", f.Severity);
         Assert.Equal("Display 2 runs at 60 Hz but supports 144 Hz. Would you like to review it?", f.Card.Text);
+        // Design v114 (card bodies): "<now> Hz of <max> Hz." (both rates are always known when the rule finds a gap).
+        Assert.Equal("60 Hz of 144 Hz.", f.Card.Observation);
         TestKit.AssertCard(f);
     }
 

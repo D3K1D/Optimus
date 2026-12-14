@@ -33,7 +33,7 @@
   // keys, v93). The host sends the case as adminCase beside the code; this copy is checked against it (HelperFailureTests).
   var ADMIN_FAIL_CASES = {
     broker_missing: 'helperMissing', broker_mismatch: 'helperMissing', server_mismatch: 'helperMissing', session_mismatch: 'helperMissing',
-    version_mismatch: 'helperMissing', journal_failed: 'helperMissing',
+    version_mismatch: 'helperMissing', journal_failed: 'helperMissing', untrusted_folder: 'helperMissing',
     broker_not_started: 'windowsBlocked',
     uac_cancelled: 'promptDeclined',
     broker_cancelled: 'cancelled',

@@ -27,6 +27,9 @@ public sealed record RiskyStepsView(IReadOnlyList<RiskyStep> Steps, int Others);
 /// </summary>
 public static class PlanWindowPolicy
 {
+    /// <summary>The error code when a ticked step's command is longer than the host's limit (S-8): refused, never cut.</summary>
+    public const string TooLong = "too_long";
+
     /// <summary>
     /// Checks the ticked set against the plan (every step exists and can run; every step a ticked step needs is ticked) and
     /// classifies it. Error is a short code (bad_ticks) when the set is not one the checklist could produce.
@@ -43,6 +46,8 @@ public static class PlanWindowPolicy
                 if (need is not JsonValue nv || !nv.TryGetValue<int>(out var j) || !ticked.Contains(j)) return (PlanWindow.None, null, "bad_ticks");
         }
         var chosen = ticked.Order().Select(n => steps[n]).ToList();
+        // S-8: a command longer than the host's limit is never shown cut: the approval is refused instead.
+        if (chosen.Any(s => (Str(s["command"])?.Length ?? 0) > Engine.Actions.ActionService.MaxStepCommand)) return (PlanWindow.None, null, TooLong);
         if (chosen.Any(s => s["admin"] is JsonValue a && a.TryGetValue<bool>(out var admin) && admin)) return (PlanWindow.Admin, null, null);
         var risky = chosen.Where(s => Tags(s).Any(StepTags.Red.Contains)).ToList();
         if (risky.Count == 0) return (PlanWindow.None, null, null);
@@ -58,13 +63,9 @@ public static class PlanWindowPolicy
     private static List<string> Tags(JsonObject step) =>
         [.. (step["tags"] as JsonArray ?? []).Select(t => t is JsonValue v && v.TryGetValue<string>(out var s) ? s : null).OfType<string>().Distinct(StringComparer.Ordinal)];
 
-    /// <summary>The exact command for the monospace box: as it will run (line ends as Windows draws them), capped like the host's.</summary>
-    private static string Command(string? text)
-    {
-        var s = text ?? "";
-        if (s.Length > Engine.Actions.ActionService.MaxStepCommand) s = s[..Engine.Actions.ActionService.MaxStepCommand];
-        return s.ReplaceLineEndings("\r\n");
-    }
+    /// <summary>The exact command for the monospace box: as it will run (line ends as Windows draws them). Never cut:
+    /// <see cref="Classify"/> refuses a longer one first.</summary>
+    private static string Command(string? text) => (text ?? "").ReplaceLineEndings("\r\n");
 
     private static string? Str(JsonNode? n) => n is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
 }

@@ -51,6 +51,12 @@
     { re: /\b(format-volume|clear-disk|diskpart|bcdedit|vssadmin\s+delete)\b/i, tier: 'blocked' },
     { re: /\b(ryzenadj|throttlestop|afterburner|nvidia-smi\s+-pl)\b/i, tier: 'blocked', never: 'hardware' },
     { re: /\bremove-item\b[^\n]*\$/i, tier: 'danger', tags: ['deletes', 'unknownTarget'] },
+    // The guard's danger reasons the design words (Design v113 item 5; StepReasons RemoteProgram, Autostart).
+    { re: /\b(install-module|add-appxpackage)\b|\bmsiexec(\.exe)?\s+\/i\s+https?:/i, tier: 'danger', reason: 'remote_program' },
+    { re: /\\currentversion\\run(once)?\b/i, tier: 'danger', reason: 'autostart' },
+    // R2-1, S-32 (sg-3.9): a scheduled task Windows starts on its own: every /create, a /change with /tr, /xml or /enable, and
+    // Enable-ScheduledTask; only /sc once is not.
+    { re: /\bschtasks(\.exe)?\b(?=[^\n]*[\/-](create\b|change\b(?=[^\n]*[\/-](tr|xml|enable)\b)))(?![^\n]*[\/-]sc[\s:=]+"?once\b)|\benable-scheduledtask\b/i, tier: 'danger', reason: 'autostart' },
     { re: /\bremove-item\b/i, tags: ['deletes'] },
     { re: /\brestart-computer\b/i, tags: ['restartsNow'] },
     { re: /\b(invoke-webrequest|curl|wget)\b/i, tags: ['download'] },
@@ -63,10 +69,10 @@
     { re: /\b(register-scheduledtask|schtasks(\.exe)?\s+\/create|new-service|sc(\.exe)?\s+create|invoke-cimmethod|invoke-wmimethod|shell\.application)\b/i, tags: ['detached'] }
   ];
   function assess(command) {
-    var a = { tier: 'allowed', tags: [], never: null, admin: false, runsProgram: null };
+    var a = { tier: 'allowed', tags: [], never: null, admin: false, runsProgram: null, reason: null };
     FIXTURE_GUARD.forEach(function (r) {
       if (!r.re.test(command)) return;
-      if (r.tier === 'blocked' || (r.tier === 'danger' && a.tier === 'allowed')) a.tier = r.tier;
+      if (r.tier === 'blocked' || (r.tier === 'danger' && a.tier === 'allowed')) { a.tier = r.tier; a.reason = r.reason || null; }
       if (r.never) a.never = r.never;
       if (r.admin) a.admin = true;
       (r.tags || []).forEach(function (t) { if (a.tags.indexOf(t) < 0) a.tags.push(t); });
@@ -111,6 +117,10 @@
     }
     function isCommand(s) { return s && (s.kind === 'command' || (s.kind == null && s.command != null)); }
 
+    // S-7, as the host: the AI's 'none' (Nothing to undo) never stays on a step tagged as changing something.
+    var NO_CHANGE_TAGS = { slow: 1, restart: 1, restartsNow: 1, signout: 1, unsaved: 1, detached: 1 };
+    function undoClaim(undo, tags) { return undo === 'none' && tags.some(function (t) { return !NO_CHANGE_TAGS[t]; }) ? 'no' : undo; }
+
     function refusal(code, message) { return { code: code, message: message }; }
 
     function commandStep(n, s) {
@@ -123,8 +133,10 @@
         : null;
       return Promise.all([ctx.sha256(s.command), s.undoCommand ? ctx.sha256(s.undoCommand) : Promise.resolve(null)]).then(function (h) {
         var step = { n: n, kind: 'command', title: s.title.trim(), what: s.what.trim(), command: s.command, commandSha256: h[0],
-          undoCommand: s.undoCommand || null, undoSha256: h[1], undo: s.undo, admin: admin, tags: tags, tier: worst.tier, never: never,
+          undoCommand: s.undoCommand || null, undoSha256: h[1], undo: undoClaim(s.undo, tags), admin: admin, tags: tags, tier: worst.tier, never: never,
           runsProgram: a.runsProgram, programs: a.programs.slice(), undoPrograms: (u.programs || []).slice(),
+          // The host's DangerReason: the worse assessment's reason when it is danger and one the design words.
+          dangerReason: worst.tier === 'danger' ? worst.reason || null : null,
           refused: refused, why: s.why ? String(s.why).trim() : null, needs: (s.needs || []).slice().sort() };
         // The undo command's own tier and tags (its undo plan's step shows them).
         if (s.undoCommand) { step.undoTier = u.tier; step.undoTags = u.tags.slice(); }

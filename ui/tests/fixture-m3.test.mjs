@@ -117,7 +117,7 @@ test('report review: preview shows field classes and bytes, submit consumes it o
   await choose(be, 'anthropic_api');
   const pv = await be.call('review.preview', { recipientKind: 'anthropic_api', reportId });
   assert.ok(pv.bytes > 0 && pv.digest.length === 16);
-  assert.equal(pv.fieldClasses.find((f) => f.id === 'findings').count, 16);
+  assert.equal(pv.fieldClasses.find((f) => f.id === 'findings').count, 17);
   assert.ok(!JSON.stringify(pv.payload).includes('14 apps start'), 'local evidence is not shared');
   const k = key();
   const out = await be.call('review.submit', { idempotencyKey: k, previewId: pv.previewId });

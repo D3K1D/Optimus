@@ -185,7 +185,7 @@
       { id: 'full', icon: 'scan', title: 'Full scan', hint: busy ? 'After the benchmark' : 'Everything, compared with last time', disabled: busy },
       { id: 'bench', icon: 'gauge', title: 'Benchmark', hint: busy ? 'Running' : 'CPU, GPU, RAM, disk · about 2 min' }
     ];
-    return h(Popover, { id: p.id, label: 'Scan', toggleId: p.toggleId, onClose: p.onClose, className: 'ot-scanmenu' },
+    return h(Popover, { id: p.id, label: 'Scan', toggleId: p.toggleId, anchor: p.toggleId, onClose: p.onClose, className: 'ot-scanmenu' },
       h('ul', { className: 'ot-menu-list' }, rows.map(function (r) {
         return h('li', { key: r.id }, h('button', { type: 'button', 'data-menu-item': true, className: 'ot-menu-item ot-menu-item-2', disabled: r.disabled,
             onClick: function () { p.onPick(r.id); } },

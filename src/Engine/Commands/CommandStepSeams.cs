@@ -149,6 +149,8 @@ public sealed class WorkerStepParser(ICommandWorkerFactory workers, Func<DateTim
         return worker is null ? null : new Session(worker, new ClassifyContext(CommandManifest.Default, worker.Offered, now ?? (() => DateTimeOffset.UtcNow))
         {
             StepEnvironment = stepEnvironment,
+            // S-follow: the overwrite tag looks at the disk the same way in the host and in the helper.
+            ItemExists = GuardDisk.Exists,
         });
     }
 

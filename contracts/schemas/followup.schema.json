@@ -10,6 +10,19 @@
     "revision": { "type": "integer", "minimum": 1 },
     "total": { "type": "integer", "minimum": 0 },
     "pendingCount": { "type": "integer", "minimum": 0 },
+    "counts": {
+      "type": "object", "required": ["shown", "waiting", "newFromCheckup", "snoozed", "reviewed", "toReview"], "additionalProperties": false,
+      "description": "UI review E/P: the deck's counts. shown: cards on screen (the queue's first three). newFromCheckup: check-up cards queued behind them, never decided (arrived from the online check-up, not yet on screen). waiting: the other queued cards behind the shown ones. snoozed: cards set aside with Later (this report) or a finding's Snooze (followup.snoozed lists them). reviewed: cards decided in this report, not snoozed and not hidden by an earlier decision when the deck was built. toReview (Design v113 6.2, the 'n to review') = shown + waiting + snoozed: new check-up cards are not counted until +N new brings them on screen; pendingCount = shown + waiting + newFromCheckup.",
+      "properties": {
+        "shown": { "type": "integer", "minimum": 0, "maximum": 3 }, "waiting": { "type": "integer", "minimum": 0 }, "newFromCheckup": { "type": "integer", "minimum": 0 },
+        "snoozed": { "type": "integer", "minimum": 0 }, "reviewed": { "type": "integer", "minimum": 0 }, "toReview": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "position": {
+      "type": "object", "required": ["first", "total"], "additionalProperties": false,
+      "description": "UI review E/P: the shown cards' numbers. The i-th shown card (0-based, in display order) is first + i of total. first = reviewed + 1; total = reviewed + shown + waiting (snoozed and new check-up cards are not counted, so the total holds still while check-up cards arrive and drops when a card is snoozed).",
+      "properties": { "first": { "type": "integer", "minimum": 1 }, "total": { "type": "integer", "minimum": 0 } }
+    },
     "card": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/card" }] },
     "upcoming": { "type": "array", "maxItems": 2, "items": { "$ref": "#/$defs/card" }, "description": "v1.4: the next queued cards after card; any of the three can be answered." },
     "decisions": {
@@ -29,6 +42,20 @@
     }
   },
   "$defs": {
+    "snoozedList": {
+      "description": "UI review E/P: result of followup.snoozed {reportId}. Bring one back with followup.unsnooze {idempotencyKey, reportId, cardId} (result: this Followup view; a card that is not snoozed: -32013 not_snoozed).",
+      "type": "object", "required": ["reportId", "revision", "cards"], "additionalProperties": false,
+      "properties": {
+        "reportId": { "type": "string", "pattern": "^report-" }, "revision": { "type": "integer", "minimum": 1 },
+        "cards": { "type": "array", "items": { "type": "object", "required": ["cardId", "findingId", "title", "category", "status", "until"], "additionalProperties": false,
+          "properties": {
+            "cardId": { "type": "string", "pattern": "^card-" }, "findingId": { "type": ["string", "null"], "pattern": "^fnd-" },
+            "title": { "type": "string" }, "category": { "type": "string" },
+            "status": { "enum": ["later", "snoozed"], "description": "later: Later in this report. snoozed: the finding's Snooze (a disposition)." },
+            "until": { "oneOf": [{ "type": "null" }, { "type": "string" }], "description": "snoozed: when the Snooze ends (null once ended); later: null." }
+          } } }
+      }
+    },
     "card": {
       "type": "object",
       "required": ["id", "findingId", "category", "title", "text", "evidenceIds", "options", "guide", "preview", "actionId", "settingsUri", "reply", "question", "resolvable"],
@@ -40,9 +67,31 @@
         "note": { "type": ["string", "null"], "description": "m5-chat §5: the AI note (note_card), plain untrusted text." },
         "fix": { "oneOf": [{ "type": "null" }, { "$ref": "fix.schema.json#/$defs/cardFix" }], "description": "m9 §17.3: the card's Fix for me state, derived on read (null: none, the card is in its normal state)." },
         "noteBy": { "type": ["string", "null"], "description": "The provider label that wrote the note." },
+        "fixRoute": { "type": "boolean", "description": "UI review M: Optimus has a way to fix this card (a capability or a command-step plan), so Fix for me is offered. False on AI and check-up cards about firmware (BIOS, UEFI, device firmware), on check-up cards about hardware or third-party programs, and on end-of-life results. Report cards: always true. Derived on read; absent in older hosts (treated as true)." },
         "resolvable": { "type": "boolean", "description": "m9 §20.4: the card offers Resolved: its current fix attempt carries the AI's opinion nothing_to_fix, and its finding is neither a threat nor a security finding of the highest severity (a card without a finding: the opinion is enough). followup.respond option resolved is accepted exactly then. Derived on read." },
         "question": { "type": "boolean", "description": "m9 §20.3: the card asks the user a question (Yes and No): its text (report cards), or its title or reason (AI-added and check-up cards), ends in a question mark of any script once trailing whitespace, exclamation marks, quotes, closing brackets, format characters and combining marks are skipped. Derived on read." },
         "why": { "type": "string", "description": "AI cards: the add_card why text." },
+        "observation": { "type": ["string", "null"], "minLength": 1, "description": "Design v113 (D, L): report cards: the rule's own extra fact, one sentence the host builds from the finding's data (CardDraft.Observation), shown as the card body under its text (absent or null: no body). Never the card's title or text repeated (the host drops one that is), and never the evidence line, which shows only in Why am I seeing this?. Sent today by av.signatures_stale (Defender primary: \"Last quick scan: N days ago.\", N at least 1) and startup.many_entries (\"Led by A, B and C.\": up to 3 enabled sign-in entries with a name); design v114: net.wildcard_listener_public (\"<app> on TCP port <port>.\", one port only), storage.system_low and storage.volume_low (\"<free> GiB free of <size> GiB on <drive>:.\", only with the drive letter), perf.uptime_long (\"Last restart: <date>.\", a short date in Windows' display language) and display.below_max_refresh (\"<now> Hz of <max> Hz.\")." },
+        "details": {
+          "description": "Report cards: the structured facts behind the card text, from the same values the rule used for it (absent: none). ports (net.wildcard_listener_public): total is the count the text says, shown its first ports (at most 10). errors (reliability.update_failures): each logged code with its count, a meaning key (null: not in the host's table) and Windows' own message (null: none). device (devices.problem_code): the name the text uses (null: none found) and where it came from, the problem code and its meaning key.",
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ports": { "type": "object", "required": ["protocol", "total", "shown"], "additionalProperties": false, "properties": {
+              "protocol": { "enum": ["tcp"] }, "total": { "type": "integer", "minimum": 1 },
+              "shown": { "type": "array", "minItems": 1, "maxItems": 10, "items": { "type": "integer", "minimum": 0, "maximum": 65535 } } } },
+            "errors": { "type": "array", "minItems": 1, "items": { "type": "object", "required": ["code", "count", "meaning", "text"], "additionalProperties": false, "properties": {
+              "code": { "type": "string" }, "count": { "type": "integer", "minimum": 0 },
+              "meaning": { "enum": [null, "access_denied", "another_install_running", "app_in_use", "disk_full", "download_failed", "file_in_use", "file_not_found", "install_failed", "no_connection", "not_applicable", "not_found", "out_of_memory", "package_dependency", "path_not_found", "restart_needed", "server_busy", "service_disabled", "source_files_missing", "timed_out"] },
+              "text": { "type": ["string", "null"], "maxLength": 201 } } } },
+            "device": { "type": "object", "required": ["name", "nameFrom", "class", "problemCode", "problem"], "additionalProperties": false, "properties": {
+              "name": { "type": ["string", "null"] },
+              "nameFrom": { "enum": [null, "friendly", "description", "bus", "device_id"], "description": "device_id: no name was set, so the device-type part of a software-made device's ID (e.g. WINTUN)." },
+              "class": { "type": ["string", "null"] },
+              "problemCode": { "type": "integer" },
+              "problem": { "enum": [null, "being_removed", "cannot_start", "device_reported_problem", "disabled", "disabled_by_firmware", "driver_blocked", "driver_failed", "driver_missing_or_corrupt", "driver_service_disabled", "no_driver", "not_configured", "not_connected", "not_present", "registry_problem", "reinstall_driver", "resource_conflict", "restart_needed", "unsigned_driver"] } } }
+          }
+        },
         "found": {
           "description": "m9 §21 phase 6 (Design System Version 100 AIFoundCards): what the AI found (add_card found), plain untrusted text capped by the host; null or absent: none. Sources are resolved on read from Optimus's own copy for the task that added the card: a command (exact text and the filtered output, at most 16 KiB), a diagnostic (its evidence lines) or evidence (evidenceId, Open in report); one that no longer resolves is left out.",
           "oneOf": [{ "type": "null" }, {

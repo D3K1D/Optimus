@@ -101,20 +101,23 @@ test('checks beside the chat: expired, unavailable, cancelled stopped / ended / 
   const app = await startFullApp({ flag: true, admin: true });
   let n = 0;
   for (const [q, line] of [
-    [request('expired', null, [[LABELS[1], 'expired']]), 'Nobody answered, so the checks were skipped. Claude goes on without them.'],
+    // Design v112 AdminRequestNote: expired and cancelled (stopped, ended, limit) beside the chat are one grey line each.
+    [request('expired', null, [[LABELS[1], 'expired']]), 'The administrator check timed out before you answered. Ask again to run it.'],
     [request('cancelled', 'admin_unavailable', [[LABELS[1], 'cancelled']]), 'Administrator checks aren’t available in this version yet. Claude goes on without them.'],
     // m9 §20.12 / design v93: the host's case beside the code.
     [request('failed', 'broker_missing', [[LABELS[1], 'failed']], { adminCase: 'helperMissing' }), 'Optimus can’t use administrator rights on this PC. Reinstalling Optimus may fix it. Claude goes on without them.'],
     [request('cancelled', 'broker_cancelled', [[LABELS[1], 'cancelled']], { adminCase: 'cancelled' }), 'You cancelled the checks in Optimus’s administrator window. Claude goes on without them.'],
-    [request('cancelled', 'stopped', [[LABELS[1], 'cancelled']]), 'Checks cancelled because you stopped Claude.'],
-    [request('cancelled', 'task_ended', [[LABELS[1], 'cancelled']]), 'Checks cancelled because the conversation ended.'],
-    [request('cancelled', 'exhausted', [[LABELS[1], 'cancelled']]), 'Checks cancelled because Claude reached its step limit.']]) {
+    [request('cancelled', 'stopped', [[LABELS[1], 'cancelled']]), 'The administrator check was cancelled. Nothing ran.'],
+    [request('cancelled', 'task_ended', [[LABELS[1], 'cancelled']]), 'The administrator check was cancelled. Nothing ran.'],
+    [request('cancelled', 'exhausted', [[LABELS[1], 'cancelled']]), 'The administrator check was cancelled. Nothing ran.']]) {
     sendChecks(app, Object.assign(q, { requestId: 'chk-00000000000000e' + (n++) }));
     await app.settle(30);
     assert.ok(all(app.tree).some((x) => hasClass(x, 'ot-checks-side') && T(x).includes(line)), line);
   }
+  // The three cancelled requests read the same line: one each.
+  assert.equal(all(app.tree).filter((x) => hasClass(x, 'ot-checks-side') && T(x).includes('The administrator check was cancelled. Nothing ran.')).length, 3);
 });
-test('checks beside the chat: the fixture’s own expiry reads “Nobody answered…”', async () => {
+test('checks beside the chat: the fixture’s own expiry reads “The administrator check timed out…” (design v112)', async () => {
   const app = await startFullApp({ flag: true, admin: true });
   await app.inner.call('fixture.setFixReply', { mode: 'none' });
   await app.click(button(app.card(app.reportCardId()), 'Fix for me'));
@@ -124,7 +127,7 @@ test('checks beside the chat: the fixture’s own expiry reads “Nobody answere
   await app.inner.call('fixture.agentTool', { taskId: app.taskId(), tool: 'run_diagnostic', args: { diagnosticId: 'security.encryption' } });
   await app.until(() => app.side() && button(app.side(), 'Run') && got.length > 0, 'the request');
   await app.inner.call('fixture.expireChecks', { requestId: got[0] });
-  await app.until(() => T(app.side()).includes('Nobody answered, so the checks were skipped.'), 'expired');
+  await app.until(() => T(app.side()).includes('The administrator check timed out before you answered.'), 'expired');
 });
 
 /* ---------- mixed results (v83): beside the chat and in a card, from the fixture's completed requests ---------- */

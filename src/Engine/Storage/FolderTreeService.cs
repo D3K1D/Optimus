@@ -20,7 +20,8 @@ public interface IRemovalPlans
 /// <summary>
 /// m9 §20.7 storage.tree {reportId, cardId, node?} (desktop only, read-only): one level at a time under a storage card's
 /// subject, biggest first, at most <see cref="MaxItems"/> rows and "N more". The subject is the storage.folders items the
-/// card cites (an AI card), else the user's own folders on the card's drive (the drive cards).
+/// card cites (an AI card), else the user's own folders on the drive the card's evidence names (the drive cards). A card with
+/// neither, or a drive that holds none of the user's folders, has nothing to measure: state none, total null (never "0 bytes").
 /// <para>Counting: a file's size is known from the listing; a folder's is counted in the background (one worker, the folder
 /// asked for last first). Until it is done the row says counting with the bytes found so far, the level says counting and
 /// <c>retryAfterMs</c>: the page asks for the same node again (re-poll; no event). Counts are kept 5 minutes.</para>
@@ -32,6 +33,9 @@ public interface IRemovalPlans
 public sealed class FolderTreeService(Store store, IUserFiles? files, TimeProvider time) : IAsyncDisposable
 {
     public const int MaxItems = 25, RetryAfterMs = 1000;
+
+    /// <summary>A level's measurement state (storage-tree.schema.json result.state).</summary>
+    public const string StateNone = "none", StateCounting = "counting", StatePartial = "partial", StateComplete = "complete";
     public static readonly TimeSpan CountTime = TimeSpan.FromSeconds(30), KeepCounts = TimeSpan.FromMinutes(5);
     public const long CountEntries = 2_000_000;
     private const int MaxNodes = 20_000, MaxSizes = 50_000, CacheDepth = 3;
@@ -127,10 +131,19 @@ public sealed class FolderTreeService(Store store, IUserFiles? files, TimeProvid
         var shown = ordered.Take(MaxItems).ToList();
         var rest = ordered.Skip(MaxItems).ToList();
         var counting = ordered.Any(r => r.Counting);
+        // One measurement for the level, said once: nothing to measure (the card's own level has no folders: the drive holds
+        // none of the user's folders, or the card is not about folders or a drive), still counting, a lower bound, or complete.
+        // total is null whenever no figure is known yet (nothing to measure, or counting has found nothing so far): never a
+        // placeholder 0.
+        var state = node is null && ordered.Count == 0 ? StateNone
+            : counting ? StateCounting
+            : ordered.Any(r => r.Row["atLeast"]?.GetValue<bool>() == true) ? StatePartial : StateComplete;
+        var known = ordered.Where(r => r.Bytes is not null).ToList();
+        long? total = state == StateNone || (counting && known.Sum(r => r.Bytes!.Value) == 0) ? null : known.Sum(r => r.Bytes!.Value);
         var result = new JsonObject
         {
-            ["reportId"] = reportId, ["cardId"] = cardId, ["node"] = node,
-            ["total"] = ordered.Sum(r => r.Bytes ?? 0), ["counting"] = counting,
+            ["reportId"] = reportId, ["cardId"] = cardId, ["node"] = node, ["state"] = state,
+            ["total"] = total, ["counting"] = counting,
             ["items"] = new JsonArray([.. shown.Select(r => (JsonNode?)r.Row)]),
             ["more"] = rest.Count == 0 ? null : new JsonObject { ["count"] = rest.Count, ["bytes"] = rest.Sum(r => r.Bytes ?? 0) },
         };
@@ -161,13 +174,11 @@ public sealed class FolderTreeService(Store store, IUserFiles? files, TimeProvid
             var leaf = System.IO.Path.GetFileName(path);
             if (leaf.Length > 0) roots.Add(new Root(path, leaf));
         }
-        if (roots.Count == 0)
+        // A drive card: the user's own folders on the drive its evidence names. A storage card that cites neither folders nor a
+        // drive (the large-apps card cites installed apps) has no subject here: its own figures are the publisher-reported sizes
+        // in its text, and counting the system drive's folders under it would show an unrelated, contradicting total.
+        if (roots.Count == 0 && DriveOf(report, evidenceIds) is { } letter)
         {
-            // A drive card: the user's own folders on that drive (the system drive when the evidence names none).
-            var letter = (report["evidence"] as JsonArray ?? []).OfType<JsonObject>()
-                .Where(e => evidenceIds.Contains(e.Text("id"))).Select(e => e["value"]?["letter"] is JsonValue l && l.TryGetValue<string>(out var s) ? s : null)
-                .FirstOrDefault(s => s is { Length: 1 })?.ToUpperInvariant()
-                ?? UserPlaces.DriveLetter(Environment.SystemDirectory);
             foreach (var place in files!.Places().Where(pl => Array.IndexOf(UserPlaces.All, pl.Place) >= 0).GroupBy(pl => pl.Place).Select(g => g.First())
                          .OrderBy(pl => Array.IndexOf(UserPlaces.All, pl.Place)))
             {
@@ -184,6 +195,23 @@ public sealed class FolderTreeService(Store store, IUserFiles? files, TimeProvid
             catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { }
         }
         return (roots, removals);
+    }
+
+    /// <summary>
+    /// The drive letter a drive card's evidence names: a volume fact (subject volume.&lt;letter&gt;, value.letter), or null when
+    /// the card cites no drive. The system drive's volume fact names the system drive's letter like any other.
+    /// </summary>
+    internal static string? DriveOf(JsonObject report, IReadOnlyCollection<string> evidenceIds)
+    {
+        foreach (var e in (report["evidence"] as JsonArray ?? []).OfType<JsonObject>().Where(e => evidenceIds.Contains(e.Text("id"))))
+        {
+            if (e["value"]?["letter"] is JsonValue l && l.TryGetValue<string>(out var s) && s is { Length: 1 } && char.IsAsciiLetter(s[0]))
+                return s.ToUpperInvariant();
+            if (e["subject"] is JsonValue sv && sv.TryGetValue<string>(out var subject)
+                && subject.Length == "volume.x".Length && subject.StartsWith("volume.", StringComparison.Ordinal) && char.IsAsciiLetter(subject[^1]))
+                return char.ToUpperInvariant(subject[^1]).ToString();
+        }
+        return null;
     }
 
     private string NodeId(string reportId, string cardId, string path) =>

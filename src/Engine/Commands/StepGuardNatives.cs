@@ -414,7 +414,15 @@ internal sealed partial class StepGuardWalk
                 return;
             case "schtasks":
                 if (Has(argv, "create", "change", "delete")) Admin();
+                // S-37: turning off a Defender or Windows Update task switches a protection off.
+                if (Has(argv, "change") && Has(argv, "disable") && (After(argv, "tn") is not { } tn || SecurityTask([tn]))) Tag(StepTags.Security);
                 if (Has(argv, "run")) Tag(StepTags.Program);
+                // R2-1, S-32 (sg-3.9): a task Windows starts later on its own (at sign-in, at start, on an event, every few
+                // minutes…): every /create, and a /change that sets its command, its definition or turns it on. Only a
+                // constant /sc once runs a single time.
+                if ((Has(argv, "create") || Has(argv, "change") && Has(argv, "tr", "xml", "enable"))
+                    && Lower(After(argv, "sc")) != "once")
+                    Danger(StepReasons.Autostart);
                 if (Has(argv, "create", "change"))
                 {
                     // The task's command (§21 review B3): read when constant; an XML definition or a hidden /tr is not read.
@@ -447,6 +455,12 @@ internal sealed partial class StepGuardWalk
             {
                 var plain = Plain(argv);
                 if (plain.Count > 0) NativeTarget(plain[0], Use.Move);
+                // S-31: where it lands (ren: a new name in the same folder).
+                if (plain.Count > 1)
+                {
+                    if (key == "move") WroteTo(plain[^1]);
+                    else RenamedTo(plain[0], plain[^1]);
+                }
                 return;
             }
             case "mklink" or "subst":
@@ -500,18 +514,47 @@ internal sealed partial class StepGuardWalk
 
     private static readonly HashSet<string> ReadVerbs = new(StringComparer.OrdinalIgnoreCase)
     {
-        "get", "test", "find", "show", "measure", "select", "format", "out", "convertto", "convertfrom", "export", "compare", "resolve", "trace",
+        "get", "test", "find", "show", "measure", "select", "format", "convertto", "convertfrom", "export", "compare", "resolve", "trace",
+    };
+
+    /// <summary>S-1: verbs that change something. A cmdlet with one of them that no rule knows is danger
+    /// (<see cref="StepReasons.UnknownChange"/>), so a new install or settings cmdlet is never let through untagged.</summary>
+    private static readonly HashSet<string> ChangeVerbs = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "set", "new", "remove", "install", "uninstall", "add", "register", "unregister", "enable", "disable", "start", "stop",
+        "restart", "suspend", "resume", "update", "import", "invoke", "clear", "move", "rename", "copy", "write", "out", "reset",
+        "repair", "restore", "initialize", "mount", "dismount", "grant", "revoke", "block", "unblock", "protect", "unprotect",
+        "lock", "unlock", "publish", "unpublish", "save", "send", "sync", "edit", "optimize", "expand", "compress", "backup",
+        "deny", "approve", "merge", "deploy", "connect", "disconnect", "submit", "request", "complete", "undo", "redo",
+    };
+
+    /// <summary>Cmdlets with a changing verb that change nothing outside the step's own session: they print, wait, build an
+    /// object or a value, or set a variable the walk already follows.</summary>
+    private static readonly HashSet<string> SessionOnly = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "write-host", "write-output", "write-verbose", "write-warning", "write-error", "write-information", "write-debug", "write-progress",
+        "out-null", "out-string", "out-host", "out-default",
+        "new-object", "new-timespan", "new-guid", "new-variable", "set-variable", "clear-variable", "remove-variable",
+        "set-strictmode", "start-sleep", "clear-host", "add-member", "update-typedata", "update-formatdata",
+        "import-csv", "import-clixml", "import-powershelldatafile", "import-localizeddata",
+        "new-scheduledtasktrigger", "new-scheduledtasksettingsset", "new-scheduledtaskprincipal",
+        "new-cimsession", "new-cimsessionoption", "remove-cimsession", "remove-job", "stop-job", "remove-module", "remove-psdrive",
     };
 
     /// <summary>Cmdlets by family: the network modules (NetAdapter, NetIP*, NetRoute, NetFirewall*, NetConnectionProfile,
     /// NetTCP*, DnsClient*). A change there needs administrator rights; some cut the connection.</summary>
-    private void CmdletFamily(GuardCall c, string key)
+    /// <param name="asCmdlet">Run as a cmdlet (not a program file whose name has a dash): an unknown changing one is danger (S-1).</param>
+    private void CmdletFamily(GuardCall c, string key, bool asCmdlet = false)
     {
         var dash = key.IndexOf('-');
         var verb = key[..dash];
         var noun = key[(dash + 1)..];
         if (ReadVerbs.Contains(verb)) return;
-        if (!(noun.StartsWith("net", StringComparison.Ordinal) || noun.StartsWith("dnsclient", StringComparison.Ordinal))) return;
+        if (!(noun.StartsWith("net", StringComparison.Ordinal) || noun.StartsWith("dnsclient", StringComparison.Ordinal)))
+        {
+            if (asCmdlet && ChangeVerbs.Contains(verb) && !SessionOnly.Contains(key)) Danger(StepReasons.UnknownChange);
+            return;
+        }
         Tag(StepTags.Network);
         if (key == "clear-dnsclientcache") return;
         if (key == "set-netfirewallprofile") FirewallProfile(c);
@@ -628,7 +671,7 @@ internal sealed partial class StepGuardWalk
         }
         var p = paths.Normalize(key, null);
         if (p.Kind != GuardPathKind.Registry) return;
-        if (verb == "add") RegAddSecurity(argv, key);
+        if (verb == "add") { RegAddSecurity(argv, key); RegAddAutostart(argv, key); }
         if (StepGuardPaths.RegistryAdmin(p)) Admin();
         if (StepGuardPaths.RegistryNetwork(p)) Tag(StepTags.Network);
         var keyDelete = verb == "delete" && !Has(argv, "v", "va", "ve");

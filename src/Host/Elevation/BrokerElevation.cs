@@ -237,7 +237,7 @@ public sealed partial class BrokerElevation : IElevation, IElevatedReads
 
     /// <summary>
     /// Creates the first-instance pipe, launches the broker through UAC and accepts only the launched process in this
-    /// session and account. Returns the connected pipe, or the refusal code (uac_cancelled, broker_not_started,
+    /// session and account. Returns the connected pipe, or the refusal code (uac_cancelled, untrusted_folder, broker_not_started,
     /// broker_timeout, broker_mismatch, different_admin) with nothing sent. Once Windows reports the launch, the process is
     /// tracked in <paramref name="life"/> (its end, and the bound's clock) on EVERY path, refusals included; its handle is
     /// closed after it exits.
@@ -279,7 +279,9 @@ public sealed partial class BrokerElevation : IElevation, IElevatedReads
             if (launch.Cancelled || !launch.Started)
             {
                 launch.Process?.Dispose();
-                return (null, launch.Cancelled ? "uac_cancelled" : "broker_not_started");
+                // F-4: a helper refused for its folder (S-12) keeps that reason on the step; any other launch failure is Windows'.
+                return (null, launch.Cancelled ? "uac_cancelled"
+                    : launch.Error == ShellExecuteLauncher.UntrustedFolder ? ShellExecuteLauncher.UntrustedFolder : "broker_not_started");
             }
             // From here a helper process exists: the exclusion follows it, whatever happens next (review item 4), and the
             // bound's clock starts now, after the UAC prompt (review item 3).
@@ -421,6 +423,8 @@ public sealed partial class BrokerElevation : IElevation, IElevatedReads
         ["broker_exited"] = "The helper stopped before it could make the change.",
         ["helper_busy"] = "Another administrator task is still running.",
         ["nonce_reuse"] = "Something went wrong inside Optimus.",
+        // Design v113 item 5: the helper sits in a folder other programs can change (S-12). Its case stays helperMissing.
+        ["untrusted_folder"] = "Optimus can’t use administrator rights from this copy. Install it with the Optimus installer.",
     };
 
     private static ElevatedResult NotStarted(ElevatedRequest request, string code) =>
@@ -703,12 +707,23 @@ public sealed partial class BrokerElevation : IElevation, IElevatedReads
 }
 
 /// <summary>ShellExecuteEx "runas": the UAC prompt. ERROR_CANCELLED (1223) means the user said no.</summary>
-public sealed class ShellExecuteLauncher : IBrokerLauncher
+/// <param name="folders">Reads the helper's folder security (S-12); null: the real reader.</param>
+public sealed class ShellExecuteLauncher(OptimizationTool.Windows.Security.IPathSecurityReader? folders = null) : IBrokerLauncher
 {
     private const int ERROR_CANCELLED = 1223;
 
+    /// <summary>The launch error when the helper's file or folders are not administrator-only (S-12): nothing is started.</summary>
+    public const string UntrustedFolder = "untrusted_folder";
+
     public BrokerLaunch Launch(string brokerPath, string arguments)
     {
+        // S-12: UAC would run the helper, and every DLL beside it, as administrator. A helper in a folder the user can
+        // change (a source build, an unzipped copy) is never started; the MSI install under Program Files passes.
+        if (OptimizationTool.Windows.Security.AdminOnlyFolder.Refusal(brokerPath, folders ?? new OptimizationTool.Windows.Security.WindowsPathSecurityReader()) is { } why)
+        {
+            AppLog.Current.Warn($"broker: not launched, its folder is not administrator-only reason={why}");
+            return new BrokerLaunch(false, false, 0, UntrustedFolder);
+        }
         var info = new SHELLEXECUTEINFOW
         {
             cbSize = Marshal.SizeOf<SHELLEXECUTEINFOW>(),

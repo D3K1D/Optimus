@@ -414,6 +414,9 @@ async function storage(load_, refreshKey) {
   return { env, calls, draw, settle, get t() { return t; } };
 }
 const reject = (reason) => Promise.reject(Object.assign(new Error('x'), { code: -32013, data: { reason } }));
+// Design v111 B (CardContents): What’s inside is a full-width row (folder icon, the size at the right, a chevron).
+const inside = (t) => byClass(t, 'ot-contents-btn')[0];
+const insideSize = (t) => say(byClass(inside(t), 'ot-contents-size')[0]);
 
 test('StorageContents: reads the top level, opens a folder\'s level on first open, shows "N more" and the plan\'s marks line', async () => {
   const top = level([row('nd-1', 'Downloads', { bytes: 10737418240, files: 30 }), row('nd-2', 'x.bin', { kind: 'file', bytes: 1024, files: null, expandable: false, remove: true })]);
@@ -421,8 +424,9 @@ test('StorageContents: reads the top level, opens a folder\'s level on first ope
   const s = await storage((node) => Promise.resolve(node ? dl : top));
   let t = await s.settle();
   assert.deepEqual(s.calls, [null]);
-  const head = byClass(t, 'ot-why')[0];
-  assert.equal(say(head), 'What’s inside · 10 GB');
+  const head = inside(t);
+  assert.ok(say(head).startsWith('What’s inside'));
+  assert.equal(insideSize(t), '10 GB');
   click(head); t = await s.settle();
   assert.ok(say(t).includes('Items marked “To Recycle Bin” are what Claude’s plan would move there.'));
   const btn = all(t).find((n) => n.type === 'button' && text(n).includes('Downloads'));
@@ -439,38 +443,56 @@ test('StorageContents: a counting level is asked again after retryAfterMs; the t
   const done = level([row('nd-1', 'Videos to sort', { bytes: 3984588800 })]);
   const s = await storage((node, n) => Promise.resolve(n === 1 ? counting : done));
   let t = await s.settle();
-  assert.equal(say(byClass(t, 'ot-why')[0]), 'What’s inside · 1 GB so far');
+  assert.equal(insideSize(t), '1 GB so far');
   await tick(150);
   t = await s.settle();
   assert.equal(s.calls.length, 2);
-  assert.equal(say(byClass(t, 'ot-why')[0]), 'What’s inside · 3.7 GB');
+  assert.equal(insideSize(t), '3.7 GB');
 });
 
 test('StorageContents: a lower bound reads "at least"; refusals: hidden for a card that isn\'t a storage card, "isn\'t available", a folder gone or unreadable', async () => {
   let s = await storage(() => Promise.resolve(level([row('nd-1', 'Projects', { atLeast: true, bytes: 964689920 })])));
   let t = await s.settle();
-  assert.equal(say(byClass(t, 'ot-why')[0]), 'What’s inside · at least 920 MB');
+  assert.equal(insideSize(t), 'at least 920 MB');
   s = await storage(() => reject('not_storage_card'));
   t = await s.settle();
   assert.equal(t, null, 'nothing shown');
   s = await storage(() => reject('unavailable'));
   t = await s.settle();
-  click(byClass(t, 'ot-why')[0]); t = await s.settle();
+  click(inside(t)); t = await s.settle();
   assert.ok(say(t).includes('What’s inside isn’t available in this version.'));
   for (const [reason, words] of [['node_gone', 'This folder is no longer there.'], ['unreadable', 'Optimus can’t read this folder.'], ['node_not_folder', 'This can’t be opened.']]) {
     s = await storage((node) => (node ? reject(reason) : Promise.resolve(level([row('nd-1', 'Private')]))));
     t = await s.settle();
-    click(byClass(t, 'ot-why')[0]); t = await s.settle();
+    click(inside(t)); t = await s.settle();
     click(all(t).find((n) => n.type === 'button' && text(n).includes('Private'))); t = await s.settle();
     assert.ok(say(t).includes(words), reason);
   }
+});
+
+test('StorageContents: nothing to measure (state none) shows no row; no figure yet (total null) shows no "0 bytes"; state partial reads "at least"', async () => {
+  // UI review C: a drive with none of the user's folders showed "What's inside · 0 bytes".
+  let s = await storage(() => Promise.resolve({ state: 'none', total: null, counting: false, items: [], more: null }));
+  let t = await s.settle();
+  assert.equal(t, null, 'no What’s inside row at all');
+  const empty = level([row('nd-1', 'Downloads', { counting: true, bytes: null, files: null })], null, { state: 'counting', total: null, counting: true, retryAfterMs: 100 });
+  s = await storage((node, n) => Promise.resolve(n === 1 ? empty : level([row('nd-1', 'Downloads')])));
+  t = await s.settle();
+  assert.equal(insideSize(t), 'Measuring…', 'counting has found nothing yet: no figure (design v112 C)');
+  assert.ok(!say(t).includes('0 bytes'));
+  s = await storage(() => Promise.resolve(level([row('nd-1', 'Downloads', { atLeast: false, bytes: 964689920 })], null, { state: 'partial' })));
+  t = await s.settle();
+  assert.equal(insideSize(t), 'at least 920 MB', 'the host\'s partial state is the lower bound');
+  s = await storage(() => Promise.resolve(level([row('nd-1', 'Downloads', { bytes: 0, files: 0 })], null, { state: 'complete', total: 0 })));
+  t = await s.settle();
+  assert.equal(insideSize(t), '0 bytes', 'a measured empty folder is a real 0');
 });
 
 test('StorageContents: a new plan on the card (refreshKey) reads the levels again, so the marks follow it', async () => {
   let marked = false;
   const s = await storage((node) => Promise.resolve(node ? level([row('nd-2', 'DCIM', { remove: marked })]) : level([row('nd-1', 'Downloads')])), 'a');
   let t = await s.settle({ refreshKey: 'a' });
-  click(byClass(t, 'ot-why')[0]); t = await s.settle({ refreshKey: 'a' });
+  click(inside(t)); t = await s.settle({ refreshKey: 'a' });
   click(all(t).find((n) => n.type === 'button' && text(n).includes('Downloads'))); t = await s.settle({ refreshKey: 'a' });
   assert.equal(byClass(t, 'ot-tree-remove').length, 0);
   marked = true;

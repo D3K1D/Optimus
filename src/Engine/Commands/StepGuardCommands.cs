@@ -143,7 +143,7 @@ internal sealed partial class StepGuardWalk
         var cmdlet = !r.Native || (r.Path is null && r.Key.Contains('-') && !StepGuardNativeTools.Known(r.Key) && !BlockedNames.ContainsKey(r.Key));
         var call = new GuardCall { Key = r.Key, Ast = c, Argv = cmdlet ? [] : Argv(c, inner), Scope = inner, Path = r.Path };
         if (CmdletRules.TryGetValue(r.Key, out var rule) && !r.Native) rule(this, call);
-        else if (cmdlet) CmdletFamily(call, r.Key);
+        else if (cmdlet) CmdletFamily(call, r.Key, asCmdlet: true);
         else Native(call);
     }
 
@@ -359,6 +359,7 @@ internal sealed partial class StepGuardWalk
 
     private void Unknown(Use use)
     {
+        if (use == Use.Write) writtenUnknown = true; // S-31: a write the guard can't place may land on any later overwrite
         if (use == Use.Delete) Tag(StepTags.DeletesForGood);
         if (use != Use.Write) Danger(StepReasons.TargetUnknown);
     }
@@ -367,6 +368,7 @@ internal sealed partial class StepGuardWalk
     private void Target(string value, Use use)
     {
         var p = paths.Normalize(value, cwd);
+        if (use == Use.Write) Wrote(p);
         switch (p.Kind)
         {
             case GuardPathKind.Registry:
@@ -401,9 +403,48 @@ internal sealed partial class StepGuardWalk
                 return;
         }
         if (use == Use.Delete) Tag(StepTags.DeletesForGood);
+        // S-2: Windows opens every file in a Startup folder at sign-in, whatever its kind.
+        if (use == Use.Write && StepGuardPaths.Autostart(p))
+        {
+            Tag(StepTags.Program);
+            outsideJob = true;
+            Danger(StepReasons.Autostart);
+        }
         if (paths.IsSystem(p)) Admin();
         if (use != Use.Write && paths.Hit(p)) Raise(StepTier.BlockedByTarget, StepReasons.ProtectedPath);
         else if (linksMade && use != Use.Write) Danger(StepReasons.TargetUnknown);
+    }
+
+    /// <summary>Copy-Item and Move-Item -Destination: a write where the file lands (S-2: a Startup folder). Copy-Item
+    /// replaces a file already there, and so does Move-Item -Force (S-6).</summary>
+    private void Destination(GuardCall c, GuardSpec spec)
+    {
+        var b = Bind(c, spec);
+        if (b.Splat) return;
+        var replaces = c.Key == "copy-item" || On(b, c.Scope, "Force");
+        foreach (var n in b.Values("Destination"))
+            if (Fold(n, c.Scope) is { } vs)
+                foreach (var v in vs)
+                {
+                    if (replaces) Overwrite(v);
+                    else Target(v, Use.Write);
+                }
+    }
+
+    /// <summary>The file a <c>&gt;</c> (replaces it, S-6) or <c>&gt;&gt;</c> (adds to it) redirection writes.</summary>
+    private void RedirectTarget(string value, bool append)
+    {
+        if (append) Target(value, Use.Write);
+        else Overwrite(value);
+    }
+
+    /// <summary>S-2: a command Windows starts later on its own (a Run value, a Startup file): danger, and the command
+    /// itself, when it is known, is read like a scheduled task's (an encoded PowerShell command in it is still blocked).</summary>
+    internal void AutostartWrite(string? command, bool known)
+    {
+        Danger(StepReasons.Autostart);
+        if (known && string.IsNullOrWhiteSpace(command)) { Tag(StepTags.Program); return; }
+        Launched(known ? command : null, outside: true);
     }
 
     /// <summary>The paths a Get-ChildItem (its children) or Get-Item gives, when constant; else null.</summary>
@@ -478,8 +519,9 @@ internal sealed partial class StepGuardWalk
         // Deleting, moving, sweeping.
         Add((w, c) => w.Targets(c, RemoveItemSpec, Use.Delete, "Path", "LiteralPath"), "remove-item");
         Add((w, c) => w.Targets(c, ItemValueSpec, Use.Delete, "Path", "LiteralPath"), "clear-item");
-        Add((w, c) => w.Targets(c, MoveItemSpec, Use.Move, "Path", "LiteralPath"), "move-item", "rename-item");
-        Add((w, c) => w.Targets(c, CopyItemSpec, Use.Write, "Path", "LiteralPath"), "copy-item");
+        Add((w, c) => { w.Targets(c, MoveItemSpec, Use.Move, "Path", "LiteralPath"); w.Destination(c, MoveItemSpec); }, "move-item");
+        Add((w, c) => { w.Targets(c, MoveItemSpec, Use.Move, "Path", "LiteralPath"); w.RenameDestination(c); }, "rename-item");
+        Add((w, c) => { w.Targets(c, CopyItemSpec, Use.Write, "Path", "LiteralPath"); w.Destination(c, CopyItemSpec); }, "copy-item");
         Add((w, c) => w.Targets(c, SetAclSpec, Use.Sweep, "Path", "LiteralPath"), "set-acl");
         Add((w, c) => w.Targets(c, ItemPropertySpec, Use.Write, "Path", "LiteralPath"),
             "copy-itemproperty", "move-itemproperty", "rename-itemproperty");
@@ -490,6 +532,7 @@ internal sealed partial class StepGuardWalk
         Add((w, c) => w.Tag(StepTags.DeletesForGood), "clear-recyclebin");
         Add((w, c) => w.Targets(c, ItemValueSpec, Use.Delete, "Path", "LiteralPath"), "clear-content");
         Add((w, c) => w.ContentWrite(c), "set-content", "add-content");
+        Add((w, c) => w.OutFile(c), "out-file");
         Add((w, c) => w.NewItem(c), "new-item");
         Add((w, c) => w.Location(c), "set-location", "push-location");
         Add((w, _) => w.cwd = StepGuardPaths.UnknownFolder, "pop-location");
@@ -505,6 +548,23 @@ internal sealed partial class StepGuardWalk
         Add((w, c) => w.StartProcess(c), "start-process");
         Add((w, c) => w.RunFile(c), "invoke-command", "start-job", "invoke-item");
         Add((w, c) => w.ImportModule(c), "import-module");
+        // S-1: code installed from a gallery, a package source or an app package: fetched, then run as the user (or all users).
+        Add((w, c) => w.RemoteInstall(c), "install-module", "install-script", "install-package", "install-packageprovider",
+            "import-packageprovider", "update-module", "update-script", "save-module", "save-script", "save-package",
+            "register-psrepository", "set-psrepository", "register-packagesource", "set-packagesource",
+            "add-appxpackage", "add-appxprovisionedpackage", "add-appprovisionedpackage");
+        Add((w, c) => w.ExecutionPolicy(c), "set-executionpolicy");
+
+        // F-5 (sg-3.7): common cmdlets that were danger only because no rule knew them.
+        Add((w, c) => w.ScheduledTaskState(c), "enable-scheduledtask", "disable-scheduledtask", "start-scheduledtask", "stop-scheduledtask",
+            "unregister-scheduledtask");
+        Add((w, c) => w.Archive(c), "expand-archive", "compress-archive");
+        Add((w, c) => w.AppxRemove(c), "remove-appxpackage", "remove-appxprovisionedpackage", "remove-appprovisionedpackage");
+        Add((w, c) => { w.Tag(StepTags.Security); w.Targets(c, UnblockFileSpec, Use.Write, "Path", "LiteralPath"); }, "unblock-file");
+        // S-37: an approved step must not leave text on the clipboard for the user to paste later unseen: what the user had
+        // copied is replaced (unsaved), a red badge, so the exact command is shown in Windows' own confirm.
+        Add((w, _) => w.Tag(StepTags.Unsaved), "set-clipboard");
+        Add((w, c) => w.RenameComputer(c), "rename-computer");
 
         // Restarts, sign-outs, closing programs.
         Add((w, _) => w.Tag(StepTags.RestartsNow, StepTags.Unsaved), "restart-computer");
@@ -554,6 +614,92 @@ internal sealed partial class StepGuardWalk
         Add((w, c) => w.CimSet(c), "set-ciminstance", "set-wmiinstance");
 
         return r;
+    }
+
+    private static readonly GuardSpec ScheduledTaskSpec = new("TaskName:0 TaskPath:1 InputObject CimSession ThrottleLimit AsJob! PassThru!");
+    private static readonly GuardSpec ExpandArchiveSpec = new("Path:0 LiteralPath|PSPath DestinationPath:1 Force! PassThru!");
+    private static readonly GuardSpec CompressArchiveSpec = new("Path:0 LiteralPath|PSPath DestinationPath:1 CompressionLevel Update! Force! PassThru!");
+    private static readonly GuardSpec AppxRemoveSpec = new("Package|PackageFullName:0 PackageName User AllUsers! PreserveApplicationData! PreserveRoamableApplicationData! Online! Path WindowsDirectory SystemDrive LogPath ScratchDirectory LogLevel RegionalSettings");
+    private static readonly GuardSpec UnblockFileSpec = new("Path:0 LiteralPath|PSPath");
+    private static readonly GuardSpec RenameComputerSpec = new("NewName:0 ComputerName DomainCredential LocalCredential WsmanAuthentication Protocol Restart! Force! PassThru!");
+
+    /// <summary>
+    /// F-5: Enable- and Start-ScheduledTask make a task's program run, on its trigger or now, outside the step's job (a
+    /// program, detached); S-32: Enable-ScheduledTask turns on a task Windows then starts on its own (autostart danger);
+    /// Stop-ScheduledTask ends what it is running (unsaved work); Unregister-ScheduledTask removes the
+    /// task (deletes); Disable-ScheduledTask only keeps it from starting. A task Windows keeps under \Microsoft\ needs
+    /// administrator rights.
+    /// </summary>
+    private void ScheduledTaskState(GuardCall c)
+    {
+        switch (c.Key)
+        {
+            case "enable-scheduledtask": Tag(StepTags.Program); outsideJob = true; Danger(StepReasons.Autostart); break;
+            case "start-scheduledtask": Tag(StepTags.Program); outsideJob = true; break;
+            case "stop-scheduledtask": Tag(StepTags.Unsaved); break;
+            case "unregister-scheduledtask": Tag(StepTags.Deletes); break;
+        }
+        var b = Bind(c, ScheduledTaskSpec);
+        if (Values(b, c.Scope, "TaskPath") is { } taskPaths && taskPaths.Any(p => p.TrimStart('\\').StartsWith("Microsoft\\", StringComparison.OrdinalIgnoreCase)))
+            Admin();
+        // S-37: turning off Defender's or Windows Update's own tasks switches a protection off. The task's path or name, or
+        // (piped in from Get-ScheduledTask) any text of the step, names them.
+        if (c.Key == "disable-scheduledtask" && (SecurityTask(Values(b, c.Scope, "TaskPath")) || SecurityTask(Values(b, c.Scope, "TaskName"))
+                || (!b.Has("TaskPath") || b.Splat || c.Scope.Input.Present) && strings.Any(s => SecurityTask([s]))))
+        {
+            Tag(StepTags.Security);
+            Admin(); // Windows keeps these under \Microsoft\Windows\
+        }
+    }
+
+    /// <summary>S-37: a scheduled task of Microsoft Defender or Windows Update (its folder under \Microsoft\Windows\, or its name).</summary>
+    internal static bool SecurityTask(IEnumerable<string?>? names) =>
+        names is not null && names.Any(n => n is not null && SecurityTaskWords.Any(w => n.Contains(w, StringComparison.OrdinalIgnoreCase)));
+
+    private static readonly string[] SecurityTaskWords = ["Windows Defender", "WindowsUpdate", "UpdateOrchestrator", "WaaSMedic", "Microsoft Defender"];
+
+    /// <summary>
+    /// F-5: Expand-Archive and Compress-Archive write where -DestinationPath points (Expand-Archive with none: a folder named
+    /// after the archive in the current folder). With -Force (or -Update) they replace what is there (S-6). The archive
+    /// itself is only read. A destination that isn't constant is danger.
+    /// </summary>
+    private void Archive(GuardCall c)
+    {
+        var expand = c.Key == "expand-archive";
+        var b = Bind(c, expand ? ExpandArchiveSpec : CompressArchiveSpec);
+        if (b.Splat) { Danger(StepReasons.TargetUnknown); return; }
+        var replaces = On(b, c.Scope, "Force") || (!expand && On(b, c.Scope, "Update"));
+        List<string>? dest;
+        if (b.Has("DestinationPath")) dest = Values(b, c.Scope, "DestinationPath");
+        else if (!expand) return; // Compress-Archive can't run without one
+        else dest = Values(b, c.Scope, "Path", "LiteralPath") is { Count: > 0 } archives
+            ? [.. archives.Select(a => System.IO.Path.GetFileNameWithoutExtension(a.TrimEnd('\\', '/')))]
+            : null;
+        if (dest is null) { Danger(StepReasons.TargetUnknown); return; }
+        foreach (var v in dest)
+        {
+            if (replaces) Overwrite(v);
+            else Target(v, Use.Write);
+        }
+    }
+
+    /// <summary>F-5: Remove-AppxPackage removes an app (deletes); for every user, or a provisioned package, it needs
+    /// administrator rights.</summary>
+    private void AppxRemove(GuardCall c)
+    {
+        Tag(StepTags.Deletes);
+        if (c.Key != "remove-appxpackage") { Admin(); return; }
+        var b = Bind(c, AppxRemoveSpec);
+        if (On(b, c.Scope, "AllUsers") || b.Has("User") || b.Splat) Admin();
+    }
+
+    /// <summary>F-5: Rename-Computer needs administrator rights and takes effect at the next restart (-Restart: now).</summary>
+    private void RenameComputer(GuardCall c)
+    {
+        Admin();
+        var b = Bind(c, RenameComputerSpec);
+        if (On(b, c.Scope, "Restart")) Tag(StepTags.RestartsNow, StepTags.Unsaved);
+        else Tag(StepTags.Restart);
     }
 
     /// <summary>A cmdlet whose named flags make it blocked (any value but false; a switch when present).</summary>
@@ -624,8 +770,99 @@ internal sealed partial class StepGuardWalk
         {
             if (Fold(n, c.Scope) is not { } vs) continue;
             foreach (var v in vs)
-                Target(v, !literal && c.Key == "set-content" && StepGuardPaths.HasWildcard(v) ? Use.Delete : Use.Write);
+            {
+                if (!literal && c.Key == "set-content" && StepGuardPaths.HasWildcard(v)) Target(v, Use.Delete);
+                else if (c.Key == "set-content") Overwrite(v); // S-6: replaces the file's content
+                else Target(v, Use.Write);
+            }
         }
+    }
+
+    private static readonly GuardSpec OutFileSpec = new("FilePath|Path:0 LiteralPath|PSPath|LP Encoding:1 InputObject Width Append! Force! NoClobber! NoNewline!");
+
+    /// <summary>Out-File: a write to its file (S-1: no longer a cmdlet the guard leaves unread); without -Append or
+    /// -NoClobber it replaces what the file held (S-6).</summary>
+    private void OutFile(GuardCall c)
+    {
+        var b = Bind(c, OutFileSpec);
+        if (b.Splat) return;
+        var replaces = !On(b, c.Scope, "Append") && !On(b, c.Scope, "NoClobber");
+        foreach (var n in b.Values("FilePath", "LiteralPath"))
+            if (Fold(n, c.Scope) is { } vs)
+                foreach (var v in vs)
+                {
+                    if (replaces) Overwrite(v);
+                    else Target(v, Use.Write);
+                }
+    }
+
+    /// <summary>
+    /// S-6: a write that replaces a file's content if it is there (Set-Content, Out-File, &gt;, Copy-Item -Destination,
+    /// [IO.File]::WriteAll*): a write target, and a file outside the step's own folder gets the "deletes" tag, as what it
+    /// held is gone. S-follow: only when something is there now (<see cref="ClassifyContext.ItemExists"/>, read-only); a
+    /// path with a wildcard, or no way to look, is tagged. A folder counts as there: a copy into it can replace a file.
+    /// </summary>
+    private void Overwrite(string value)
+    {
+        var p = paths.Normalize(value, cwd);
+        // S-31: the disk is read before the plan runs, so it can't show what an earlier statement or step puts here.
+        var planned = WrittenBefore(p);
+        Target(value, Use.Write);
+        if (p.Kind != GuardPathKind.FileSystem) return;
+        if (!planned && ctx.ItemExists is { } exists && p.Segments.Count > 1 && !p.Segments.Any(StepGuardPaths.HasWildcard)
+            && !exists(string.Join('\\', p.Segments))) return;
+        Tag(StepTags.Deletes);
+    }
+
+    /// <summary>
+    /// S-31: the places the plan writes, copies, moves or renames something to, in the order they are read. A plan read in
+    /// order (<see cref="StepGuard.AssessInSequence"/>) walks the earlier steps too, so their writes count here.
+    /// </summary>
+    private readonly List<IReadOnlyList<string>> written = [];
+    /// <summary>S-31: something was written to a place the guard can't work out; every later overwrite keeps its tag.</summary>
+    private bool writtenUnknown;
+
+    private void Wrote(GuardPath p)
+    {
+        if (p.Kind == GuardPathKind.FileSystem) written.Add(p.Segments);
+        else if (p.Kind == GuardPathKind.Unknown) writtenUnknown = true;
+    }
+
+    /// <summary>A path (<paramref name="value"/>, or null when it isn't constant) something is moved, copied or renamed to.</summary>
+    internal void WroteTo(string? value, string? folder = null)
+    {
+        if (value is null) writtenUnknown = true;
+        else Wrote(paths.Normalize(value, folder ?? cwd));
+    }
+
+    /// <summary>S-31: whether an earlier statement (or step) wrote to <paramref name="p"/> or to one of its folders.</summary>
+    private bool WrittenBefore(GuardPath p) =>
+        writtenUnknown || p.Kind == GuardPathKind.FileSystem && written.Any(w => w.Count <= p.Segments.Count
+            && w.Select((s, i) => string.Equals(s, p.Segments[i], StringComparison.OrdinalIgnoreCase)).All(x => x));
+
+    /// <summary>S-31: a rename's new name, which lands in the folder of what is renamed (or where a full path says).</summary>
+    internal void RenamedTo(string? source, string? newName)
+    {
+        if (source is null || newName is null) { writtenUnknown = true; return; }
+        if (newName.IndexOfAny(['\\', '/', ':']) >= 0) { WroteTo(newName); return; }
+        var p = paths.Normalize(source, cwd);
+        if (p.Kind == GuardPathKind.FileSystem && p.Segments.Count > 1)
+            written.Add([.. p.Segments.Take(p.Segments.Count - 1), newName]);
+        else if (p.Kind == GuardPathKind.Unknown) writtenUnknown = true;
+    }
+
+    /// <summary>Rename-Item -NewName (S-31): where the item lands.</summary>
+    private void RenameDestination(GuardCall c)
+    {
+        var b = Bind(c, MoveItemSpec);
+        if (b.Splat) { writtenUnknown = true; return; }
+        var sources = b.Values("Path", "LiteralPath").Select(n => Fold(n, c.Scope)).ToList();
+        var names = b.Values("NewName", "Destination").Select(n => Fold(n, c.Scope)).ToList();
+        if (sources.Count == 0 && c.Scope.Input.Paths is { } input) sources = [input];
+        if (sources.Count == 0 || names.Count == 0 || sources.Any(x => x is null) || names.Any(x => x is null)) { writtenUnknown = true; return; }
+        foreach (var src in sources.SelectMany(x => x!))
+            foreach (var name in names.SelectMany(x => x!))
+                RenamedTo(src, name);
     }
 
     private static readonly GuardSpec TaskActionSpec = new("Execute:0 Argument:1 WorkingDirectory:2 Id CimSession ThrottleLimit AsJob!");
@@ -757,6 +994,32 @@ internal sealed partial class StepGuardWalk
             if (v.IndexOfAny(['\\', '/']) >= 0 || Extension.IsMatch(v)) Program(ResolveName(v)?.Path);
         }
         if (b.Has("Assembly")) Block(StepReasons.RuntimeCode);
+    }
+
+    private static readonly GuardSpec ScopeSpec = new("Name:0 Scope");
+    private static readonly GuardSpec ExecutionPolicySpec = new("ExecutionPolicy:0 Scope:1 Force!");
+
+    /// <summary>S-1: Install-Module, Install-Package, Add-AppxPackage and the like: a download that runs code, danger. Without
+    /// -Scope CurrentUser, PowerShellGet installs for all users, which needs administrator rights.</summary>
+    private void RemoteInstall(GuardCall c)
+    {
+        Tag(StepTags.Program, StepTags.Download);
+        Danger(StepReasons.RemoteProgram);
+        if (c.Key is "add-appxprovisionedpackage" or "add-appprovisionedpackage") { Admin(); return; }
+        if (!c.Key.StartsWith("install-", StringComparison.Ordinal) && !c.Key.StartsWith("update-", StringComparison.Ordinal)) return;
+        var scope = Single(Values(Bind(c, ScopeSpec), c.Scope, "Scope"));
+        if (!"CurrentUser".Equals(scope, StringComparison.OrdinalIgnoreCase)) Admin();
+    }
+
+    /// <summary>S-1: Set-ExecutionPolicy lets unsigned scripts run: the security tag, except for the step's own process.
+    /// The default scope (LocalMachine) needs administrator rights.</summary>
+    private void ExecutionPolicy(GuardCall c)
+    {
+        var b = Bind(c, ExecutionPolicySpec);
+        var scope = b.Has("Scope") ? Single(Values(b, c.Scope, "Scope")) : "LocalMachine";
+        if ("Process".Equals(scope, StringComparison.OrdinalIgnoreCase)) return;
+        Tag(StepTags.Security);
+        if (!"CurrentUser".Equals(scope, StringComparison.OrdinalIgnoreCase)) Admin();
     }
 
     private void Web(GuardCall c)
@@ -925,7 +1188,14 @@ internal sealed partial class StepGuardWalk
             if (TypeIs(t.Name, "IO.Directory") || TypeIs(t.Name, "IO.File") || TypeIs(t.Name, "Microsoft.VisualBasic.FileIO.FileSystem"))
             {
                 if (m is "delete" or "deletedirectory" or "deletefile") DeleteArg(i, s, Use.Delete);
-                else if (m is "move" or "movedirectory" or "movefile") DeleteArg(i, s, Use.Move);
+                else if (m is "move" or "movedirectory" or "movefile")
+                {
+                    DeleteArg(i, s, Use.Move);
+                    if (i.Arguments.Count > 1) InFolder(netCwd, () => WroteTo(Single(Fold(i.Arguments[1], s))));
+                }
+                else if (m is "writealltext" or "writealllines" or "writeallbytes") OverwriteArg(i, s, 0);
+                else if (m == "replace") OverwriteArg(i, s, 1);
+                else if (m is "copy" or "copyfile" && i.Arguments.Count > 2 && Single(Fold(i.Arguments[2], s)) is not ("False" or "0")) OverwriteArg(i, s, 1);
                 else if (m == "setcurrentdirectory")
                     netCwd = FolderOf(i.Arguments.Count == 1 ? Single(Fold(i.Arguments[0], s)) : null, netCwd);
             }
@@ -992,6 +1262,13 @@ internal sealed partial class StepGuardWalk
     }
 
     /// <summary>A .NET or COM delete or move: its first argument, a relative one resolved at the process's own folder.</summary>
+    /// <summary>S-6: a .NET call that replaces the file named by its argument <paramref name="index"/>.</summary>
+    private void OverwriteArg(PsInvoke i, GuardScope s, int index)
+    {
+        if (i.Arguments.Count <= index) return;
+        if (Fold(i.Arguments[index], s) is { } vs) InFolder(netCwd, () => { foreach (var v in vs) Overwrite(v); });
+    }
+
     private void DeleteArg(PsInvoke i, GuardScope s, Use use)
     {
         if (i.Arguments.Count == 0) return;

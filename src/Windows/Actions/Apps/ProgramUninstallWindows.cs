@@ -10,6 +10,40 @@ namespace OptimizationTool.Windows.Actions.Apps;
 // The real seams of program.uninstall (m9 §20.7). Written, never run by the tests: they use fakes for every one of these
 // (ProcessTreeRun, the following logic, is tested over a fake IProcessTable).
 
+/// <summary>S-17: Windows Installer's own product record (MsiGetProductInfoW, read-only), in every context the user can see.</summary>
+internal sealed class WindowsMsiProducts : IMsiProducts
+{
+    private const uint Success = 0, MoreData = 234, UnknownProduct = 1605, UnknownProperty = 1608, BadConfiguration = 1610;
+
+    public MsiProduct? Find(string productCode)
+    {
+        var (name, known) = Read(productCode, "ProductName");
+        if (!known) return null;
+        return new MsiProduct(name, Read(productCode, "Publisher").Value);
+    }
+
+    /// <summary>One property; Known is false only when Windows Installer has no such product.</summary>
+    private static (string? Value, bool Known) Read(string productCode, string property)
+    {
+        var size = 256u;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var buffer = new char[size + 1];
+            var cch = size + 1;
+            var rc = MsiGetProductInfoW(productCode, property, buffer, ref cch);
+            if (rc == Success) return (new string(buffer, 0, (int)Math.Min(cch, size)), true);
+            if (rc == MoreData && cch < 4096) { size = cch + 1; continue; }
+            if (rc is UnknownProduct or BadConfiguration) return (null, false);
+            if (rc == UnknownProperty) return (null, true);
+            throw new System.ComponentModel.Win32Exception((int)rc);
+        }
+        throw new System.ComponentModel.Win32Exception((int)MoreData);
+    }
+
+    [DllImport("msi.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern uint MsiGetProductInfoW(string product, string property, [Out] char[] value, ref uint valueChars);
+}
+
 /// <summary>The Uninstall registrations through the installed-apps collector's own reader.</summary>
 internal sealed class WindowsUninstallEntries : IUninstallEntries
 {

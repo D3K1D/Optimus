@@ -3,6 +3,7 @@
 // permissions set, Claude Code connected headless in the app), every call is recorded, and `gate` can hold or answer
 // calls the test wants to time.
 import assert from 'node:assert/strict';
+import { afterEach } from 'node:test';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -68,6 +69,10 @@ async function setPermissions(be, o) {
   rec.set = true; rec.do.change = (o.changes || 'fix') !== 'off'; rec.do.admin = !!o.admin;
   await be.call('ai.setPermissions', { idempotencyKey: key(), revision: p.permissions.revision, permissions: rec });
 }
+// Every app a test started is taken down after the test, passed or failed: its components unmount, so their timers (a
+// scan's countdown while scan.finished is held, for example) stop and the test process can end.
+const live = new Set();
+afterEach(() => { for (const a of live) a.stop(); live.clear(); });
 // o: {flag, admin, changes}. gate(method, params) may return a promise to answer the call instead of the fixture (or
 // undefined to let it through); events can be held with holdEvents(pred) and let go with releaseEvents().
 export async function startFullApp(o = {}) {
@@ -93,6 +98,7 @@ export async function startFullApp(o = {}) {
     }
   };
   let R = createMiniReact(), OT = load(R);
+  const roots = [R];
   let tree = null;
   const renderOnce = () => {
     tree = R.render(() => R.React.createElement(OT.AppFlow, { backend }));
@@ -133,10 +139,13 @@ export async function startFullApp(o = {}) {
     // The window reloaded: a fresh AppFlow (new page state, empty storage) on the same host; the old page hears nothing more.
     async reload() {
       listeners.length = 0; stateListeners.length = 0;
-      R = createMiniReact(); OT = load(R); app.OT = OT;
+      R = createMiniReact(); roots.push(R); OT = load(R); app.OT = OT;
       await settle(200);
-    }
+    },
+    // Unmounts every page this app rendered (effect cleanups run) and drops held events; the page hears nothing more.
+    stop() { listeners.length = 0; stateListeners.length = 0; held = []; for (const r of roots) r.render(() => null); }
   };
+  live.add(app);
   if (o.fresh) { await app.settle(300); return app; }
   // Claude Code chosen and signed in (headless in the app): the deck with Fix for me on its cards.
   await app.until(() => !!app.reportCardId() && !!button(app.card(app.reportCardId()), 'Fix for me'), 'the deck with Fix for me');

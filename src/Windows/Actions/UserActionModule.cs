@@ -28,7 +28,7 @@ public sealed class UserActionModule : IActionModule
             new StoreUninstallHandler(new WindowsStorePackages(), WindowsSecurityProducts.Shared),
             // m9 §20.7: a classic program's own uninstaller, started as the user (never the helper).
             new ProgramUninstallHandler(new WindowsUninstallEntries(), new WindowsProgramFiles(), new WindowsUninstallLauncher(), WindowsSecurityProducts.Shared,
-                ownFolder: AppContext.BaseDirectory),
+                ownFolder: AppContext.BaseDirectory, msiProducts: new WindowsMsiProducts()),
             new Files.RecycleFilesHandler(new Files.WindowsRecycleFileSystem(), new Files.WindowsRecycleShell()), // m9 §20.7
         ];
     }

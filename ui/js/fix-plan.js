@@ -427,9 +427,10 @@
     return kept.map(function (i) { return list[i].n != null ? list[i].n : i + 1; });
   }
   // FixButton availability (design FixForMe): unset (null) without an AI with tools or on a card that isn't open; nochanges
-  // when changes are off; busy while a turn runs; else yes. s: {tools, open, changes, busy}.
+  // when changes are off; busy while a turn runs; else yes. s: {tools, open, changes, busy, route}. route false (the card's
+  // fixRoute: Optimus has no way to fix it, such as a BIOS or firmware update): unset, so no Fix for me.
   function fixAvailability(s) {
-    if (!s || !s.tools || !s.open) return null;
+    if (!s || !s.tools || !s.open || s.route === false) return null;
     if (s.changes === 'off') return 'nochanges';
     return s.busy ? 'busy' : 'yes';
   }
@@ -478,7 +479,12 @@
      (AdminFailCases) and sends the case beside the code as adminCase (on op.error, plan.ineligible, the checks request and
      card.fix); the page only reads it. → one of the ten keys, or null (not a helper failure: the path keeps its own words). */
   var ADMIN_CASES = { helperMissing: 1, windowsBlocked: 1, promptDeclined: 1, cancelled: 1, otherAccount: 1, noStart: 1, tooLong: 1, busy: 1, internal: 1, managed: 1 };
-  function adminCaseOf(x) { var k = x && x.adminCase; return typeof k === 'string' && ADMIN_CASES[k] ? k : null; }
+  // Design v113 item 5: untrusted_folder stays helperMissing for grouping but has its own words (adminFail untrustedFolder).
+  function adminCaseOf(x) {
+    var k = x && x.adminCase;
+    if (typeof k !== 'string' || !ADMIN_CASES[k]) return null;
+    return k === 'helperMissing' && x.code === 'untrusted_folder' ? 'untrustedFolder' : k;
+  }
   // The user's own No at Windows' prompt or Cancel in the helper's window: in a card the card returns to normal and flashes.
   var ADMIN_SELF_CANCEL = { promptDeclined: 1, cancelled: 1 };
   function adminSelfCancel(key) { return !!ADMIN_SELF_CANCEL[key]; }

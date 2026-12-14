@@ -262,6 +262,10 @@ internal sealed partial class StepGuardWalk
         {
             if (names is null) RegistrySecurity(key, null, data);
             else foreach (var n in names) RegistrySecurity(key, n, data);
+            // S-2: a value Windows starts later (Run, RunOnce, Winlogon Shell, an IFEO Debugger).
+            var kp = paths.Normalize(key, null);
+            if (names is null ? StepGuardPaths.AutostartValue(kp, null) : names.Any(n => StepGuardPaths.AutostartValue(kp, n)))
+                AutostartWrite(data, known: data is not null && !b.Splat);
         }
     }
 
@@ -274,5 +278,15 @@ internal sealed partial class StepGuardWalk
         if (name is null) return;
         var data = Has(argv, "d") ? After(argv, "d") : "0";
         RegistrySecurity(key, name, data);
+    }
+
+    /// <summary>S-2: reg add of a value Windows starts later (Run, RunOnce, Winlogon Shell, an IFEO Debugger).</summary>
+    private void RegAddAutostart(List<string?> argv, string key)
+    {
+        if (!Has(argv, "v", "ve")) return; // the key alone: no value is written
+        var name = Has(argv, "ve") ? "" : After(argv, "v");
+        if (!StepGuardPaths.AutostartValue(paths.Normalize(key, null), name)) return;
+        var data = Has(argv, "d") ? After(argv, "d") : "";
+        AutostartWrite(data, known: data is not null);
     }
 }

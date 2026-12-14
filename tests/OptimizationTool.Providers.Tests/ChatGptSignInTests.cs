@@ -151,12 +151,14 @@ internal sealed class FakeIssuer : IDisposable
                 Assert.Equal(HttpStatusCode.NotFound, fav.StatusCode);
             }
             var res = await http.GetAsync(redirect + "?" + callbackQuery(q));
+            CallbackStatus = res.StatusCode;
             CallbackPage = await res.Content.ReadAsStringAsync();
         });
         return true;
     };
 
     public string? CallbackPage;
+    public HttpStatusCode? CallbackStatus;
 
     public Func<Uri, bool> Approve(bool sendFavicon = false) => Browser(q =>
         $"code=CODE-1&scope=chatgpt.tokens.use.direct+email+offline_access+openid+profile+resource.invoke&state={Uri.EscapeDataString(q["state"])}&client_id={IssuedClientId}", sendFavicon);
@@ -221,13 +223,42 @@ public sealed class ChatGptSignInTests
     }
 
     [Fact]
-    public async Task State_mismatch_is_rejected_and_nothing_is_stored()
+    public async Task State_mismatch_is_answered_400_never_ends_the_sign_in_and_nothing_is_stored()
     {
-        using var f = new FakeIssuer();
+        // S-18: a callback with another state (a local process, or a web page probing loopback ports) gets 400 and the
+        // wait goes on, so only the timeout ends this attempt; no code is exchanged.
+        using var f = new FakeIssuer(new ChatGptSignInOptions { SignInTimeout = TimeSpan.FromMilliseconds(1500) });
         var r = await f.SignIn.SignInAsync(f.Browser(_ => "code=CODE-1&state=forged&client_id=oaiapp_TEST1"), CancellationToken.None);
-        Assert.Equal("invalid", r.Error);
+        Assert.Equal("timeout", r.Error);
+        for (var i = 0; i < 40 && f.CallbackStatus is null; i++) await Task.Delay(50);
+        Assert.Equal(HttpStatusCode.BadRequest, f.CallbackStatus);
+        Assert.DoesNotContain("You can close this tab", f.CallbackPage ?? "");
         Assert.Null(f.LastTokenForm);
         Assert.False(f.SignIn.IsSignedIn);
+    }
+
+    [Fact]
+    public async Task A_forged_callback_first_does_not_end_the_sign_in_and_the_real_one_still_completes_it()
+    {
+        using var f = new FakeIssuer();
+        var approve = f.Approve();
+        HttpStatusCode? forged = null, noState = null;
+        Func<Uri, bool> browser = url =>
+        {
+            var redirect = LoopbackCallback.ParseQuery(url.Query.TrimStart('?'))["redirect_uri"];
+            using (var http = new HttpClient(new SocketsHttpHandler { UseProxy = false }))
+            {
+                forged = http.GetAsync(redirect + "?state=x&code=EVIL").GetAwaiter().GetResult().StatusCode;
+                noState = http.GetAsync(redirect).GetAwaiter().GetResult().StatusCode;
+            }
+            return approve(url);
+        };
+        var result = await f.SignIn.SignInAsync(browser, CancellationToken.None);
+        Assert.True(result.Ok, result.Error);
+        Assert.Equal(HttpStatusCode.BadRequest, forged);
+        Assert.Equal(HttpStatusCode.BadRequest, noState);
+        Assert.Equal("CODE-1", f.LastTokenForm!["code"]);
+        Assert.True(f.SignIn.IsSignedIn);
     }
 
     [Fact]

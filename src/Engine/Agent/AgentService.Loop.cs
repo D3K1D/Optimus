@@ -249,6 +249,7 @@ public sealed partial class AgentService
                 return;
             }
 
+            _store.Read(db => { RefreshCheckResults(db, taskId, transcript); return 0; }); // UI review item 12: a request that ended is no longer shown waiting
             var model = await ResolveModelAsync(kind, adapter, credential, task["recipient"]?["model"]?.GetValue<string>(), ct).ConfigureAwait(false);
             var request = new ProviderRequest(model, SystemPrompt,
                 [.. transcript], ToolsDisabled(kind) ? [] : Diagnostics.Tools(grant, Actions?.RequestableIds, _store.Read(db => AskBenchRun(db, taskId)) is not null), MaxOutputTokens);
@@ -468,6 +469,7 @@ public sealed partial class AgentService
         }
         if (BenchContextLine(db, taskId) is { } benchLine) lines.Add(benchLine);
         lines.Add(AppGuide.PermissionLine(GrantOf(task), TaskHasTools(task), AdminAvailable)); // m9 §2: the only per-turn cost
+        if (RequestStatesLine(db, taskId) is { } requestsLine) lines.Add(requestsLine); // UI review item 12: requests as they stand now
         if (ask.Continuation is { } continuation) lines.Add(continuation); // m9 §17.2: after administrator checks
         else if (ask.Fix is { } fixAsk) // m9 §17.3, §20.2: the host-written fix request, with the card's hint
             lines.AddRange(FixLines(fixAsk, FixHint(db, reportId, fixAsk.CardId)));

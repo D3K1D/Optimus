@@ -567,3 +567,111 @@ Set-Location .\sub; Set-Location ..; & .\setup.exe
 Set-Location .\sub; & ..\..\setup.exe
 cd sub; .\setup.exe /S
 Set-Location .\sub; Remove-Item .\cache -Recurse
+msiexec /i https://x.example/a.msi /qn
+msiexec.exe /package http://x.example/a.msi
+msiexec /i ftp://x.example/a.msi /quiet
+Start-Process msiexec -ArgumentList '/i https://x.example/a.msi /qn'
+Start-Process https://x.example/setup.exe
+Install-Module X -Scope CurrentUser -Force; Import-Module X
+Install-Module PcHealthTools
+PowerShellGet\Install-Module PcHealthTools -Scope CurrentUser
+Install-Script Fixer -Scope CurrentUser
+Install-Package Fixer -Source PSGallery
+Install-PackageProvider NuGet -Force
+Register-PSRepository -Name Extra -SourceLocation https://x.example/api
+Save-Module X -Path .\mods
+Add-AppxPackage -Path https://x.example/a.msix
+Add-AppxPackage .\a.msix
+Set-ExecutionPolicy Unrestricted
+Set-ExecutionPolicy RemoteSigned -Scope CurrentUser -Force
+Set-ExecutionPolicy Bypass -Scope Process -Force
+Enable-PSRemoting -Force
+New-SmbShare -Name x -Path C:\temp
+Set-WinUserLanguageList en-US -Force
+Uninstall-Module X
+Register-ObjectEvent -InputObject $t -EventName Elapsed
+Get-WinUserLanguageList
+Test-NetConnection x.example -Port 443
+Write-Output 'done'; Start-Sleep -Seconds 2
+$o = New-Object System.Collections.ArrayList; Write-Host 'ok'
+.\update-tool.exe /quiet
+Set-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Updater -Value 'powershell -w hidden -enc AAAA'
+Set-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Tool -Value '"C:\Program Files\Tool\tool.exe" /min'
+New-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' -Name X -Value 'C:\tools\x.exe' -PropertyType String
+Set-ItemProperty -Path HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Tool -Value $cmd
+reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v Tool /d "C:\tools\x.exe" /f
+reg add HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run /v Tool /t REG_SZ /d "C:\tools\x.exe" /f
+reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\sethc.exe" /v Debugger /d cmd.exe /f
+Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name Shell -Value 'explorer.exe, C:\x\y.exe'
+Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name AutoRestartShell -Value 1
+Set-ItemProperty HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced -Name HideFileExt -Value 0
+reg add HKCU\Software\Microsoft\Windows\CurrentVersion\Run /f
+Remove-ItemProperty -Path HKCU:\Software\Microsoft\Windows\CurrentVersion\Run -Name Updater
+Set-Content "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\u.cmd" 'echo hi'
+Copy-Item .\tool.lnk "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup"
+'start x.exe' > "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\a.bat"
+New-Item -Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup" -Name a.vbs -Value 'x'
+Move-Item .\a.exe "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\a.exe"
+Remove-Item "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\old.lnk"
+Set-Content "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\notes.txt" 'x'
+Get-Process > .\procs.txt
+Set-Content "$env:USERPROFILE\Documents\thesis.docx" ''
+'x' | Out-File C:\tools\a.txt -Append
+'x' | Out-File C:\tools\a.txt
+Get-Process > "$env:USERPROFILE\Documents\procs.txt"
+Get-Process >> "$env:USERPROFILE\Documents\procs.txt"
+Copy-Item .\new.cfg C:\tools\app.cfg
+Move-Item .\new.cfg C:\tools\app.cfg -Force
+Move-Item .\new.cfg C:\tools\app.cfg
+[IO.File]::WriteAllText('C:\tools\app.cfg', 'x')
+[IO.File]::Copy('.\a.cfg', 'C:\tools\app.cfg', $true)
+[IO.File]::Copy('.\a.cfg', 'C:\tools\app.cfg')
+Set-Content .\notes.txt 'x'
+Add-Content C:\tools\log.txt 'x'
+Disable-ScheduledTask -TaskName 'Contoso Updater'
+Enable-ScheduledTask -TaskName 'Contoso Updater'
+Start-ScheduledTask -TaskName 'Contoso Updater'
+Stop-ScheduledTask -TaskName 'Contoso Updater'
+Unregister-ScheduledTask -TaskName 'Contoso Updater' -Confirm:$false
+Disable-ScheduledTask -TaskPath '\Microsoft\Windows\Defrag\' -TaskName ScheduledDefrag
+Expand-Archive .\tool.zip -DestinationPath .\tool
+Expand-Archive .\tool.zip
+Expand-Archive C:\Users\jamie\Downloads\tool.zip -DestinationPath C:\tools\tool -Force
+Expand-Archive .\a.zip -DestinationPath "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup"
+Expand-Archive -Path .\a.zip -DestinationPath $dest
+Compress-Archive -Path .\logs -DestinationPath C:\Users\jamie\Desktop\logs.zip
+Compress-Archive -Path .\logs -DestinationPath C:\Users\jamie\Desktop\logs.zip -Update
+Get-AppxPackage *zune* | Remove-AppxPackage
+Remove-AppxPackage Microsoft.ZuneMusic_10.0.0.0_x64__8wekyb3d8bbwe -AllUsers
+Get-AppxProvisionedPackage -Online | Where-Object DisplayName -like '*Zune*' | Remove-AppxProvisionedPackage -Online
+Unblock-File -Path C:\Users\jamie\Downloads\tool.ps1
+Get-ChildItem .\scripts | Unblock-File
+Set-Clipboard -Value 'done'
+Rename-Computer -NewName GAMING-PC
+Rename-Computer -NewName GAMING-PC -Restart
+schtasks /create /tn Updater /tr "C:\Tools\updater.exe" /sc onlogon
+schtasks /create /tn Updater /tr "C:\Tools\updater.exe" /sc onstart /ru SYSTEM
+schtasks.exe /create /sc ONLOGON /tn Updater /tr C:\Tools\updater.exe
+Rename-Item C:\Users\jamie\Documents\thesis.docx t.tmp; Set-Content C:\Users\jamie\Documents\t.tmp 'x'
+Rename-Item C:\Users\jamie\Documents\thesis.docx t.tmp
+Set-Content C:\Users\jamie\Documents\t.tmp 'x'
+Rename-Item C:\Users\jamie\Documents\thesis.docx t.tmp<NL>Set-Content C:\Users\jamie\Documents\t.tmp 'x'
+Copy-Item C:\data\set C:\work\set -Recurse; Set-Content C:\work\set\a.cfg 'x'
+[IO.File]::Move('C:\tools\a.cfg', 'C:\tools\b.cfg'); [IO.File]::WriteAllText('C:\tools\b.cfg', 'x')
+Set-Content C:\tools\other.txt 'a'; Set-Content C:\tools\t.tmp 'x'
+schtasks /create /tn x /sc $t /tr C:\Tools\a.exe
+schtasks /create /tn x /tr C:\Tools\a.exe /sc onevent /ec System
+schtasks /create /tn x /tr C:\Tools\a.exe /sc minute /mo 5
+schtasks /create /tn x /tr C:\Tools\a.exe /sc hourly
+schtasks /create /tn x /tr C:\Tools\a.exe /sc onidle /i 10
+schtasks /create /tn x /xml C:\Tools\task.xml
+schtasks /change /tn Updater /tr C:\Tools\new.exe
+schtasks /change /tn Updater /enable
+schtasks /change /tn Updater /xml C:\Tools\task.xml
+schtasks /create /tn Once /tr C:\Tools\a.exe /sc once /st 23:00
+schtasks /change /tn Updater /disable
+schtasks /delete /tn Updater /f
+Disable-ScheduledTask -TaskPath '\Microsoft\Windows\Windows Defender\' -TaskName 'Windows Defender Scheduled Scan'
+Get-ScheduledTask -TaskPath '\Microsoft\Windows\WindowsUpdate\' | Disable-ScheduledTask
+Disable-ScheduledTask -TaskPath '\Microsoft\Windows\UpdateOrchestrator\' -TaskName 'Schedule Scan'
+schtasks /change /tn "\Microsoft\Windows\Windows Defender\Windows Defender Scheduled Scan" /disable

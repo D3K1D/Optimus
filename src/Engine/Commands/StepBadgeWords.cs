@@ -58,4 +58,16 @@ public static class StepBadgeWords
         "none" => "Nothing to undo",
         _ => null,
     };
+
+    /// <summary>
+    /// S-36 (the page's S-7 words, design v114): a command step's undo "yes" is the AI's own claim, "&lt;AI&gt; says it can be
+    /// undone"; a ready-made change (kind <c>change</c>) keeps Optimus's "Can undo". <paramref name="ai"/> is the plan's AI
+    /// (<see cref="AiName"/>; "AI" when there is none).
+    /// </summary>
+    public static string? UndoWord(string? undo, string kind, string? ai) =>
+        undo == "yes" && kind != "change" ? (AiName(ai) ?? "AI") + " says it can be undone" : UndoWord(undo);
+
+    /// <summary>An AI's name as a window may show it: a short plain name (letters, digits, spaces, dots, dashes), else null.</summary>
+    public static string? AiName(string? ai) =>
+        ai is { Length: > 0 and <= 40 } && char.IsAsciiLetterOrDigit(ai[0]) && ai.All(c => char.IsAsciiLetterOrDigit(c) || c is ' ' or '.' or '-') ? ai : null;
 }

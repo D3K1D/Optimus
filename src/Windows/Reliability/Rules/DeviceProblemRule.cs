@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using OptimizationTool.Engine;
 
 namespace OptimizationTool.Windows.Reliability.Rules;
@@ -28,12 +29,23 @@ public sealed class DeviceProblemRule : IRule
         {
             var code = RuleKit.Int(d.Value["problemCode"]);
             if (code is 0 or Disabled) continue;
-            var name = RuleKit.Str(d.Value["name"]) is { Length: > 0 } n ? n : "A device";
+            var known = RuleKit.Str(d.Value["name"]) is { Length: > 0 } n ? n : null;
+            var name = known ?? "A device";
+            // The card's details.device: the name the text uses (null: none was found), where it came from, the code and its meaning key.
+            var details = new JsonObject
+            {
+                ["device"] = new JsonObject
+                {
+                    ["name"] = known, ["nameFrom"] = known is null ? null : RuleKit.Str(d.Value["nameFrom"]) ?? "friendly",
+                    ["class"] = RuleKit.Str(d.Value["class"]) is { Length: > 0 } cls ? cls : null,
+                    ["problemCode"] = code, ["problem"] = ErrorMeanings.OfDeviceProblem(code),
+                },
+            };
             var guide = code == NoDriver
                 ? new List<string> { "Install pending updates in Windows Update.", "Install the driver from the device or PC maker.", "Restart your PC." }
                 : ["Restart your PC.", "Install pending updates in Windows Update.", "Update or reinstall the driver from the device or PC maker."];
             findings.Add(new FindingDraft(d.Subject, $"{name} has a problem", code == NoDriver ? "low" : "medium", "high", [d.Id],
-                new CardDraft($"{name} isn't working correctly (code {code}). Would you like to see steps?", RuleKit.Options, guide, "ms-settings:troubleshoot")));
+                new CardDraft($"{name} isn't working correctly (code {code}). Would you like to see steps?", RuleKit.Options, guide, "ms-settings:troubleshoot", Details: details)));
         }
         return findings.Count > 0 ? RuleResult.Found([.. findings]) : RuleResult.Clear();
     }

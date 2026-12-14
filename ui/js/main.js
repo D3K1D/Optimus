@@ -8,7 +8,12 @@
     //   OT_fixture.setProviderState('anthropic_api', 'error', 'auth')   ·   ?fixtureState=claude_code_mcp:client_closed
     var set = function (kind, status, detail, code) { return OT.backend.call('fixture.setProviderState', { kind: kind, status: status, detail: detail || null, code: code || null }); };
     // Startup states (protocol-v1 §7):  OT_fixture.setBackendState('connecting', 'needs_update')  ·  ?fixtureBackend=connecting:cant_start[:recover]
-    var setBackend = function (state, detail, recover) { return OT.backend.call('fixture.setBackendState', { state: state, detail: detail || null, recoverOnRetry: !!recover }); };
+    //   Data from a newer Optimus (design v112 NewerDataScreen):  OT_fixture.setNewerData()  ·  ?fixtureBackend=connecting:needs_update:newer
+    var setBackend = function (state, detail, recover, reason) { return OT.backend.call('fixture.setBackendState', { state: state, detail: detail || null, recoverOnRetry: !!recover, reason: reason || null }); };
+    var NEWER = { code: 'data_newer_than_app', fileVersion: 12, appVersion: 11 };
+    var setNewerData = function () { return setBackend('connecting', 'needs_update', false, NEWER); };
+    //   F-6 Start fresh's next answer:  OT_fixture.setNewerAsideAnswer('in_use')  (declined | in_use | not_newer | not_newer_data | unavailable)
+    var setNewerAsideAnswer = function (reason) { return OT.backend.call('fixture.setNewerAsideAnswer', { reason: reason || null }); };
     // M9: what the selected provider offers on the permissions page:  OT_fixture.setAvailable({ tools: false, web: 'no' })
     var setAvailable = function (a) { return OT.backend.call('fixture.setAvailable', a || {}); };
     // M9 §4 fix plans:  OT_fixture.proposeFix('risky')  (startup | risky | ineligible | conflict | admin)  ·  OT_fixture.failStep(3, 'indeterminate')
@@ -68,22 +73,24 @@
     //   OT_fixture.uninstallSample('script')  the card's next uninstall is refused (optimus | script: Open Windows Settings)
     var call = function (method, params) { return OT.backend.call(method, params || {}); };
     var plainCards = function (on) { return call('fixture.setQuestions', { plain: on !== false }); };
+    // Design v112 card details, each part on its own card: OT_fixture.cardDetails('ports' | 'errors' | 'device' | 'raw' | 'all'), null clears. Reopen the card to see it.
+    var cardDetails = function (sample) { return call('fixture.setCardDetails', { sample: sample || null }); };
     var taskId = function () { return call('agent.active').then(function (r) { return r.tasks.length ? r.tasks[0].taskId : null; }); };
     var holdNext = function (method) { return call('fixture.holdNext', { method: method }); };
     var release = function (method) { return call('fixture.release', { method: method }); };
     var answerNext = function (method, result) { return call('fixture.answerNext', { method: method, result: result }); };
     var uninstallSample = function (sample) { return call('fixture.uninstallSample', { sample: sample || 'script' }); };
-    window.OT_fixture = { call: call, plainCards: plainCards, taskId: taskId, holdNext: holdNext, release: release, answerNext: answerNext, uninstallSample: uninstallSample,
+    window.OT_fixture = { call: call, plainCards: plainCards, cardDetails: cardDetails, taskId: taskId, holdNext: holdNext, release: release, answerNext: answerNext, uninstallSample: uninstallSample,
       proposeRecycle: proposeRecycle, recycleState: recycleState, proposeUninstall: proposeUninstall, uninstallStart: uninstallStart,
       uninstallFinish: uninstallFinish, setInstalled: setInstalled, setTreeState: setTreeState,
       setFixReply: setFixReply, failAdminSession: failAdminSession, setLongScan: setLongScan, failSingle: failSingle, requestAction: requestAction, setReportResult: setReportResult, setWindowsLanguage: setWindowsLanguage,
-      setProviderState: set, setBackendState: setBackend, setAvailable: setAvailable,
+      setProviderState: set, setBackendState: setBackend, setNewerData: setNewerData, setNewerAsideAnswer: setNewerAsideAnswer, setAvailable: setAvailable,
       proposeFix: proposeFix, failStep: failStep, setApproval: setApproval, resetFixPc: resetFixPc, setAdminAvailable: setAdminAvailable,
       setResearch: setResearch, setResearchVerdict: setResearchVerdict, checkupTick: checkupTick, setCheckup: setCheckup, getCheckup: getCheckup };
     var m = /[?&]fixtureState=([^&]+)/.exec(location.search);
     if (m) decodeURIComponent(m[1]).split(',').forEach(function (one) { var a = one.split(':'); set(a[0], a[1], a[2], a[3]).catch(function () {}); });
     var b = /[?&]fixtureBackend=([^&]+)/.exec(location.search);
-    if (b) { var bp = decodeURIComponent(b[1]).split(':'); startup = setBackend(bp[0], bp[1], bp[2] === 'recover').catch(function () {}); }
+    if (b) { var bp = decodeURIComponent(b[1]).split(':'); startup = setBackend(bp[0], bp[1], bp[2] === 'recover', bp[2] === 'newer' ? NEWER : null).catch(function () {}); }
   }
   ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(OT.ErrorBoundary, null, React.createElement(OT.AppFlow, { backend: OT.backend })));
   startup.then(function () { OT.wireLoading(OT.backend, window.OT_loading); });

@@ -108,6 +108,12 @@ test('fixAvailability: unset without tools or on a closed card; nochanges; busy;
   assert.equal(FIX.fixAvailability({ tools: true, open: true, changes: 'ask', busy: true }), 'busy');
   assert.equal(FIX.fixAvailability({ tools: true, open: true, changes: 'fix', busy: false }), 'yes');
 });
+test('fixAvailability: no Fix for me on a card without a fix route (fixRoute false); unset or true keeps it', () => {
+  assert.equal(FIX.fixAvailability({ tools: true, open: true, changes: 'fix', route: false }), null);
+  assert.equal(FIX.fixAvailability({ tools: true, open: true, changes: 'off', route: false }), null);
+  assert.equal(FIX.fixAvailability({ tools: true, open: true, changes: 'fix', route: true }), 'yes');
+  assert.equal(FIX.fixAvailability({ tools: true, open: true, changes: 'fix', route: undefined }), 'yes');
+});
 
 /* ---------- pure: an administrator-checks request → AdminChecks ---------- */
 const NOW = Date.parse('2026-11-20T10:00:00Z');
@@ -205,16 +211,17 @@ const actionRow = (t) => cls(t, 'ot-insight-actions')[0];
 test('InsightCard: Fix for me is the primary when the card has no action of its own, else right after its primary', () => {
   fresh();
   let t = render(() => OT.InsightCard(card({ fixAvailable: 'yes' })));
-  assert.deepEqual(buttons(actionRow(t)), ['Fix for me']);
+  // Design v113 (6.1): the quieter row is retired, so Ignore sits at the end of the one row (was ['Fix for me']).
+  assert.deepEqual(buttons(actionRow(t)), ['Fix for me', 'Ignore']);
   assert.ok(has(btn(actionRow(t), 'Fix for me'), 'ot-btn-primary'));
   fresh();
   t = render(() => OT.InsightCard(card({ fixAvailable: 'yes', options: ['Preview change', 'Update definitions', 'Ask about this', 'Ignore'] })));
-  assert.deepEqual(buttons(actionRow(t)), ['Preview change', 'Fix for me', 'Update definitions']);
+  assert.deepEqual(buttons(actionRow(t)), ['Preview change', 'Fix for me', 'Update definitions', 'Ignore']);
   assert.ok(has(btn(t, 'Preview change'), 'ot-btn-primary'));
   assert.ok(!has(btn(t, 'Fix for me'), 'ot-btn-primary'));
   fresh();
   t = render(() => OT.InsightCard(card({ options: ['Preview change', 'Ask about this', 'Ignore'] })));
-  assert.deepEqual(buttons(actionRow(t)), ['Preview change'], 'no button without fixAvailable');
+  assert.deepEqual(buttons(actionRow(t)), ['Preview change', 'Ignore'], 'no button without fixAvailable');
 });
 test('InsightCard: the fix panel replaces the rows; an opinion sits above them (the rows stay)', () => {
   fresh();
@@ -227,15 +234,18 @@ test('InsightCard: the fix panel replaces the rows; an opinion sits above them (
   const all = nodes(t), panel = all.indexOf(cls(t, 'ot-fixpanel')[0]), row = all.indexOf(actionRow(t));
   assert.ok(panel >= 0 && row > panel, 'the opinion above the card’s row');
   assert.ok(btn(actionRow(t), 'Fix for me'));
-  assert.ok(btn(cls(t, 'ot-insight-quiet')[0], 'Ignore'));
+  assert.ok(btn(actionRow(t), 'Ignore')); // v113 (6.1): on the one row (the quieter row is retired)
 });
 test('CheckupCard: Fix for me first and primary; the panel and rows as on other cards', () => {
   fresh();
   const ck = { checkup: { kind: 'Bug', title: 'A known driver bug', text: 'x', sources: [] }, options: ['Ask about this', 'Hide'] };
   let t = render(() => OT.InsightCard(card(Object.assign({ fixAvailable: 'yes' }, ck))));
-  assert.deepEqual(buttons(actionRow(t)), ['Fix for me', 'Ask about this', 'Hide']);
+  // Design v111 M, 11: one row for every card, Fix for me · No (its menu) · Later; Ask about this is the field under the row.
+  assert.deepEqual(buttons(actionRow(t)), ['Fix for me', 'No']);
   assert.ok(has(btn(t, 'Fix for me'), 'ot-btn-primary'));
-  assert.ok(!has(btn(t, 'Ask about this'), 'ot-btn-neu'));
+  fresh();
+  t = render(() => OT.InsightCard(card(Object.assign({ fixAvailable: 'yes', onLater: noop }, ck))));
+  assert.deepEqual(buttons(actionRow(t)), ['Fix for me', 'No', 'Later']);
   fresh();
   t = render(() => OT.InsightCard(card(Object.assign({ fix: { state: 'noFix', onRetry: noop } }, ck))));
   assert.equal(cls(t, 'ot-insight-actions').length, 0);
@@ -397,7 +407,7 @@ test('permissions: Use administrator rights after Make changes you approve; off 
   assert.equal(nodes(off).find((n) => n.type === 'input').props.disabled, true);
   fresh();
   t = render(() => OT.PermissionsPanel({ agent: 'Claude', initial: Object.assign(CS.permToggles(), { admin: true }), onContinue: noop }));
-  assert.ok(text(cls(t, 'ot-perm-row').find((r) => text(r).includes('Use administrator rights'))).includes('Windows asks each time.'));
+  assert.ok(text(cls(t, 'ot-perm-row').find((r) => text(r).includes('Use administrator rights'))).includes('Can ask to run things as administrator. Windows asks you each time.'));   // design v111 H
   // The compact pairing panel has it too.
   fresh();
   t = render(() => OT.PermissionGrant({ client: 'Claude Code', adminUnavailable: true, onContinue: noop, onCancel: noop }));

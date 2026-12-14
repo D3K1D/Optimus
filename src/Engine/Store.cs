@@ -51,30 +51,152 @@ public sealed class Store : IDisposable
         Acl.RestrictDirectory(dataDir);
         var path = System.IO.Path.Combine(dataDir, FileName);
 
-        string? movedAside = null, walAside = null;
+        // A file written by a newer build is never moved aside, overwritten or migrated: the version is read first,
+        // without writing anything, and a newer one stops the start (2026-12-04: an old build called a newer file
+        // corrupt, started over, and the rows that lived only in the write-ahead log were lost).
+        if (File.Exists(path) && FileVersion(path) is var found && found > Migrations.Latest)
+            throw new DataTooNewException(found, Migrations.Latest);
+
+        string? movedAside = null, walAside = null, shmAside = null;
+        var stamp = Stamp(); // one stamp for every file this open sets aside, so they stay one set
+        // A log or index with no main file beside it belongs to a file that is gone: SQLite would delete such a log
+        // when it creates the new file. It is kept, as a set under one stamp.
+        if (!File.Exists(path))
+        {
+            MoveIfExists(path + "-wal", path + ".orphan-" + stamp + "-wal");
+            MoveIfExists(path + "-shm", path + ".orphan-" + stamp + "-shm");
+        }
         // A write-ahead log that doesn't belong to the file (stale frames replayed over a newer main file, seen on
         // 2026-11-05) reads as corruption. The check runs read-only first: closing a read-write connection would
         // checkpoint those frames into the main file. If the file is sound without the log, the log is set aside.
         if (File.Exists(path) && !IsSoundReadOnly(path) && File.Exists(path + "-wal"))
         {
-            walAside = path + "-wal.damaged-" + Stamp();
+            walAside = path + "-wal.damaged-" + stamp;
             File.Move(path + "-wal", walAside);
-            if (File.Exists(path + "-shm")) File.Delete(path + "-shm");
+            if (File.Exists(path + "-shm")) File.Move(path + "-shm", shmAside = path + "-shm.damaged-" + stamp);
         }
         var conn = TryOpenSound(path);
         if (conn is null)
         {
-            // An unreadable file is kept for inspection and a fresh database is started.
-            movedAside = path + ".corrupt-" + Stamp();
+            // An unreadable file is kept for inspection and a fresh database is started. Its log and shared-memory
+            // index go with it under the same stamp (named so SQLite finds them when the set is opened as it is),
+            // including a log set aside just above: the file was unreadable without it too, so it belongs to the set.
+            movedAside = path + ".corrupt-" + stamp;
             File.Move(path, movedAside);
-            foreach (var side in new[] { "-wal", "-shm" })
-                if (File.Exists(path + side)) File.Delete(path + side);
+            MoveIfExists(walAside ?? path + "-wal", movedAside + "-wal");
+            MoveIfExists(shmAside ?? path + "-shm", movedAside + "-shm");
+            walAside = null;
+            // Belt and braces: a fresh database must never pick up a log or index left beside it.
+            MoveIfExists(path + "-wal", movedAside + "-wal.extra");
+            MoveIfExists(path + "-shm", movedAside + "-shm.extra");
             conn = OpenAndMigrate(path);
         }
         return new Store(conn, path, now) { MovedAsidePath = movedAside, WalAsidePath = walAside };
     }
 
+    private static void MoveIfExists(string from, string to)
+    {
+        if (File.Exists(from)) File.Move(from, to);
+    }
+
+    /// <summary>
+    /// F-6: the way out of a "newer data" refusal the user believes is wrong. Only on the user's explicit OK, and only
+    /// while no host uses <paramref name="dataDir"/> (the caller holds its <c>SingleHostLock</c>). The database, its
+    /// write-ahead log and its shared-memory index move together under one stamp, as one set
+    /// (<c>state.db.newer-&lt;stamp&gt;</c>, <c>…-wal</c>, <c>…-shm</c>), named so SQLite finds them when the set is
+    /// opened as it is; the next start begins a new database. Nothing is deleted. Refused (and nothing moved) when the
+    /// files no longer read as newer than this build (<c>not_newer</c>) or one of them can't be moved (<c>in_use</c>: any
+    /// file already moved is moved back).
+    /// </summary>
+    public static (string? MovedTo, string? Refusal) SetAsideNewer(string dataDir)
+    {
+        var path = System.IO.Path.Combine(dataDir, FileName);
+        if (!(File.Exists(path) || File.Exists(path + "-wal")) || FileVersion(path) <= Migrations.Latest) return (null, "not_newer");
+        var to = path + ".newer-" + Stamp();
+        var moved = new List<(string From, string To)>();
+        try
+        {
+            foreach (var (from, dest) in new[] { (path, to), (path + "-wal", to + "-wal"), (path + "-shm", to + "-shm") })
+            {
+                if (!File.Exists(from)) continue;
+                File.Move(from, dest);
+                moved.Add((from, dest));
+            }
+            return (to, null);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            foreach (var (from, dest) in Enumerable.Reverse(moved))
+            {
+                try { File.Move(dest, from); }
+                catch (Exception back) when (back is IOException or UnauthorizedAccessException) { } // left under the stamp, never lost
+            }
+            return (null, "in_use");
+        }
+    }
+
     private static string Stamp() => DateTime.UtcNow.ToString("yyyyMMddHHmmssfff", System.Globalization.CultureInfo.InvariantCulture);
+
+    /// <summary>
+    /// The database's schema version (PRAGMA user_version), read as bytes so nothing is written: the newest committed
+    /// copy of page 1 in the write-ahead log, else the main file's header (offset 60). Page 1 often lives only in the
+    /// log, so the header alone can be older than the database. Not through SQLite: even a read-only connection writes
+    /// the log's shared-memory index (-shm), and a file SQLite can't open must still be checked.
+    /// </summary>
+    internal static int FileVersion(string path) => Math.Max(HeaderVersion(path), WalPage1Version(path + "-wal"));
+
+    private static readonly byte[] HeaderMagic = "SQLite format 3\0"u8.ToArray();
+
+    /// <summary>user_version from a database page 1 (big-endian at offset 60); 0 when it isn't a SQLite page 1.</summary>
+    private static int Page1Version(ReadOnlySpan<byte> page) =>
+        page.Length >= 64 && page[..16].SequenceEqual(HeaderMagic)
+            ? (int)Math.Min(System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(page[60..]), int.MaxValue)
+            : 0;
+
+    private static int HeaderVersion(string path)
+    {
+        try
+        {
+            using var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var head = new byte[100];
+            return Page1Version(head.AsSpan(0, f.ReadAtLeast(head, head.Length, throwOnEndOfStream: false)));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return 0; }
+    }
+
+    /// <summary>
+    /// user_version from the last copy of page 1 in the log's current generation (frames whose salts match the log
+    /// header) up to its last commit frame. Checksums aren't verified: a torn frame can only make this read high,
+    /// which refuses rather than discards. 0 when there is no log or no page 1 in it.
+    /// </summary>
+    private static int WalPage1Version(string walPath)
+    {
+        try
+        {
+            if (!File.Exists(walPath)) return 0;
+            using var f = new FileStream(walPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var header = new byte[32];
+            if (f.ReadAtLeast(header, 32, throwOnEndOfStream: false) < 32) return 0;
+            var magic = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(header);
+            if (magic is not (0x377f0682 or 0x377f0683)) return 0;
+            var pageSize = (int)System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(8));
+            if (pageSize == 1) pageSize = 65536;
+            if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) != 0) return 0;
+            var salts = header.AsSpan(16, 8).ToArray();
+            var frame = new byte[24 + pageSize];
+            int committed = 0, pending = 0;
+            while (f.ReadAtLeast(frame, frame.Length, throwOnEndOfStream: false) == frame.Length)
+            {
+                if (!frame.AsSpan(8, 8).SequenceEqual(salts)) break; // an older generation's leftovers
+                if (System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(frame) == 1)
+                    pending = Page1Version(frame.AsSpan(24));
+                if (System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(frame.AsSpan(4)) != 0)
+                    committed = Math.Max(committed, pending); // a commit frame: what came before it is in the database
+            }
+            return committed;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return 0; }
+    }
 
     /// <summary>quick_check over a read-only connection, which never writes the log back into the file.</summary>
     private static bool IsSoundReadOnly(string path)
@@ -92,15 +214,63 @@ public sealed class Store : IDisposable
         catch (SqliteException) { return true; } // can't tell read-only (e.g. busy): let the normal open decide
     }
 
-    /// <summary>Opens and migrates; null when the file (with its log) reads as corrupt or isn't a database.</summary>
+    /// <summary>
+    /// Opens, checks, then migrates; null when the file (with its log) reads as corrupt or isn't a database. The check
+    /// runs before any migration, and until the file has passed it closing the connection doesn't checkpoint, so a
+    /// file found unreadable is set aside exactly as it was found, its log still beside it.
+    /// </summary>
     private static SqliteConnection? TryOpenSound(string path)
     {
-        SqliteConnection conn;
-        try { conn = OpenAndMigrate(path); }
-        catch (SqliteException ex) when (ex.SqliteErrorCode is 11 or 26) { return null; } // SQLITE_CORRUPT, SQLITE_NOTADB
-        if (QuickCheck(conn)) return conn;
+        var isNew = !File.Exists(path);
+        bool hadWal = File.Exists(path + "-wal"), hadShm = File.Exists(path + "-shm");
+        var conn = Connect(path);
+        try
+        {
+            NoCheckpointOnClose(conn, true);
+            Exec(conn, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+            if (!QuickCheck(conn))
+            {
+                Unsound(conn, path, hadWal, hadShm);
+                return null;
+            }
+            Migrate(conn, path, isNew);
+            NoCheckpointOnClose(conn, false);
+            return conn;
+        }
+        catch (SqliteException ex) when (ex.SqliteErrorCode is 11 or 26) // SQLITE_CORRUPT, SQLITE_NOTADB
+        {
+            Unsound(conn, path, hadWal, hadShm);
+            return null;
+        }
+        catch
+        {
+            conn.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Closes a connection to a file found unreadable. An empty log and its index that this connection created (there
+    /// were none before) hold nothing and go; anything that was there before stays for the set aside.
+    /// </summary>
+    private static void Unsound(SqliteConnection conn, string path, bool hadWal, bool hadShm)
+    {
         conn.Dispose();
-        return null;
+        try
+        {
+            var wal = new FileInfo(path + "-wal");
+            if (hadWal || (wal.Exists && wal.Length > 0)) return;
+            if (wal.Exists) wal.Delete();
+            if (!hadShm && File.Exists(path + "-shm")) File.Delete(path + "-shm");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* left for the set aside */ }
+    }
+
+    /// <summary>SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE: when on, closing the last connection leaves the log as it is.</summary>
+    private static void NoCheckpointOnClose(SqliteConnection conn, bool on)
+    {
+        var rc = SQLitePCL.raw.sqlite3_db_config(conn.Handle, SQLitePCL.raw.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, on ? 1 : 0, out _);
+        if (rc != 0) throw new SqliteException($"sqlite3_db_config(NO_CKPT_ON_CLOSE) failed ({rc})", rc);
     }
 
     /// <summary>PRAGMA quick_check: true when it reports "ok". A read that itself fails as corrupt counts as false.</summary>
@@ -129,13 +299,7 @@ public sealed class Store : IDisposable
         try
         {
             Exec(conn, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
-            if (isNew) Acl.RestrictFile(path);
-            var before = Migrations.CurrentVersion(conn);
-            Migrations.Upgrade(conn, path, Migrations.Latest);
-            Exec(conn, Migrations.ResearchTables); // m9 §6: idempotent; covers a v8 file created before the research tables were appended
-            Exec(conn, Migrations.ScriptTables); // m9 §5: the same for script_runs and the script nonce bindings
-            Exec(conn, Migrations.CommandTables); // m9 §21 phase 1: the command trail
-            if (before != Migrations.Latest) Checkpoint(conn); // a migrated file carries its new version itself
+            Migrate(conn, path, isNew);
             return conn;
         }
         catch
@@ -143,6 +307,17 @@ public sealed class Store : IDisposable
             conn.Dispose();
             throw;
         }
+    }
+
+    private static void Migrate(SqliteConnection conn, string path, bool isNew)
+    {
+        if (isNew) Acl.RestrictFile(path);
+        var before = Migrations.CurrentVersion(conn);
+        Migrations.Upgrade(conn, path, Migrations.Latest);
+        Exec(conn, Migrations.ResearchTables); // m9 §6: idempotent; covers a v8 file created before the research tables were appended
+        Exec(conn, Migrations.ScriptTables); // m9 §5: the same for script_runs and the script nonce bindings
+        Exec(conn, Migrations.CommandTables); // m9 §21 phase 1: the command trail
+        if (before != Migrations.Latest) Checkpoint(conn); // a migrated file carries its new version itself
     }
 
     internal static SqliteConnection Connect(string path)
