@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/media/scan.gif" width="800" alt="Optimus asks how you use your PC, scans it, and shows its first suggestions">
+  <img src="docs/media/scan.gif" width="800" alt="First run: choose an AI, say how you use your PC, and Optimus checks it. The first cards appear with Yes, No and Later">
 </p>
 
 ## What is Optimus?
@@ -52,16 +52,18 @@ Optimus includes everything it needs. Its screens use Microsoft Edge WebView2, w
 
 ## What you can do
 
-**Fix a suggestion for you.** Each suggestion card has **Fix for me**. The AI investigates with read-only commands, which you can watch on the card, and then shows its fix as a checklist. Each step says what it does, whether it can be undone, and what it touches, such as the registry. Untick anything you don't want, then run it. When it's done you can undo single steps or **Undo all**.
+**Answer a few questions.** Suggestions arrive as cards, one at a time. Most ask one plain question, such as whether to turn something off, and you answer **Yes**, **No** or **Later**. Cards that only report something have **Got it**. You can also hide a card, or tell Optimus you set something up on purpose so it stops asking.
+
+**Fix a suggestion for you.** Cards Optimus can fix have **Fix for me**. The AI investigates with read-only commands, which you can watch on the card, and then shows its fix as a checklist. Each step says what it does, whether it can be undone, and what it touches, such as the registry. Untick anything you don't want, then run it. When it's done you can undo single steps or **Undo all**.
 
 <p align="center">
-  <img src="docs/media/fix.gif" width="800" alt="Fix for me: the AI looks around with two read-only commands, proposes a three-step checklist, and runs it after approval">
+  <img src="docs/media/fix.gif" width="800" alt="Fix for me: the AI looks around with two read-only commands, proposes a three-step checklist, and after you approve, each step is verified and can be undone">
 </p>
 
 **Ask about your PC.** Type a question in your own words, such as "My laptop fan gets really loud on battery". The AI checks your report, takes fresh measurements, and answers with links to the evidence. If a change would help, it appears below the answer for you to approve. Afterwards Optimus reads the setting back from Windows to confirm it worked.
 
 <p align="center">
-  <img src="docs/media/ask.gif" width="800" alt="Asking about a loud fan: the AI measures CPU use, suggests the Balanced power plan, and the change is verified after approval">
+  <img src="docs/media/ask.gif" width="800" alt="Asking about a loud fan: Optimus measures CPU use, suggests the Balanced power plan, and reads the change back from Windows after you approve">
 </p>
 
 **And more:**
@@ -72,7 +74,7 @@ Optimus includes everything it needs. Its screens use Microsoft Edge WebView2, w
 - **Full report.** Every finding with its evidence, plus anything that couldn't be checked.
 
 <p align="center">
-  <img src="docs/media/report.png" width="800" alt="The report: findings grouped by category, each with its evidence source and time">
+  <img src="docs/media/report.png" width="800" alt="The report: findings grouped by category, each with a one-line explanation and the check it came from">
 </p>
 
 ## How it works
@@ -111,10 +113,20 @@ Every change goes through the same steps:
 ## Safety and privacy
 
 - **Read-only means read-only.** Commands the AI runs on its own must pass a read-only check first. Anything that changes your PC becomes a checklist step that you approve.
-- **Risky steps get an extra question.** Permanently deleting files, restarting and switching off protection (like the firewall or antivirus) are marked in red and need a separate confirmation.
+- **Risky steps are marked in red.** Before you approve, a red badge explains each risky step in one line:
+  - **Runs a program from the internet:** the step downloads a program and runs it straight away.
+  - **Starts on its own:** the step makes something start with Windows or at sign-in.
+  - **Unknown change:** Optimus doesn't know the command, and it changes something.
+
+  Permanently deleting files, restarting and switching off protection (like the firewall or antivirus) also need a separate confirmation.
+- **Windows asks you too.** Before an AI app connects to Optimus, a Windows Yes/No box shows the pairing code, so another program can't connect on its own. Steps that need administrator rights get one Windows prompt per plan.
 - **Hardware tuning stays blocked.** Optimus never changes voltages, clock speeds or fan curves. It can explain them, nothing more.
-- **Your details stay on your PC.** Before anything is stored or sent to an AI, Optimus replaces your user name, PC name, serial numbers and network addresses with placeholders, and removes passwords and keys. Unless you allow app names, the AI sees labels like "App A".
+- **Your details stay on your PC.** Before anything is stored or sent to an AI, Optimus replaces your user name, PC name and serial numbers with placeholders, and removes passwords and keys. Wi-Fi names and IP addresses are shared when the AI runs network checks. Unless you allow app names, the AI sees labels like "App A".
 - **You can stop at any time.** A running plan has **Stop after this step**, and the AI's work on a card has **Stop**.
+
+<p align="center">
+  <img src="docs/media/safety.png" width="800" alt="A plan step marked in red: Runs a program from the internet, with a one-line reason, before you approve it">
+</p>
 
 ## More detail
 
@@ -134,7 +146,7 @@ Optimus is a C# (.NET 10) app with a web-style interface. The parts, in the orde
 | Desktop window | `src/Desktop` | The app window (WinForms with WebView2). It shows `ui/` and starts the backend. |
 | Backend | `src/Host`, `src/Engine` | A process that runs as you, without administrator rights. The window talks to it over a local named pipe. It runs scans, rules, reports, AI tasks and changes, and stores them in a local database. |
 | Windows access | `src/Windows` | Reads Windows (security, storage, sensors, reliability) and carries out approved changes and commands. |
-| Administrator helper | `src/Broker` | A separate program that starts only after the Windows administrator prompt. It shows its own window with every step before it runs them. |
+| Administrator helper | `src/Broker` | A separate program that starts only after the Windows administrator prompt, and only from the installed copy in a folder that only administrators can change. It shows its own window with every step before it runs them. |
 | AI connections | `src/Providers`, `src/Mcp` | Connections to Claude, ChatGPT and API keys, and the bridge that lets Claude Code use Optimus's tools. |
 | Benchmark | `src/Bench` | The CPU, GPU, memory and disk tests. |
 
